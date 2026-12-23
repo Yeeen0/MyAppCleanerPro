@@ -1,0 +1,441 @@
+import Foundation
+
+public enum SafetyCategory: String, CaseIterable, Identifiable, Codable, Sendable {
+    case mustDelete
+    case recommended
+    case review
+    case keep
+    case protected
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .mustDelete: return "Обязательно стоит удалить"
+        case .recommended: return "Рекомендую к удалению"
+        case .review: return "На ваше усмотрение"
+        case .keep: return "Активные и нужные"
+        case .protected: return "Удалять никак нельзя"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .mustDelete: return "Обязательно"
+        case .recommended: return "Рекомендую"
+        case .review: return "Проверить"
+        case .keep: return "Активные"
+        case .protected: return "Нельзя удалять"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .mustDelete: return "flame.fill"
+        case .recommended: return "sparkles"
+        case .review: return "eye.fill"
+        case .keep: return "checkmark.seal.fill"
+        case .protected: return "lock.shield.fill"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .mustDelete: return "Забытые установщики, остатки удалённых программ, дубликаты и старые логи"
+        case .recommended: return "Неиспользуемые >90 дней приложения, крупные кэши и устаревшие загрузки"
+        case .review: return "Крупные личные файлы, редко используемые программы (30–89 дн.) и автозапуск"
+        case .keep: return "Регулярно используемые вами программы и оригиналы файлов"
+        case .protected: return "Системные приложения macOS, важные сервисы и защищённые файлы"
+        }
+    }
+
+    public var sortRank: Int {
+        switch self {
+        case .mustDelete: return 0
+        case .recommended: return 1
+        case .review: return 2
+        case .keep: return 3
+        case .protected: return 4
+        }
+    }
+}
+
+public enum TagTone: String, Codable, Sendable {
+    case danger
+    case warning
+    case info
+    case success
+    case protected
+}
+
+public struct SmartTag: Identifiable, Hashable, Codable, Sendable {
+    public var id: String { text + "|" + icon }
+    public let text: String
+    public let icon: String
+    public let tone: TagTone
+
+    public init(text: String, icon: String, tone: TagTone) {
+        self.text = text
+        self.icon = icon
+        self.tone = tone
+    }
+}
+
+public enum AppArchitecture: String, Codable, Sendable {
+    case appleSilicon = "Apple Silicon"
+    case universal = "Universal"
+    case intelRosetta = "Intel (Rosetta)"
+    case unknown = "—"
+
+    public var shortLabel: String {
+        switch self {
+        case .appleSilicon: return "arm64"
+        case .universal: return "Universal"
+        case .intelRosetta: return "Intel"
+        case .unknown: return "—"
+        }
+    }
+}
+
+public enum RelatedFileKind: String, Codable, CaseIterable, Sendable {
+    case appBundle = "Само приложение"
+    case appSupport = "Application Support"
+    case cache = "Кэши"
+    case container = "Контейнер (Sandbox)"
+    case groupContainer = "Общий контейнер"
+    case preferences = "Настройки (.plist)"
+    case savedState = "Состояние окон"
+    case logs = "Логи"
+    case httpStorage = "HTTP-хранилище"
+    case webKit = "WebKit-данные"
+    case cookies = "Cookies"
+    case applicationScripts = "Скрипты"
+    case launchAgent = "Автозапуск (Agent)"
+    case launchDaemon = "Автозапуск (Daemon)"
+    case privilegedHelper = "Привилегированный хелпер"
+    case receipt = "Чек установщика (Receipt)"
+    case syncedPreferences = "Синхронизация настроек"
+    case recentDocuments = "Недавние документы"
+    case widget = "Виджет"
+    case plugin = "Плагины и расширения"
+    case other = "Связанный файл"
+
+    public var isCacheLike: Bool {
+        switch self {
+        case .cache, .logs, .savedState, .httpStorage, .recentDocuments:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var groupTitle: String {
+        switch self {
+        case .appBundle: return "Само приложение"
+        case .cache, .logs, .savedState, .httpStorage, .recentDocuments: return "Кэши и логи"
+        case .launchAgent, .launchDaemon, .privilegedHelper: return "Автозапуск"
+        default: return "Данные и настройки"
+        }
+    }
+}
+
+public struct RelatedFileItem: Identifiable, Hashable, Codable, Sendable {
+    public var id: String { url.path }
+    public let url: URL
+    public let kind: RelatedFileKind
+    public let sizeBytes: Int64
+    public var isSelected: Bool
+    public let isProtected: Bool
+
+    public init(
+        url: URL,
+        kind: RelatedFileKind,
+        sizeBytes: Int64,
+        isSelected: Bool,
+        isProtected: Bool
+    ) {
+        self.url = url
+        self.kind = kind
+        self.sizeBytes = sizeBytes
+        self.isSelected = isSelected
+        self.isProtected = isProtected
+    }
+}
+
+public struct InstalledAppItem: Identifiable, Codable, Sendable {
+    public var id: String { url.path }
+    public let name: String
+    public let bundleID: String
+    public let version: String
+    public let url: URL
+    public let architecture: AppArchitecture
+    public let isSystemApp: Bool
+    public let isRunning: Bool
+    public let isProtected: Bool
+    public let isHardProtected: Bool
+    public let isInDownloads: Bool
+    public let isUserLocked: Bool
+    public let isAlreadyInTrash: Bool
+
+    public var canForceDelete: Bool { !isHardProtected }
+
+    public let appBundleBytes: Int64
+    public let supportDataBytes: Int64
+    public let cacheBytes: Int64
+    public let totalBytes: Int64
+
+    public let lastUsedDate: Date?
+    public let dateAdded: Date?
+    public let useCount: Int?
+    public let unusedDays: Int?
+    public let ageDays: Int?
+
+    public let category: SafetyCategory
+    public let verdictReason: String
+    public let tags: [SmartTag]
+    public var relatedFiles: [RelatedFileItem]
+
+    public var hasLaunchItems: Bool {
+        relatedFiles.contains { $0.kind == .launchAgent || $0.kind == .launchDaemon }
+    }
+
+    public var cleanableCacheBytes: Int64 {
+        relatedFiles
+            .filter { $0.kind.isCacheLike && !$0.isProtected }
+            .reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    public init(
+        name: String,
+        bundleID: String,
+        version: String,
+        url: URL,
+        architecture: AppArchitecture,
+        isSystemApp: Bool,
+        isRunning: Bool,
+        isProtected: Bool,
+        isHardProtected: Bool = false,
+        isInDownloads: Bool,
+        isUserLocked: Bool = false,
+        isAlreadyInTrash: Bool = false,
+        appBundleBytes: Int64,
+        supportDataBytes: Int64,
+        cacheBytes: Int64,
+        totalBytes: Int64,
+        lastUsedDate: Date?,
+        dateAdded: Date?,
+        useCount: Int?,
+        unusedDays: Int?,
+        ageDays: Int?,
+        category: SafetyCategory,
+        verdictReason: String,
+        tags: [SmartTag],
+        relatedFiles: [RelatedFileItem]
+    ) {
+        self.name = name
+        self.bundleID = bundleID
+        self.version = version
+        self.url = url
+        self.architecture = architecture
+        self.isSystemApp = isSystemApp
+        self.isRunning = isRunning
+        self.isProtected = isProtected
+        self.isHardProtected = isHardProtected
+        self.isInDownloads = isInDownloads
+        self.isUserLocked = isUserLocked
+        self.isAlreadyInTrash = isAlreadyInTrash
+        self.appBundleBytes = appBundleBytes
+        self.supportDataBytes = supportDataBytes
+        self.cacheBytes = cacheBytes
+        self.totalBytes = totalBytes
+        self.lastUsedDate = lastUsedDate
+        self.dateAdded = dateAdded
+        self.useCount = useCount
+        self.unusedDays = unusedDays
+        self.ageDays = ageDays
+        self.category = category
+        self.verdictReason = verdictReason
+        self.tags = tags
+        self.relatedFiles = relatedFiles
+    }
+}
+
+public enum ClutterSection: String, CaseIterable, Identifiable, Codable, Sendable {
+    case installers
+    case orphans
+    case cachesAndDev
+    case largeFiles
+    case duplicates
+    case launchItems
+    case pluginsAndWidgets
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .installers: return "Установщики"
+        case .orphans: return "Остатки"
+        case .cachesAndDev: return "Кэши и Dev"
+        case .largeFiles: return "Гиганты"
+        case .duplicates: return "Дубликаты"
+        case .launchItems: return "Автозапуск"
+        case .pluginsAndWidgets: return "Плагины"
+        }
+    }
+
+    public var fullTitle: String {
+        switch self {
+        case .installers: return "Установщики (.dmg / .pkg / .zip)"
+        case .orphans: return "Остатки удалённых программ"
+        case .cachesAndDev: return "Кэши и Dev-мусор"
+        case .largeFiles: return "Гиганты диска (> 100 МБ)"
+        case .duplicates: return "Дубликаты файлов (SHA-256)"
+        case .launchItems: return "Автозапуск (LaunchAgents / Daemons)"
+        case .pluginsAndWidgets: return "Плагины, Виджеты и Хелперы"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .installers: return "opticaldiscdrive.fill"
+        case .orphans: return "puzzlepiece.extension.fill"
+        case .cachesAndDev: return "bolt.horizontal.circle.fill"
+        case .largeFiles: return "internaldrive.fill"
+        case .duplicates: return "doc.on.doc.fill"
+        case .launchItems: return "power.circle.fill"
+        case .pluginsAndWidgets: return "puzzlepiece.fill"
+        }
+    }
+}
+
+public struct ClutterItem: Identifiable, Codable, Sendable {
+    public var id: String { "\(section.rawValue):\(url.path)" }
+    public let title: String
+    public let subtitle: String
+    public let url: URL
+    public let section: ClutterSection
+    public let sizeBytes: Int64
+    public let ageDays: Int?
+    public let unusedDays: Int?
+    public let category: SafetyCategory
+    public let verdictReason: String
+    public let tags: [SmartTag]
+    public let isProtected: Bool
+    public var isSelected: Bool
+    public let duplicateGroupID: String?
+    public let isOriginalCopy: Bool
+
+    public init(
+        title: String,
+        subtitle: String,
+        url: URL,
+        section: ClutterSection,
+        sizeBytes: Int64,
+        ageDays: Int?,
+        unusedDays: Int?,
+        category: SafetyCategory,
+        verdictReason: String,
+        tags: [SmartTag],
+        isProtected: Bool,
+        isSelected: Bool,
+        duplicateGroupID: String? = nil,
+        isOriginalCopy: Bool = false
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.url = url
+        self.section = section
+        self.sizeBytes = sizeBytes
+        self.ageDays = ageDays
+        self.unusedDays = unusedDays
+        self.category = category
+        self.verdictReason = verdictReason
+        self.tags = tags
+        self.isProtected = isProtected
+        self.isSelected = isSelected
+        self.duplicateGroupID = duplicateGroupID
+        self.isOriginalCopy = isOriginalCopy
+    }
+}
+
+public struct DiskOverview: Sendable {
+    public let totalBytes: Int64
+    public let usedBytes: Int64
+    public let freeBytes: Int64
+    public let reclaimableMustDeleteBytes: Int64
+    public let reclaimableRecommendedBytes: Int64
+    public let reclaimableReviewBytes: Int64
+
+    public var totalReclaimableBytes: Int64 {
+        reclaimableMustDeleteBytes + reclaimableRecommendedBytes
+    }
+
+    public init(
+        totalBytes: Int64,
+        usedBytes: Int64,
+        freeBytes: Int64,
+        reclaimableMustDeleteBytes: Int64 = 0,
+        reclaimableRecommendedBytes: Int64 = 0,
+        reclaimableReviewBytes: Int64 = 0
+    ) {
+        self.totalBytes = totalBytes
+        self.usedBytes = usedBytes
+        self.freeBytes = freeBytes
+        self.reclaimableMustDeleteBytes = reclaimableMustDeleteBytes
+        self.reclaimableRecommendedBytes = reclaimableRecommendedBytes
+        self.reclaimableReviewBytes = reclaimableReviewBytes
+    }
+
+    public static func readCurrentVolume(
+        mustDeleteBytes: Int64 = 0,
+        recommendedBytes: Int64 = 0,
+        reviewBytes: Int64 = 0
+    ) -> DiskOverview {
+        let rootURL = URL(fileURLWithPath: "/")
+        let values = try? rootURL.resourceValues(forKeys: [
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ])
+        let total = Int64(values?.volumeTotalCapacity ?? 0)
+        let available = values?.volumeAvailableCapacityForImportantUsage
+            ?? Int64(values?.volumeAvailableCapacity ?? 0)
+        let used = max(0, total - available)
+        return DiskOverview(
+            totalBytes: total,
+            usedBytes: used,
+            freeBytes: available,
+            reclaimableMustDeleteBytes: mustDeleteBytes,
+            reclaimableRecommendedBytes: recommendedBytes,
+            reclaimableReviewBytes: reviewBytes
+        )
+    }
+}
+
+public struct CleanupHistoryEntry: Codable, Identifiable, Sendable {
+    public var id: UUID
+    public let date: Date
+    public let itemCount: Int
+    public let freedBytes: Int64
+    public let summary: String
+
+    public init(id: UUID = UUID(), date: Date = Date(), itemCount: Int, freedBytes: Int64, summary: String) {
+        self.id = id
+        self.date = date
+        self.itemCount = itemCount
+        self.freedBytes = freedBytes
+        self.summary = summary
+    }
+}
+
+public struct ScanProgress: Sendable {
+    public let phase: String
+    public let scannedCount: Int
+    public let fraction: Double
+
+    public init(phase: String, scannedCount: Int, fraction: Double) {
+        self.phase = phase
+        self.scannedCount = scannedCount
+        self.fraction = min(1.0, max(0.0, fraction))
+    }
+}

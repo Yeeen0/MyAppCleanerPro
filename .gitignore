@@ -1,0 +1,12 @@
+# Swift Package Manager & build artifacts
+.build/
+build/
+.swiftpm/
+DerivedData/
+
+# Xcode / IDE / macOS metadata
+.DS_Store
+*.xcuserstate
+*.swp
+.vscode/
+.idea/
