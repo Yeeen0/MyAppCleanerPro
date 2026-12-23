@@ -16,9 +16,7 @@ struct DeepFilesView: View {
     @State private var searchText: String = ""
     @State private var sortOption: ClutterSortOption = .sizeDesc
     @State private var showConfirmDelete: Bool = false
-    @State private var expandedPaths: Set<String> = []
-    @State private var childrenCache: [String: [FolderChildItem]] = [:]
-    @State private var loadingPaths: Set<String> = []
+    @State private var folders = FolderChildrenModel()
 
     /// Bound directly to `store.selectedDestination` so sidebar and segmented picker NEVER desync!
     private var activeSection: ClutterSection {
@@ -35,25 +33,20 @@ struct DeepFilesView: View {
         )
     }
 
-    private var visibleClutterIndices: [Int] {
-        let filtered = store.clutter.indices.filter { idx in
-            let item = store.clutter[idx]
+    private var visibleItems: [ClutterItem] {
+        let query = searchText.lowercased()
+        let filtered = store.clutter.filter { item in
             if let fixedCategory {
                 guard item.category == fixedCategory else { return false }
             } else {
                 guard item.section == activeSection else { return false }
             }
-            if !searchText.isEmpty {
-                let q = searchText.lowercased()
-                return item.title.lowercased().contains(q)
-                    || item.subtitle.lowercased().contains(q)
-                    || item.verdictReason.lowercased().contains(q)
-            }
-            return true
+            return query.isEmpty
+                || item.title.lowercased().contains(query)
+                || item.subtitle.lowercased().contains(query)
+                || item.verdictReason.lowercased().contains(query)
         }
-        return filtered.sorted { a, b in
-            let lhs = store.clutter[a]
-            let rhs = store.clutter[b]
+        return filtered.sorted { lhs, rhs in
             switch sortOption {
             case .sizeDesc: return lhs.sizeBytes > rhs.sizeBytes
             case .ageDesc: return (lhs.ageDays ?? -1) > (rhs.ageDays ?? -1)
@@ -72,23 +65,30 @@ struct DeepFilesView: View {
         }
     }
 
-    private var selectedClutterItems: [ClutterItem] {
-        visibleClutterIndices
-            .map { store.clutter[$0] }
-            .filter { $0.isSelected && !$0.isProtected && !$0.isOriginalCopy }
-    }
-
-    private var selectedTotalBytes: Int64 {
-        selectedClutterItems.reduce(0) { $0 + $1.sizeBytes }
+    /// Items are addressed by id. Positions in `store.clutter` shift when files disappear, and a row that
+    /// still held an old index crashed the app.
+    private func setSelected(_ isSelected: Bool, ids: Set<String>) {
+        for index in store.clutter.indices where ids.contains(store.clutter[index].id) {
+            store.clutter[index].isSelected = isSelected
+        }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
+        // Filtered and sorted once per redraw; the list, the header and the action bar share the result.
+        let items = visibleItems
+        let apps = visibleAppsForCategory
+        let selected = items.filter { $0.isSelected && !$0.isProtected && !$0.isOriginalCopy }
+        let selectedBytes = selected.reduce(Int64(0)) { $0 + $1.sizeBytes }
+
+        return VStack(spacing: 0) {
+            header(count: items.count)
 
             Divider()
 
-            if !store.hasCompletedScan && store.clutter.isEmpty {
+            if store.isLoadingSavedScan {
+                ProgressView("Открываю последний скан...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !store.hasCompletedScan && store.clutter.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 40))
@@ -99,12 +99,12 @@ struct DeepFilesView: View {
                         .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if visibleClutterIndices.isEmpty && visibleAppsForCategory.isEmpty {
+            } else if items.isEmpty && apps.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 42))
                         .foregroundStyle(.green)
-                    Text("В этом разделе чисто — ничего лишнего не найдено!")
+                    Text(searchText.isEmpty ? "В этом разделе чисто" : "По фильтру ничего не найдено")
                         .font(.headline)
                     if !searchText.isEmpty {
                         Button("Сбросить фильтр") { searchText = "" }
@@ -115,43 +115,21 @@ struct DeepFilesView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        if !visibleAppsForCategory.isEmpty {
-                            HStack {
-                                Label("Приложения (\(visibleAppsForCategory.count))", systemImage: "square.grid.2x2.fill")
-                                    .font(.headline)
-                                Spacer()
-                            }
-                            .padding(.top, 4)
-
-                            let maxApp = max(1, visibleAppsForCategory.map(\.totalBytes).max() ?? 1)
-                            ForEach(visibleAppsForCategory) { app in
-                                AppRowCard(app: app, maxTotalBytes: maxApp, store: store)
+                        if !apps.isEmpty {
+                            sectionTitle("Приложения (\(apps.count))", icon: "square.grid.2x2.fill")
+                            let largest = max(1, apps.map(\.totalBytes).max() ?? 1)
+                            ForEach(apps) { app in
+                                AppRowCard(app: app, maxTotalBytes: largest, store: store)
                             }
                         }
-
-                        if !visibleClutterIndices.isEmpty {
-                            if fixedCategory != nil && !visibleAppsForCategory.isEmpty {
-                                HStack {
-                                    Label("Файлы и остатки (\(visibleClutterIndices.count))", systemImage: "doc.fill")
-                                        .font(.headline)
-                                    Spacer()
-                                }
-                                .padding(.top, 10)
+                        if !items.isEmpty {
+                            if !apps.isEmpty {
+                                sectionTitle("Файлы и остатки (\(items.count))", icon: "doc.fill")
                             }
-
-                            ForEach(visibleClutterIndices, id: \.self) { idx in
-                                ClutterRowView(
-                                    item: $store.clutter[idx],
-                                    store: store,
-                                    isExpanded: expandedPaths.contains(store.clutter[idx].url.path),
-                                    isLoadingChildren: loadingPaths.contains(store.clutter[idx].url.path),
-                                    children: childrenCache[store.clutter[idx].url.path] ?? [],
-                                    onToggleExpand: { toggleExpand(store.clutter[idx].url) },
-                                    onRemoveChild: { child in
-                                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Удаление: \(child.name)", permanent: false)
-                                        childrenCache[store.clutter[idx].url.path]?.removeAll { $0.id == child.id }
-                                    }
-                                )
+                            ForEach(items) { item in
+                                ClutterRowView(item: item, store: store, folders: folders) { isSelected in
+                                    setSelected(isSelected, ids: [item.id])
+                                }
                             }
                         }
                     }
@@ -159,22 +137,30 @@ struct DeepFilesView: View {
                 }
             }
 
-            if !visibleClutterIndices.isEmpty && fixedCategory != .protected {
-                bottomActionBar
+            if !items.isEmpty && fixedCategory != .protected {
+                bottomActionBar(items: items, selected: selected, bytes: selectedBytes)
             }
         }
         .alert("Переместить выбранное в Корзину?", isPresented: $showConfirmDelete) {
             Button("Отмена", role: .cancel) {}
-            Button("В Корзину (\(RUFormat.bytes(selectedTotalBytes)))", role: .destructive) {
+            Button("В Корзину (\(RUFormat.bytes(selectedBytes)))", role: .destructive) {
                 let title = fixedCategory?.title ?? activeSection.fullTitle
-                store.trashClutterItems(selectedClutterItems, title: "Очистка: \(title)")
+                store.trashClutterItems(selected, title: "Очистка: \(title)")
             }
         } message: {
-            Text("Выбрано \(RUFormat.items(selectedClutterItems.count)) общим объёмом \(RUFormat.bytes(selectedTotalBytes)). Файлы попадут в Корзину macOS — их можно восстановить через ⌘Z.")
+            Text("Выбрано \(RUFormat.items(selected.count)) общим объёмом \(RUFormat.bytes(selectedBytes)). Файлы попадут в Корзину macOS — их можно восстановить через ⌘Z.")
         }
     }
 
-    private var header: some View {
+    private func sectionTitle(_ text: String, icon: String) -> some View {
+        HStack {
+            Label(text, systemImage: icon).font(.headline)
+            Spacer()
+        }
+        .padding(.top, 6)
+    }
+
+    private func header(count: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -190,7 +176,7 @@ struct DeepFilesView: View {
                                 .foregroundStyle(activeSection.accentColor)
                             Text(activeSection.fullTitle).font(.system(size: 24, weight: .bold))
                         }
-                        Text("Найдено: \(visibleClutterIndices.count) · Объём: \(RUFormat.bytes(store.sectionBytes(activeSection)))")
+                        Text("Найдено: \(count) · Объём: \(RUFormat.bytes(store.sectionBytes(activeSection)))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -233,82 +219,51 @@ struct DeepFilesView: View {
         .padding(18)
     }
 
-    private var bottomActionBar: some View {
+    private func bottomActionBar(items: [ClutterItem], selected: [ClutterItem], bytes: Int64) -> some View {
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 12) {
                 Button("Выбрать безопасные") {
-                    for idx in visibleClutterIndices {
-                        let it = store.clutter[idx]
-                        if !it.isProtected && !it.isOriginalCopy && (it.category == .mustDelete || it.category == .recommended) {
-                            store.clutter[idx].isSelected = true
-                        }
-                    }
+                    setSelected(true, ids: Set(items.filter {
+                        !$0.isProtected && !$0.isOriginalCopy && ($0.category == .mustDelete || $0.category == .recommended)
+                    }.map(\.id)))
                 }
                 .controlSize(.small)
 
-                Button("Снять выбор") {
-                    for idx in visibleClutterIndices {
-                        store.clutter[idx].isSelected = false
-                    }
-                }
-                .controlSize(.small)
-                .disabled(selectedClutterItems.isEmpty)
+                Button("Снять выбор") { setSelected(false, ids: Set(items.map(\.id))) }
+                    .controlSize(.small)
+                    .disabled(selected.isEmpty)
 
                 Spacer()
 
-                Text("Выбрано: \(RUFormat.items(selectedClutterItems.count)) · \(RUFormat.bytes(selectedTotalBytes))")
+                Text("Выбрано: \(RUFormat.items(selected.count)) · \(RUFormat.bytes(bytes))")
                     .font(.subheadline.weight(.semibold))
 
                 Button(role: .destructive) {
                     showConfirmDelete = true
                 } label: {
-                    Label(
-                        selectedClutterItems.isEmpty
-                            ? "Переместить в Корзину"
-                            : "В Корзину (\(RUFormat.bytes(selectedTotalBytes)))",
-                        systemImage: "trash.fill"
-                    )
+                    Label("Переместить в Корзину", systemImage: "trash.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(selectedClutterItems.isEmpty || store.isDeleting)
+                .disabled(selected.isEmpty || store.isDeleting)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
             .background(.regularMaterial)
         }
     }
-
-    private func toggleExpand(_ url: URL) {
-        let p = url.path
-        if expandedPaths.contains(p) {
-            expandedPaths.remove(p)
-            return
-        }
-        expandedPaths.insert(p)
-        guard childrenCache[p] == nil else { return }
-        loadingPaths.insert(p)
-        Task.detached(priority: .userInitiated) {
-            let kids = HiddenDataScanner.scanDirectoryChildren(at: url, includeHidden: true, maxChildren: 40)
-            await MainActor.run {
-                childrenCache[p] = kids
-                loadingPaths.remove(p)
-            }
-        }
-    }
 }
 
 struct ClutterRowView: View {
-    @Binding var item: ClutterItem
-    @Bindable var store: ScannerStore
-    var isExpanded: Bool
-    var isLoadingChildren: Bool
-    var children: [FolderChildItem]
-    var onToggleExpand: () -> Void
-    var onRemoveChild: (FolderChildItem) -> Void
+    let item: ClutterItem
+    var store: ScannerStore
+    var folders: FolderChildrenModel
+    let onSelect: (Bool) -> Void
 
     @State private var isHovering: Bool = false
+
+    private var isLocked: Bool { item.isProtected || item.isOriginalCopy }
 
     private var canExpand: Bool {
         item.sizeBytes >= 10_000_000 && (item.section == .cachesAndDev || item.section == .orphans)
@@ -318,13 +273,14 @@ struct ClutterRowView: View {
         CardSurface(padding: 12, highlightColor: item.isSelected ? item.category.color : (isHovering ? .accentColor : nil)) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 10) {
-                    Toggle("", isOn: $item.isSelected)
+                    Toggle("", isOn: Binding(get: { item.isSelected }, set: { onSelect($0) }))
                         .labelsHidden()
-                        .disabled(item.isProtected || item.isOriginalCopy)
+                        .disabled(isLocked)
+                        .accessibilityLabel("Выбрать \(item.title)")
 
                     if canExpand {
-                        Button(action: onToggleExpand) {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        Button { folders.toggle(item.url) } label: {
+                            Image(systemName: folders.isExpanded(item.url) ? "chevron.down" : "chevron.right")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 14)
@@ -356,8 +312,7 @@ struct ClutterRowView: View {
                     Spacer()
 
                     VStack(alignment: .trailing, spacing: 6) {
-                        Text(RUFormat.bytes(item.sizeBytes))
-                            .font(.system(size: 14, weight: .bold, design: .rounded).monospacedDigit())
+                        SizeText(bytes: item.sizeBytes, logicalBytes: item.logicalBytes, size: 14)
                         HStack(spacing: 6) {
                             if item.isProtected || item.isOriginalCopy {
                                 Image(systemName: "lock.fill")
@@ -376,51 +331,12 @@ struct ClutterRowView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    if !item.isProtected && !item.isOriginalCopy {
-                        item.isSelected.toggle()
-                    }
+                    if !isLocked { onSelect(!item.isSelected) }
                 }
 
-                if isExpanded {
-                    if isLoadingChildren {
-                        HStack(spacing: 6) {
-                            ProgressView().scaleEffect(0.6)
-                            Text("Подсчёт подпапок...").font(.caption2).foregroundStyle(.secondary)
-                        }
-                        .padding(.leading, 40)
-                    } else if !children.isEmpty {
-                        VStack(spacing: 4) {
-                            ForEach(children.prefix(15)) { child in
-                                HStack(spacing: 8) {
-                                    FileIconView(path: child.url.path, size: 16)
-                                    Text(child.name).font(.caption).lineLimit(1)
-                                    if child.isHidden {
-                                        Text("скрытый").font(.system(size: 8)).foregroundStyle(.orange)
-                                    }
-                                    Spacer()
-                                    Text(String(format: "%.0f%%", child.percentOfParent))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                    Text(RUFormat.bytes(child.sizeBytes))
-                                        .font(.caption.weight(.semibold).monospacedDigit())
-                                        .frame(width: 68, alignment: .trailing)
-                                    Button("В Корзину") {
-                                        onRemoveChild(child)
-                                    }
-                                    .controlSize(.mini)
-                                    .disabled(child.isHardProtected)
-                                }
-                                .padding(.leading, 40)
-                                .padding(.trailing, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-                            }
-                        }
-                    } else {
-                        Text("Вложенных папок не найдено")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 40)
+                if folders.isExpanded(item.url) {
+                    FolderChildrenView(url: item.url, model: folders, indent: 40) { child in
+                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Удаление: \(child.name)")
                     }
                 }
             }

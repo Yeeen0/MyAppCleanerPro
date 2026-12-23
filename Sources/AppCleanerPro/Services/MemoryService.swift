@@ -7,122 +7,111 @@ import SharedCore
 @MainActor
 @Observable
 public final class MemoryService {
-    public var snapshot: MemorySnapshot = MemoryMonitor.readSnapshot()
-    public var topProcesses: [ProcessMemoryItem] = []
-    public var tmSnapshots: [String] = []
-    public var isWorking: Bool = false
+    public private(set) var snapshot: MemorySnapshot = MemoryMonitor.readSnapshot()
+    public private(set) var topProcesses: [ProcessMemoryItem] = []
+    public private(set) var isWorking: Bool = false
     public var lastMessage: String?
 
-    private var timer: Timer?
+    @ObservationIgnored private var poller: AdaptivePoller?
 
     public init() {
-        refreshAll()
-        startPolling()
+        let poller = AdaptivePoller(live: 3, idle: 30) { [weak self] in self?.refreshSnapshot() }
+        poller.start()
+        self.poller = poller
     }
 
-    public func startPolling() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                let next = MemoryMonitor.readSnapshot()
-                let changed = next.usedPercent != self.snapshot.usedPercent
-                    || abs(Int64(next.swapUsedBytes) - Int64(self.snapshot.swapUsedBytes)) >= 32_000_000
-                    || next.pressureLevel != self.snapshot.pressureLevel
-                if changed {
-                    self.snapshot = next
-                }
-            }
-        }
+    public func beginLiveUpdates() { poller?.addViewer() }
+    public func endLiveUpdates() { poller?.removeViewer() }
+
+    private func refreshSnapshot() {
+        let next = MemoryMonitor.readSnapshot()
+        let changed = next.usedPercent != snapshot.usedPercent
+            || abs(Int64(next.swapUsedBytes) - Int64(snapshot.swapUsedBytes)) >= 32_000_000
+            || next.pressureLevel != snapshot.pressureLevel
+        if changed { snapshot = next }
     }
 
     public func refreshAll() {
         snapshot = MemoryMonitor.readSnapshot()
         Task.detached(priority: .utility) { [weak self] in
-            let procs = MemoryMonitor.readTopProcesses(limit: 15)
-            let snaps = MemoryMonitor.listTimeMachineSnapshots()
-            await MainActor.run { [weak self] in
-                self?.topProcesses = procs
-                self?.tmSnapshots = snaps
-            }
+            let processes = MemoryMonitor.readTopProcesses(limit: 15)
+            await self?.setProcesses(processes)
         }
     }
 
-    private func helperPath() -> String? {
-        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/macguard-smc").path
-        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
-        if FileManager.default.isExecutableFile(atPath: AppPaths.daemonBinaryPath) { return AppPaths.daemonBinaryPath }
-        return nil
-    }
+    private func setProcesses(_ processes: [ProcessMemoryItem]) { topProcesses = processes }
+
+    // MARK: - Maintenance
 
     public func purgeMemory() {
-        guard let helper = helperPath() else {
-            lastMessage = "Helper macguard-smc не найден."
-            return
-        }
-        isWorking = true
-        lastMessage = nil
         let before = snapshot
-        let esc = "'" + helper.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let script = "do shell script \"\(esc) purge-memory\" with administrator privileges"
-
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script]
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
+        administrator(["purge-memory"], cancelled: "Очистка памяти отменена") {
             let after = MemoryMonitor.readSnapshot()
-            let ok = (p.terminationStatus == 0)
-
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.isWorking = false
-                self.snapshot = after
-                self.refreshAll()
-                if ok {
-                    let delta = max(0, Int64(before.usedBytes + before.inactiveCacheBytes) - Int64(after.usedBytes + after.inactiveCacheBytes))
-                    self.lastMessage = delta > 0
-                        ? "Память оптимизирована — освобождено \(RUFormat.bytes(delta))"
-                        : "Кэш неактивной памяти успешно сброшен"
-                } else {
-                    self.lastMessage = "Очистка памяти отменена"
-                }
-            }
+            let freed = Int64(before.usedBytes + before.inactiveCacheBytes) - Int64(after.usedBytes + after.inactiveCacheBytes)
+            return freed > 0 ? "Освобождено \(RUFormat.bytes(freed)) памяти" : "Кэш неактивной памяти сброшен"
         }
     }
 
     public func flushDNS() {
-        guard let helper = helperPath() else { return }
-        isWorking = true
-        let esc = "'" + helper.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let script = "do shell script \"\(esc) flush-dns\" with administrator privileges"
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script]
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
-            let ok = (p.terminationStatus == 0)
-            await MainActor.run { [weak self] in
-                self?.isWorking = false
-                self?.lastMessage = ok ? "DNS-кэш успешно очищен" : "Сброс DNS отменён"
-            }
+        administrator(["flush-dns"], cancelled: "Сброс DNS отменён") { "DNS-кэш очищен" }
+    }
+
+    /// Removes records of deleted apps, which is what puts duplicates into the "Open With" menu.
+    public func cleanLaunchServices() {
+        let tool = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        userTool(tool, ["-gc"], done: "База «Открыть с помощью» очищена от удалённых программ")
+    }
+
+    public func resetQuickLook() {
+        userTool("/usr/bin/qlmanage", ["-r", "cache"], done: "Кэш быстрого просмотра сброшен")
+    }
+
+    private func userTool(_ tool: String, _ arguments: [String], done: String) {
+        perform {
+            let result = ProcessRunner.run(tool, arguments, timeout: 120)
+            return result.succeeded ? done : "Команда не выполнена (код \(result.exitCode))"
         }
+    }
+
+    private func administrator(_ arguments: [String], cancelled: String, done: @escaping @Sendable () -> String) {
+        guard let helper = HelperLocator.path() else {
+            lastMessage = "Helper macguard-smc не найден."
+            return
+        }
+        perform {
+            let result = HelperLocator.runAsAdministrator(helper, arguments)
+            if result.succeeded { return done() }
+            return result.stderr.contains("-128") ? cancelled : "Команда не выполнена"
+        }
+    }
+
+    private func perform(_ work: @escaping @Sendable () -> String) {
+        guard !isWorking else { return }
+        isWorking = true
+        lastMessage = nil
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let message = work()
+            await self?.finish(message)
+        }
+    }
+
+    private func finish(_ message: String) {
+        isWorking = false
+        lastMessage = message
+        refreshAll()
     }
 
     public func terminateProcess(_ item: ProcessMemoryItem) {
         guard !item.isCurrentApp, item.pid > 1 else { return }
+        let accepted: Bool
         if let app = NSRunningApplication(processIdentifier: item.pid) {
-            app.terminate()
+            accepted = app.terminate()
         } else {
-            kill(item.pid, SIGTERM)
+            accepted = kill(item.pid, SIGTERM) == 0
         }
-        lastMessage = "Завершён процесс «\(item.name)» (PID \(item.pid))"
+        lastMessage = accepted
+            ? "Процессу «\(item.name)» отправлена просьба завершиться"
+            : "Нет прав завершить «\(item.name)»"
         Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
             refreshAll()

@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import SharedCore
 
 struct AbsoluteDeleterView: View {
-    @Bindable var store: ScannerStore
+    var store: ScannerStore
 
     @State private var isDropTargeted: Bool = false
     @State private var appSearch: String = ""
@@ -106,17 +106,7 @@ struct AbsoluteDeleterView: View {
                 )
         )
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            var matched = false
-            for p in providers where p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                matched = true
-                p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    let url: URL? = (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) } ?? (item as? URL)
-                    if let url {
-                        Task { @MainActor in store.addAbsoluteURLs([url]) }
-                    }
-                }
-            }
-            return matched
+            FileDrop.load(providers) { store.addAbsoluteURLs([$0]) }
         }
     }
 

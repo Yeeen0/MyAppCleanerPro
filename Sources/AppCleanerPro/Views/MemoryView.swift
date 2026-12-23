@@ -3,7 +3,7 @@ import Charts
 import SharedCore
 
 struct MemoryView: View {
-    @Bindable var memory: MemoryService
+    var memory: MemoryService
 
     var body: some View {
         let s = memory.snapshot
@@ -19,9 +19,9 @@ struct MemoryView: View {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Память и Скорость")
+                        Text("Память и обслуживание")
                             .font(.system(size: 28, weight: .bold))
-                        Text("Мониторинг RAM, Swap, процессов и быстрая оптимизация производительности Mac.")
+                        Text("Оперативная память, подкачка, самые тяжёлые процессы и безопасное обслуживание macOS.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -103,13 +103,6 @@ struct MemoryView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(memory.isWorking)
-
-                                Button {
-                                    memory.flushDNS()
-                                } label: {
-                                    Label("Сбросить DNS-кэш", systemImage: "network")
-                                }
-                                .disabled(memory.isWorking)
                             }
                         }
                     }
@@ -147,24 +140,47 @@ struct MemoryView: View {
                     }
                 }
 
-                CardSurface {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Локальные снимки Time Machine", systemImage: "clock.arrow.circlepath")
-                            .font(.headline)
-                        if memory.tmSnapshots.isEmpty {
-                            Text("Пользовательских локальных снимков Time Machine нет (системные снимки обновлений macOS защищены и скрыты).")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(memory.tmSnapshots, id: \.self) { snap in
-                                Text(snap).font(.system(.caption, design: .monospaced))
-                            }
-                        }
-                    }
-                }
+                maintenanceCard
             }
             .padding(20)
         }
-        .onAppear { memory.refreshAll() }
+        .onAppear {
+            memory.refreshAll()
+            memory.beginLiveUpdates()
+        }
+        .onDisappear { memory.endLiveUpdates() }
+    }
+
+    private var maintenanceCard: some View {
+        CardSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Обслуживание macOS", systemImage: "wrench.and.screwdriver.fill").font(.headline)
+                maintenanceRow(
+                    "Дубли в меню «Открыть с помощью»", "Убирает из базы LaunchServices записи о программах, которых больше нет.",
+                    action: "Очистить базу", run: memory.cleanLaunchServices
+                )
+                maintenanceRow(
+                    "Быстрый просмотр показывает старые миниатюры", "Сбрасывает кэш QuickLook. Миниатюры создадутся заново.",
+                    action: "Сбросить кэш", run: memory.resetQuickLook
+                )
+                maintenanceRow(
+                    "Сайты открываются по старому адресу", "Сбрасывает кэш DNS. Нужен пароль администратора.",
+                    action: "Сбросить DNS", run: memory.flushDNS
+                )
+            }
+        }
+    }
+
+    private func maintenanceRow(_ title: String, _ detail: String, action: String, run: @escaping () -> Void) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.medium))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(action, action: run)
+                .controlSize(.small)
+                .disabled(memory.isWorking)
+        }
     }
 }

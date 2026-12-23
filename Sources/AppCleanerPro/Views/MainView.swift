@@ -4,284 +4,74 @@ import SharedCore
 
 struct MainView: View {
     @Bindable var store: ScannerStore
-    @Bindable var battery: BatteryService
-    @Bindable var memory: MemoryService
+    var battery: BatteryService
+    var memory: MemoryService
+    let services: OnDemandServices
 
-    @State private var showHistory: Bool = false
     @State private var isWindowDropTarget: Bool = false
 
+    // Progress, toasts and the sidebar are separate views on purpose: each redraws alone, while the open
+    // screen stays untouched.
     var body: some View {
         ZStack(alignment: .bottom) {
             NavigationSplitView {
-                sidebar
+                SidebarView(store: store, battery: battery, memory: memory)
                     .navigationSplitViewColumnWidth(min: 230, ideal: 255, max: 300)
             } detail: {
                 detailContent
             }
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if store.canUndo {
-                        Button {
-                            store.undoLastDeletion()
-                        } label: {
-                            Label("Отменить", systemImage: "arrow.uturn.backward")
-                        }
-                        .help("Восстановить последнее удаление из Корзины (⌘Z)")
-                    }
-                    if store.isScanning {
-                        HStack(spacing: 8) {
-                            ProgressView().scaleEffect(0.6)
-                            Text("\(Int(store.scanProgress * 100))%")
-                                .font(.caption.monospacedDigit())
-                            Button("Стоп") { store.cancelScan() }
-                                .controlSize(.small)
-                        }
-                    } else {
-                        Button {
-                            store.startFullScan()
-                        } label: {
-                            Label("Сканировать", systemImage: "magnifyingglass")
-                        }
-                    }
-                    Button {
-                        showHistory.toggle()
-                    } label: {
-                        Label("История", systemImage: "clock.arrow.circlepath")
-                    }
-                    .popover(isPresented: $showHistory) {
-                        historyPopover
-                    }
-                }
-            }
+            .toolbar { MainToolbar(store: store) }
 
-            if store.isDeleting {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        ProgressView().scaleEffect(0.75)
-                        Text(store.deletingLabel.isEmpty ? "Удаление..." : store.deletingLabel)
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        if store.deleteTotalCount > 0 {
-                            Text("\(store.deleteCurrentIndex) / \(store.deleteTotalCount) · \(Int(store.deleteProgress * 100))%")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Button("Остановить") {
-                            store.cancelActiveDeletion()
-                        }
-                        .controlSize(.small)
-                    }
-                    ProgressView(value: store.deleteProgress, total: 1.0)
-                        .tint(.red)
-                    HStack {
-                        Text(store.deleteCurrentItem.isEmpty ? "Ожидание подтверждения..." : store.deleteCurrentItem)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        if store.deleteCompletedBytes > 0 {
-                            Text("Освобождено: \(RUFormat.bytes(store.deleteCompletedBytes))")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.green)
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .frame(width: 440)
-                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
-                .shadow(radius: 14)
-                .padding(.bottom, 22)
-            } else if let toast = store.toastMessage {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text(toast).font(.subheadline.weight(.medium))
-                    if store.toastCanUndo && store.canUndo {
-                        Button("Отменить") {
-                            store.undoLastDeletion()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.ultraThickMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
-                .shadow(radius: 10)
-                .padding(.bottom, 22)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            StatusOverlay(store: store)
 
-            if isWindowDropTarget {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
-                    .background(Color.accentColor.opacity(0.08).clipShape(RoundedRectangle(cornerRadius: 16)))
-                    .overlay {
-                        VStack(spacing: 8) {
-                            Image(systemName: "arrow.down.app.fill").font(.system(size: 52)).foregroundStyle(Color.accentColor)
-                            Text("Отпустите .app для полного разбора файлов")
-                                .font(.title2.weight(.bold))
-                        }
-                    }
-                    .padding(14)
-                    .allowsHitTesting(false)
-            }
+            if isWindowDropTarget { dropHint }
         }
         .onDrop(of: [.fileURL], isTargeted: $isWindowDropTarget) { providers in
-            for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    let url: URL? = (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) } ?? (item as? URL)
-                    if let url {
-                        Task { @MainActor in store.inspectDroppedURLs([url]) }
-                    }
-                }
-                return true
-            }
-            return false
+            FileDrop.load(providers) { store.inspectDroppedURLs([$0]) }
         }
         .sheet(item: $store.inspectedApp) { app in
-            AppDetailSheet(app: app, store: store)
+            AppDetailSheet(app: app, store: store, services: services)
         }
         .sheet(item: $store.smartDeleteApp) { app in
-            AppDetailSheet(app: app, store: store)
+            AppDetailSheet(app: app, store: store, services: services)
         }
-        .alert("Не удалось удалить часть файлов", isPresented: Binding(
+        .sheet(isPresented: $store.isPaletteOpen) {
+            CommandPaletteView(store: store, battery: battery, memory: memory)
+        }
+        .alert("Не всё удалось удалить", isPresented: Binding(
             get: { store.lastTrashError != nil },
-            set: {
-                if !$0 {
-                    store.lastTrashError = nil
-                    store.lastTrashNeedsFDA = false
-                }
-            }
+            set: { if !$0 { clearError() } }
         )) {
             if store.lastTrashNeedsFDA {
                 Button("Открыть «Доступ к диску»") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                        NSWorkspace.shared.open(url)
-                    }
-                    store.lastTrashError = nil
-                    store.lastTrashNeedsFDA = false
+                    SystemSettings.openFullDiskAccess()
+                    clearError()
                 }
             }
-            Button("OK") {
-                store.lastTrashError = nil
-                store.lastTrashNeedsFDA = false
-            }
+            Button("OK") { clearError() }
         } message: {
             Text(store.lastTrashError ?? "")
         }
-        .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
     }
 
-    private var sidebar: some View {
-        VStack(spacing: 0) {
-            List(selection: Binding<SidebarDestination?>(
-                get: { store.selectedDestination },
-                set: { if let v = $0 { store.selectedDestination = v } }
-            )) {
-                Section("Главное") {
-                    sidebarRow(.dashboard, icon: "gauge.with.dots.needle.67percent", color: .blue, title: "Обзор", badge: store.hasCompletedScan ? RUFormat.bytes(store.diskOverview.totalReclaimableBytes) : nil)
-                    sidebarRow(.apps, icon: "square.grid.2x2.fill", color: .indigo, title: "Приложения", badge: store.apps.isEmpty ? nil : "\(store.apps.count)")
-                    let hiddenBadge: String? = store.totalSafeInternalBytes >= 10_000_000
-                        ? RUFormat.bytes(store.totalSafeInternalBytes)
-                        : (store.steamAudit.games.isEmpty ? nil : "\(store.steamAudit.games.count)")
-                    sidebarRow(.hiddenAndSteam, icon: "eye.slash.circle.fill", color: .purple, title: "Скрытые данные", badge: hiddenBadge)
-                    sidebarRow(.diskExplorer, icon: "chart.pie.fill", color: .teal, title: "Карта диска", badge: nil)
-                    sidebarRow(.memory, icon: "memorychip.fill", color: .orange, title: "Память (RAM)", badge: "\(memory.snapshot.usedPercent)%")
-                    sidebarRow(.absoluteDeleter, icon: "flame.circle.fill", color: .red, title: "Абсолютный удалильщик", badge: store.absoluteQueue.isEmpty ? nil : "\(store.absoluteQueue.count)")
-                }
-
-                Section("Умные категории") {
-                    ForEach([SafetyCategory.mustDelete, .recommended, .review, .protected]) { cat in
-                        let cnt = store.categoryCount(cat)
-                        sidebarRow(
-                            .category(cat),
-                            icon: cat.symbolName,
-                            color: cat.color,
-                            title: cat.shortTitle,
-                            badge: cnt > 0 ? "\(cnt)" : nil
-                        )
-                    }
-                }
-
-                Section("Глубокий анализ") {
-                    ForEach(ClutterSection.allCases) { sec in
-                        let cnt = store.sectionCount(sec)
-                        sidebarRow(
-                            .deepFiles(sec),
-                            icon: sec.symbolName,
-                            color: sec.accentColor,
-                            title: sec.title,
-                            badge: cnt > 0 ? "\(cnt)" : nil
-                        )
-                    }
-                }
-
-                Section("Питание") {
-                    let pct = battery.snapshot?.currentCapacity ?? 0
-                    sidebarRow(
-                        .battery,
-                        icon: battery.config.enabled ? "battery.100percent.bolt" : "battery.75",
-                        color: .green,
-                        title: "Батарея и лимит",
-                        badge: battery.config.enabled ? "\(pct)%/\(battery.config.limitPercent)%" : "\(pct)%"
-                    )
-                }
-
-                Section("Система") {
-                    sidebarRow(
-                        .settings,
-                        icon: "gearshape.fill",
-                        color: .gray,
-                        title: "Настройки и защита",
-                        badge: store.smartDeleteActive ? "SD" : nil
-                    )
-                }
-            }
-            .listStyle(.sidebar)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Image(systemName: "internaldrive").font(.caption2).foregroundStyle(.secondary)
-                    Text("Свободно \(RUFormat.systemBytes(store.diskOverview.freeBytes))")
-                        .font(.caption2.weight(.medium))
-                    Spacer()
-                }
-                ProgressView(
-                    value: Double(store.diskOverview.usedBytes),
-                    total: max(1, Double(store.diskOverview.totalBytes))
-                )
-                .tint(.blue)
-            }
-            .padding(12)
-        }
+    private func clearError() {
+        store.lastTrashError = nil
+        store.lastTrashNeedsFDA = false
     }
 
-    private func sidebarRow(_ dest: SidebarDestination, icon: String, color: Color, title: String, badge: String?) -> some View {
-        let isSelected = (store.selectedDestination == dest)
-        return HStack {
-            Label {
-                Text(title).lineLimit(1)
-            } icon: {
-                Image(systemName: icon)
-                    .foregroundStyle(isSelected ? .white : color)
+    private var dropHint: some View {
+        RoundedRectangle(cornerRadius: 16)
+            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
+            .background(Color.accentColor.opacity(0.08).clipShape(RoundedRectangle(cornerRadius: 16)))
+            .overlay {
+                VStack(spacing: 8) {
+                    Image(systemName: "arrow.down.app.fill").font(.system(size: 52)).foregroundStyle(Color.accentColor)
+                    Text("Отпустите .app для полного разбора файлов")
+                        .font(.title2.weight(.bold))
+                }
             }
-            Spacer()
-            if let badge {
-                Text(badge)
-                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .foregroundStyle(isSelected ? .white : .secondary)
-                    .background(isSelected ? Color.white.opacity(0.24) : Color.secondary.opacity(0.14), in: Capsule())
-            }
-        }
-        .tag(dest)
+            .padding(14)
+            .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -290,11 +80,15 @@ struct MainView: View {
         case .dashboard:
             DashboardView(store: store, battery: battery, memory: memory)
         case .apps:
-            AppsListView(store: store)
+            AppsListView(store: store, services: services)
         case .hiddenAndSteam:
             HiddenAndSteamView(store: store)
         case .diskExplorer:
             DiskExplorerView(store: store)
+        case .devStorage:
+            DevStorageView(store: store, service: services.devStorage)
+        case .freeSpace:
+            FreeSpaceView(service: services.freeSpace)
         case .memory:
             MemoryView(memory: memory)
         case .absoluteDeleter:
@@ -303,14 +97,166 @@ struct MainView: View {
             DeepFilesView(store: store, fixedCategory: cat)
         case .deepFiles:
             DeepFilesView(store: store, fixedCategory: nil)
+        case .startupAudit:
+            StartupAuditView(service: services.startup)
         case .battery:
             BatteryView(battery: battery)
         case .settings:
             SettingsView(store: store)
         }
     }
+}
 
-    private var historyPopover: some View {
+// MARK: - Toolbar
+
+private struct MainToolbar: ToolbarContent {
+    @Bindable var store: ScannerStore
+    @State private var showHistory: Bool = false
+
+    var body: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            if store.canUndo {
+                Button {
+                    store.undoLastDeletion()
+                } label: {
+                    Label("Отменить", systemImage: "arrow.uturn.backward")
+                }
+                .help("Вернуть последнее удалённое из Корзины (⌘Z)")
+            }
+            ScanToolbarItem(store: store)
+            Button {
+                store.isPaletteOpen = true
+            } label: {
+                Label("Быстрый поиск", systemImage: "command")
+            }
+            .help("Быстрый поиск по разделам, приложениям и действиям (⌘K)")
+            Button {
+                showHistory.toggle()
+            } label: {
+                Label("История", systemImage: "clock.arrow.circlepath")
+            }
+            .help("История очисток")
+            .popover(isPresented: $showHistory) { HistoryPopover(store: store) }
+        }
+    }
+}
+
+private struct ScanToolbarItem: View {
+    var store: ScannerStore
+
+    var body: some View {
+        if store.isScanning {
+            HStack(spacing: 8) {
+                ProgressView().scaleEffect(0.6)
+                Text("\(Int(store.scanProgress * 100))%")
+                    .font(.caption.monospacedDigit())
+                Button("Стоп") { store.cancelScan() }
+                    .controlSize(.small)
+                    .disabled(store.isStoppingScan)
+            }
+        } else {
+            Button {
+                store.startFullScan()
+            } label: {
+                Label("Сканировать", systemImage: "magnifyingglass")
+            }
+            .help("Полное сканирование (⌘R)")
+        }
+    }
+}
+
+// MARK: - Deletion progress and toasts
+
+private struct StatusOverlay: View {
+    var store: ScannerStore
+
+    var body: some View {
+        Group {
+            if store.isDeleting {
+                DeletionCard(store: store)
+            } else if let toast = store.toast {
+                ToastView(toast: toast, store: store)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .padding(.bottom, 22)
+        .animation(.easeInOut(duration: 0.2), value: store.toast)
+    }
+}
+
+private struct ToastView: View {
+    let toast: ScannerStore.Toast
+    var store: ScannerStore
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "info.circle.fill").foregroundStyle(Color.accentColor)
+            Text(toast.text).font(.subheadline.weight(.medium))
+            if toast.canUndo && store.canUndo {
+                Button("Отменить") { store.undoLastDeletion() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThickMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
+        .shadow(radius: 10)
+    }
+}
+
+private struct DeletionCard: View {
+    var store: ScannerStore
+
+    var body: some View {
+        let state = store.deletion
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                ProgressView().scaleEffect(0.75)
+                Text(state.label)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if state.totalCount > 0 {
+                    Text("\(state.currentIndex) / \(state.totalCount)")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Button("Остановить") { store.cancelActiveDeletion() }
+                    .controlSize(.small)
+                    .disabled(store.isStoppingDeletion)
+            }
+            ProgressView(value: state.fraction)
+                .tint(.red)
+            HStack {
+                Text(state.currentItem)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                if state.completedBytes > 0 {
+                    Text("Освобождено: \(RUFormat.bytes(state.completedBytes))")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.green)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(width: 440)
+        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
+        .shadow(radius: 14)
+    }
+}
+
+// MARK: - History
+
+private struct HistoryPopover: View {
+    var store: ScannerStore
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("История очисток").font(.headline)

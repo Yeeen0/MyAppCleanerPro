@@ -11,10 +11,8 @@ private enum InternalDataFilter: String, CaseIterable, Identifiable {
 struct HiddenAndSteamView: View {
     @Bindable var store: ScannerStore
 
-    @State private var expandedPaths: Set<String> = []
     @State private var expandedAppKeys: Set<String> = []
-    @State private var childrenCache: [String: [FolderChildItem]] = [:]
-    @State private var loadingPaths: Set<String> = []
+    @State private var folders = FolderChildrenModel()
     @State private var pendingPermanentGame: SteamGameItem?
     @State private var showConfirmCleanAllSafe: Bool = false
     @State private var filter: InternalDataFilter = .all
@@ -66,7 +64,7 @@ struct HiddenAndSteamView: View {
             .padding(20)
         }
         .onAppear {
-            if store.appInternalAudits.isEmpty && store.hiddenHeavyItems.isEmpty && store.steamAudit.steamRootURL == nil {
+            if !store.isLoadingSavedScan && store.appInternalAudits.isEmpty && store.hiddenHeavyItems.isEmpty && store.steamAudit.steamRootURL == nil {
                 store.refreshHiddenAndSteam()
             }
             applyAutoExpandIfNeeded()
@@ -87,7 +85,7 @@ struct HiddenAndSteamView: View {
                 store.cleanAllSafeInternalData()
             }
         } message: {
-            let cnt = store.allSafeInternalItems().count
+            let cnt = store.safeInternalCount
             Text("В Корзину macOS (можно вернуть через ⌘Z) будут перемещены только безопасные кэши, логи, временные файлы и офлайн ИИ-модели (\(RUFormat.items(cnt))). Закладки, пароли, настройки, сохранения, почта и активные входы НЕ затрагиваются.")
         }
         .alert("Удалить игру навсегда?", isPresented: Binding(
@@ -145,12 +143,12 @@ struct HiddenAndSteamView: View {
                 .tint(store.finderShowsHiddenFiles ? .blue : .secondary)
 
                 Button {
-                    childrenCache.removeAll()
-                    expandedPaths.removeAll()
+                    folders.reset()
                     store.refreshHiddenAndSteam()
                 } label: {
                     Label("Обновить", systemImage: "arrow.clockwise")
                 }
+                .disabled(store.isRefreshingHidden || store.isScanning)
             }
         }
     }
@@ -163,7 +161,7 @@ struct HiddenAndSteamView: View {
                     color: .green,
                     title: "Безопасно удалить",
                     value: RUFormat.bytes(store.totalSafeInternalBytes),
-                    subtitle: "\(store.allSafeInternalItems().count) кэшей / моделей / логов"
+                    subtitle: "\(store.safeInternalCount) кэшей / моделей / логов"
                 )
                 Divider().frame(height: 44)
                 internalKPI(
@@ -247,13 +245,11 @@ struct HiddenAndSteamView: View {
                 }
 
                 if store.appInternalAudits.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().scaleEffect(0.7)
-                        Text("Анализ внутренних папок всех приложений (Chrome, Teams, VS Code, Office, игры…)...")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    if store.isRefreshingHidden || store.isScanning || store.isLoadingSavedScan {
+                        LoadingRow(text: "Проверяю внутренние папки приложений...")
+                    } else {
+                        EmptyNote(icon: "checkmark.circle", text: "Крупных внутренних данных у приложений нет.")
                     }
-                    .padding(.vertical, 12)
                 } else if filteredGroups.isEmpty {
                     Text("По текущему фильтру ничего не найдено.")
                         .font(.caption)
@@ -344,7 +340,7 @@ struct HiddenAndSteamView: View {
     }
 
     private func appInternalItemRow(_ item: AppInternalDataItem) -> some View {
-        let isExpanded = expandedPaths.contains(item.url.path)
+        let isExpanded = folders.isExpanded(item.url)
         let color: Color = switch item.safety {
         case .safeToDelete: .green
         case .reviewHeavy: .orange
@@ -360,7 +356,7 @@ struct HiddenAndSteamView: View {
             HStack(alignment: .center, spacing: 8) {
                 if item.safety == .reviewHeavy {
                     Button {
-                        toggleExpand(item.url)
+                        folders.toggle(item.url)
                     } label: {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.caption2.weight(.bold))
@@ -426,7 +422,7 @@ struct HiddenAndSteamView: View {
             }
 
             if isExpanded && item.safety == .reviewHeavy {
-                drillDownChildrenView(for: item.url, parentLabel: item.appName)
+                childrenView(for: item.url, parentLabel: item.appName)
             }
         }
         .padding(.leading, 22)
@@ -448,50 +444,9 @@ struct HiddenAndSteamView: View {
         .background(color.opacity(0.14), in: Capsule())
     }
 
-    @ViewBuilder
-    private func drillDownChildrenView(for url: URL, parentLabel: String) -> some View {
-        VStack(spacing: 4) {
-            if loadingPaths.contains(url.path) {
-                HStack(spacing: 6) {
-                    ProgressView().scaleEffect(0.6)
-                    Text("Сканирование подпапок...").font(.caption2).foregroundStyle(.secondary)
-                }
-                .padding(.leading, 28)
-            } else if let children = childrenCache[url.path], !children.isEmpty {
-                ForEach(children.prefix(15)) { child in
-                    HStack(spacing: 8) {
-                        FileIconView(path: child.url.path, size: 16)
-                        Text(child.name)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        if child.isHidden {
-                            Text("скрытый").font(.system(size: 9)).foregroundStyle(.orange)
-                        }
-                        Spacer()
-                        Text(String(format: "%.0f%%", child.percentOfParent))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                        Text(RUFormat.bytes(child.sizeBytes))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .frame(width: 72, alignment: .trailing)
-                        Button("В Корзину") {
-                            store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "\(parentLabel): \(child.name)", permanent: false)
-                            childrenCache[url.path]?.removeAll { $0.id == child.id }
-                        }
-                        .controlSize(.mini)
-                        .disabled(child.isHardProtected)
-                    }
-                    .padding(.leading, 28)
-                    .padding(.trailing, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 6))
-                }
-            } else {
-                Text("Папка пуста или недоступна")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 28)
-            }
+    private func childrenView(for url: URL, parentLabel: String) -> some View {
+        FolderChildrenView(url: url, model: folders) { child in
+            store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "\(parentLabel): \(child.name)")
         }
         .padding(.top, 4)
     }
@@ -642,20 +597,18 @@ struct HiddenAndSteamView: View {
                 }
 
                 if store.hiddenHeavyItems.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().scaleEffect(0.7)
-                        Text("Анализ скрытых папок...")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    if store.isRefreshingHidden || store.isScanning || store.isLoadingSavedScan {
+                        LoadingRow(text: "Проверяю скрытые папки...")
+                    } else {
+                        EmptyNote(icon: "checkmark.circle", text: "Крупных скрытых папок не найдено.")
                     }
-                    .padding(.vertical, 10)
                 } else {
                     ForEach(store.hiddenHeavyItems) { item in
-                        let isExpanded = expandedPaths.contains(item.url.path)
+                        let isExpanded = folders.isExpanded(item.url)
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 10) {
                                 Button {
-                                    toggleExpand(item.url)
+                                    folders.toggle(item.url)
                                 } label: {
                                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                                         .font(.caption.weight(.bold))
@@ -698,31 +651,13 @@ struct HiddenAndSteamView: View {
                             }
 
                             if isExpanded {
-                                drillDownChildrenView(for: item.url, parentLabel: item.title)
+                                childrenView(for: item.url, parentLabel: item.title)
                             }
                         }
                         .padding(10)
                         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
                     }
                 }
-            }
-        }
-    }
-
-    private func toggleExpand(_ url: URL) {
-        let p = url.path
-        if expandedPaths.contains(p) {
-            expandedPaths.remove(p)
-            return
-        }
-        expandedPaths.insert(p)
-        guard childrenCache[p] == nil else { return }
-        loadingPaths.insert(p)
-        Task.detached(priority: .userInitiated) {
-            let kids = HiddenDataScanner.scanDirectoryChildren(at: url, includeHidden: true, maxChildren: 40)
-            await MainActor.run {
-                childrenCache[p] = kids
-                loadingPaths.remove(p)
             }
         }
     }

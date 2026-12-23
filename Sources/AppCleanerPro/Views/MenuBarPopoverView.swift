@@ -1,73 +1,20 @@
 import SwiftUI
+import AppKit
 import SharedCore
 
 struct MenuBarPopoverView: View {
-    @Bindable var battery: BatteryService
-    @Bindable var store: ScannerStore
-    @Bindable var memory: MemoryService
+    var battery: BatteryService
+    var store: ScannerStore
+    var memory: MemoryService
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        let pct = battery.snapshot?.currentCapacity ?? 0
-        let health = battery.snapshot?.healthPercent ?? 0
-        let cycles = battery.snapshot?.cycleCount ?? 0
-
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Image(systemName: battery.config.enabled ? "shield.fill" : "battery.75")
-                    .foregroundStyle(battery.config.enabled ? .blue : .green)
-                    .font(.title3)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("AppCleaner Pro · \(pct)%")
-                        .font(.headline)
-                    Text("Здоровье \(health)% · \(cycles) циклов")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+            if battery.snapshot != nil {
+                batterySection
+            } else {
+                Text("AppCleaner Pro").font(.headline)
             }
-
-            Divider()
-
-            Toggle("Лимит зарядки (\(battery.config.limitPercent)%)", isOn: Binding(
-                get: { battery.config.enabled },
-                set: { val in battery.updateConfig { $0.enabled = val } }
-            ))
-            .toggleStyle(.switch)
-
-            Slider(
-                value: Binding(
-                    get: { Double(battery.config.limitPercent) },
-                    set: { val in battery.updateConfig { $0.limitPercent = Int(val.rounded()) } }
-                ),
-                in: 80...100,
-                step: 1
-            )
-
-            HStack(spacing: 6) {
-                ForEach([80, 85, 90, 100], id: \.self) { p in
-                    Button("\(p)%") {
-                        battery.updateConfig {
-                            $0.enabled = (p < 100)
-                            $0.limitPercent = p
-                        }
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-                    .tint(battery.config.limitPercent == p ? .blue : .secondary)
-                }
-            }
-
-            Button {
-                battery.updateConfig { $0.topUpOnce = !$0.topUpOnce }
-            } label: {
-                Label(
-                    battery.config.topUpOnce ? "Отменить дозарядку" : "Дозарядить до 100%",
-                    systemImage: "bolt.badge.a.fill"
-                )
-                .frame(maxWidth: .infinity)
-            }
-            .controlSize(.small)
 
             Toggle("SmartDelete (следить за Корзиной)", isOn: Binding(
                 get: { store.settings.smartDeleteEnabled },
@@ -76,7 +23,7 @@ struct MenuBarPopoverView: View {
             .toggleStyle(.switch)
             .font(.caption)
 
-            if !battery.daemonRunning {
+            if battery.snapshot != nil && !battery.daemonRunning {
                 Text("Для удержания лимита установите фоновый сервис во вкладке «Батарея».")
                     .font(.caption2)
                     .foregroundStyle(.orange)
@@ -92,6 +39,14 @@ struct MenuBarPopoverView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
             }
+
+            Button {
+                store.toggleFinderHiddenFiles()
+            } label: {
+                Label(store.finderShowsHiddenFiles ? "Спрятать скрытые файлы в Finder" : "Показать скрытые файлы в Finder", systemImage: "eye")
+                    .frame(maxWidth: .infinity)
+            }
+            .controlSize(.small)
 
             Divider()
 
@@ -112,6 +67,79 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 270)
+        .frame(width: 290)
+        .onAppear {
+            battery.beginLiveUpdates()
+            memory.beginLiveUpdates()
+        }
+        .onDisappear {
+            battery.endLiveUpdates()
+            memory.endLiveUpdates()
+        }
+    }
+
+    /// The slider covers the saved limit even when it is below the usual 80%.
+    private var sliderRange: ClosedRange<Double> {
+        Double(min(80, battery.config.limitPercent))...100
+    }
+
+    @ViewBuilder
+    private var batterySection: some View {
+        let snapshot = battery.snapshot
+        HStack {
+            Image(systemName: battery.config.enabled ? "shield.fill" : "battery.75")
+                .foregroundStyle(battery.config.enabled ? .blue : .green)
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Батарея \(snapshot?.currentCapacity ?? 0)%")
+                    .font(.headline)
+                Text("Здоровье \(snapshot?.healthPercent ?? 0)% · циклов: \(snapshot?.cycleCount ?? 0)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        HStack(spacing: 12) {
+            if let flow = snapshot?.powerFlow {
+                Label(String(format: "%.1f Вт", flow.systemWatts), systemImage: "laptopcomputer")
+                    .help("Потребление Mac")
+                Label(String(format: "%+.1f Вт", flow.batteryWatts), systemImage: "battery.75")
+                    .help("Плюс: батарея заряжается, минус: отдаёт энергию")
+            }
+            if let temperature = snapshot?.temperatureCelsius, temperature > 0 {
+                Label(String(format: "%.0f °C", temperature), systemImage: "thermometer.medium")
+            }
+            if let fan = battery.fanSpeeds.max() {
+                Label("\(fan)", systemImage: "fan").help("Обороты вентилятора в минуту")
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+
+        Divider()
+
+        Toggle("Лимит зарядки (\(battery.config.limitPercent)%)", isOn: Binding(
+            get: { battery.config.enabled },
+            set: { value in battery.updateConfig { $0.enabled = value } }
+        ))
+        .toggleStyle(.switch)
+
+        Slider(
+            value: Binding(
+                get: { Double(battery.config.limitPercent) },
+                set: { value in battery.updateConfig { $0.limitPercent = Int(value.rounded()) } }
+            ),
+            in: sliderRange,
+            step: 1
+        )
+        .accessibilityLabel("Лимит зарядки")
+
+        Button {
+            battery.updateConfig { $0.topUpOnce = !$0.topUpOnce }
+        } label: {
+            Label(battery.config.topUpOnce ? "Отменить дозарядку" : "Дозарядить до 100%", systemImage: "bolt.badge.a.fill")
+                .frame(maxWidth: .infinity)
+        }
+        .controlSize(.small)
     }
 }

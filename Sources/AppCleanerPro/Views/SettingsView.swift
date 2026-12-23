@@ -6,6 +6,7 @@ import SharedCore
 struct SettingsView: View {
     @Bindable var store: ScannerStore
     @State private var finderExtEnabled: Bool = false
+    @State private var isEnablingExtension: Bool = false
 
     var body: some View {
         ScrollView {
@@ -59,11 +60,10 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(isEnablingExtension)
 
                     Button("Открыть настройки расширений") {
-                        if let u = URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences") {
-                            NSWorkspace.shared.open(u)
-                        }
+                        SystemSettings.openExtensions()
                     }
                     .controlSize(.small)
 
@@ -81,45 +81,21 @@ struct SettingsView: View {
     }
 
     private func refreshFinderExtStatus() {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-        p.arguments = ["-m", "-p", "com.apple.FinderSync"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        p.waitUntilExit()
-        finderExtEnabled = out.split(separator: "\n").contains { line in
-            line.contains("com.appcleanerpro.app.FinderSync") && line.trimmingCharacters(in: .whitespaces).hasPrefix("+")
+        Task {
+            finderExtEnabled = await Task.detached(priority: .userInitiated) { FinderExtension.isEnabled() }.value
         }
     }
 
     private func enableFinderExtension() {
-        let appexPath = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/AppCleanerFinderSync.appex").path
-        let p1 = Process()
-        p1.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-        p1.arguments = ["-a", appexPath]
-        p1.standardOutput = FileHandle.nullDevice
-        p1.standardError = FileHandle.nullDevice
-        try? p1.run(); p1.waitUntilExit()
-
-        let p2 = Process()
-        p2.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-        p2.arguments = ["-e", "use", "-i", "com.appcleanerpro.app.FinderSync"]
-        p2.standardOutput = FileHandle.nullDevice
-        p2.standardError = FileHandle.nullDevice
-        try? p2.run(); p2.waitUntilExit()
-
-        let p3 = Process()
-        p3.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-        p3.arguments = ["Finder"]
-        p3.standardOutput = FileHandle.nullDevice
-        p3.standardError = FileHandle.nullDevice
-        try? p3.run(); p3.waitUntilExit()
-
-        refreshFinderExtStatus()
-        store.showToast("Расширение Finder подключено! Нажмите правой кнопкой на панель Finder → «Настроить панель инструментов».")
+        isEnablingExtension = true
+        Task {
+            let isEnabled = await Task.detached(priority: .userInitiated) { FinderExtension.enable() }.value
+            isEnablingExtension = false
+            finderExtEnabled = isEnabled
+            store.showToast(isEnabled
+                ? "Расширение подключено. Щёлкните правой кнопкой по панели Finder и выберите «Настроить панель инструментов»."
+                : "macOS не включила расширение. Включите его в Настройках, раздел «Расширения».")
+        }
     }
 
     private var smartDeleteCard: some View {
@@ -175,11 +151,6 @@ struct SettingsView: View {
                 Label("Правила защиты и удобства", systemImage: "lock.shield.fill")
                     .font(.headline)
                     .foregroundStyle(.blue)
-
-                Toggle("Защищать встроенные приложения macOS (System / com.apple.*)", isOn: Binding(
-                    get: { store.settings.protectAppleApps },
-                    set: { val in store.updateSettings { $0.protectAppleApps = val } }
-                ))
 
                 Toggle("Защищать запущенные приложения от случайного удаления", isOn: Binding(
                     get: { store.settings.protectRunningApps },
@@ -256,7 +227,7 @@ struct SettingsView: View {
 
                 HStack(spacing: 8) {
                     Image(systemName: "hand.raised.shield.fill").foregroundStyle(.green)
-                    Text("100% локально: AppCleaner Pro работает полностью на вашем Mac — без телеметрии, без аналитики, без рекламы и без подписок.")
+                    Text("AppCleaner Pro \(AppVersion.current) работает на вашем Mac: без телеметрии, аналитики и рекламы. В интернет обращается только проверка обновлений программ, и только когда вы её запускаете.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -334,5 +305,32 @@ struct SettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             store.addUserProtectedApp(url: url)
         }
+    }
+}
+
+/// Registration of the Finder button. `pluginkit` answers slowly, so it never runs on the main thread.
+private enum FinderExtension {
+    static let identifier = "com.appcleanerpro.app.FinderSync"
+
+    static func isEnabled() -> Bool {
+        let list = ProcessRunner.run("/usr/bin/pluginkit", ["-m", "-p", "com.apple.FinderSync"], timeout: 8, captureOutput: true)
+        return list.stdout.split(whereSeparator: \.isNewline).contains { line in
+            line.contains(identifier) && line.trimmingCharacters(in: .whitespaces).hasPrefix("+")
+        }
+    }
+
+    /// Right after the app was replaced, LaunchServices needs a moment to notice the extension.
+    static func enable() -> Bool {
+        let path = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/AppCleanerFinderSync.appex").path
+        ProcessRunner.run("/usr/bin/pluginkit", ["-a", path], timeout: 10)
+        for attempt in 0..<5 {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 1) }
+            ProcessRunner.run("/usr/bin/pluginkit", ["-e", "use", "-i", identifier], timeout: 10)
+            if isEnabled() {
+                ProcessRunner.run("/usr/bin/killall", ["Finder"], timeout: 5)
+                return true
+            }
+        }
+        return false
     }
 }

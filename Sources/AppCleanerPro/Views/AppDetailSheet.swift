@@ -3,14 +3,14 @@ import SharedCore
 
 struct AppDetailSheet: View {
     @State var app: InstalledAppItem
-    @Bindable var store: ScannerStore
+    var store: ScannerStore
+    let services: OnDemandServices
     @Environment(\.dismiss) private var dismiss
 
     @State private var showConfirmShred: Bool = false
     @State private var showConfirmReset: Bool = false
-    @State private var expandedPaths: Set<String> = []
-    @State private var childrenCache: [String: [FolderChildItem]] = [:]
-    @State private var loadingPaths: Set<String> = []
+    @State private var folders = FolderChildrenModel()
+    @State private var intelBytes: Int64 = 0
 
     private var selectedFiles: [RelatedFileItem] {
         app.relatedFiles.filter { $0.isSelected && !VerdictEngine.isHardCriticalPath($0.url.path) }
@@ -182,6 +182,7 @@ struct AppDetailSheet: View {
                     ForEach(app.tags) { TagPill(tag: $0) }
                 }
             }
+            originNotes
 
             List {
                 ForEach(groupedKinds, id: \.0) { groupTitle, indices in
@@ -189,7 +190,7 @@ struct AppDetailSheet: View {
                         ForEach(indices, id: \.self) { idx in
                             let file = app.relatedFiles[idx]
                             let canExpand = file.kind != .appBundle && file.sizeBytes >= 1_000_000
-                            let isExpanded = expandedPaths.contains(file.url.path)
+                            let isExpanded = folders.isExpanded(file.url)
 
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 10) {
@@ -199,7 +200,7 @@ struct AppDetailSheet: View {
 
                                     if canExpand {
                                         Button {
-                                            toggleExpand(file.url)
+                                            folders.toggle(file.url)
                                         } label: {
                                             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                                                 .font(.caption2.weight(.bold))
@@ -241,41 +242,8 @@ struct AppDetailSheet: View {
                                 }
 
                                 if isExpanded {
-                                    if loadingPaths.contains(file.url.path) {
-                                        HStack(spacing: 6) {
-                                            ProgressView().scaleEffect(0.6)
-                                            Text("Сортировка подпапок по размеру...").font(.caption2).foregroundStyle(.secondary)
-                                        }
-                                        .padding(.leading, 42)
-                                    } else if let kids = childrenCache[file.url.path], !kids.isEmpty {
-                                        VStack(spacing: 4) {
-                                            ForEach(kids.prefix(12)) { child in
-                                                HStack(spacing: 8) {
-                                                    FileIconView(path: child.url.path, size: 16)
-                                                    Text(child.name).font(.caption).lineLimit(1)
-                                                    if child.isHidden {
-                                                        Text("скрытый").font(.system(size: 8)).foregroundStyle(.orange)
-                                                    }
-                                                    Spacer()
-                                                    Text(String(format: "%.0f%%", child.percentOfParent))
-                                                        .font(.caption2.monospacedDigit())
-                                                        .foregroundStyle(.tertiary)
-                                                    Text(RUFormat.bytes(child.sizeBytes))
-                                                        .font(.caption.weight(.semibold).monospacedDigit())
-                                                        .frame(width: 68, alignment: .trailing)
-                                                    Button("Удалить") {
-                                                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Удаление из \(app.name): \(child.name)", permanent: false)
-                                                        childrenCache[file.url.path]?.removeAll { $0.id == child.id }
-                                                    }
-                                                    .controlSize(.mini)
-                                                    .disabled(child.isHardProtected)
-                                                }
-                                                .padding(.leading, 42)
-                                                .padding(.trailing, 6)
-                                                .padding(.vertical, 3)
-                                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-                                            }
-                                        }
+                                    FolderChildrenView(url: file.url, model: folders, limit: 12, indent: 42) { child in
+                                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Удаление из \(app.name): \(child.name)")
                                     }
                                 }
                             }
@@ -339,6 +307,11 @@ struct AppDetailSheet: View {
         }
         .padding(20)
         .frame(width: 820)
+        .task {
+            guard app.architecture == .universal else { return }
+            let url = app.url
+            intelBytes = await Task.detached(priority: .utility) { MachOInspector.intelBytes(inApp: url) }.value
+        }
         .onAppear {
             // Auto-load Steam game data when inspecting Steam.
             if isSteamApp && store.steamAudit.games.isEmpty {
@@ -365,21 +338,30 @@ struct AppDetailSheet: View {
         }
     }
 
-    private func toggleExpand(_ url: URL) {
-        let p = url.path
-        if expandedPaths.contains(p) {
-            expandedPaths.remove(p)
-            return
-        }
-        expandedPaths.insert(p)
-        guard childrenCache[p] == nil else { return }
-        loadingPaths.insert(p)
-        Task.detached(priority: .userInitiated) {
-            let kids = HiddenDataScanner.scanDirectoryChildren(at: url, includeHidden: true, maxChildren: 40)
-            await MainActor.run {
-                childrenCache[p] = kids
-                loadingPaths.remove(p)
+    /// Facts about the app itself: how it was installed and how much Intel code it carries.
+    @ViewBuilder
+    private var originNotes: some View {
+        let token = app.isAlreadyInTrash ? nil : services.casks.token(forApp: app.url)
+        if token != nil || intelBytes >= 1_000_000 {
+            HStack(spacing: 14) {
+                if let token {
+                    HStack(spacing: 6) {
+                        Label("Установлено через Homebrew", systemImage: "mug.fill")
+                        Button("Скопировать команду удаления") {
+                            copyToClipboard(HomebrewCaskIndex.uninstallCommand(token: token))
+                            store.showToast("Команда скопирована. Вставьте её в Терминал")
+                        }
+                        .controlSize(.mini)
+                        .help("Чтобы Homebrew знал об удалении, программу лучше убирать его командой: \(HomebrewCaskIndex.uninstallCommand(token: token))")
+                    }
+                }
+                if intelBytes >= 1_000_000 {
+                    Label("Код для Intel: \(RUFormat.bytes(intelBytes))", systemImage: "cpu")
+                        .help("На Apple Silicon этот код не используется. Приложение его не вырезает: сломалась бы подпись разработчика и перестали бы ставиться обновления.")
+                }
             }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
     }
 }

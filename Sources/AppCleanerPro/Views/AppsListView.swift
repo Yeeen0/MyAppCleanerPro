@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 import SharedCore
 
@@ -21,7 +22,8 @@ enum AppQuickFilter: String, CaseIterable, Identifiable {
 }
 
 struct AppsListView: View {
-    @Bindable var store: ScannerStore
+    var store: ScannerStore
+    let services: OnDemandServices
 
     @State private var searchText: String = ""
     @State private var selectedCategory: SafetyCategory? = nil
@@ -76,17 +78,20 @@ struct AppsListView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let apps = filteredApps
+        let largest = maxTotalBytes
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Приложения Mac")
                             .font(.system(size: 24, weight: .bold))
-                        Text("Показано \(filteredApps.count) из \(store.apps.count) · Наглядная шкала: Приложение (синий) + Данные (фиолетовый) + Кэш (оранжевый)")
+                        Text("Показано \(apps.count) из \(store.apps.count) · Наглядная шкала: Приложение (синий) + Данные (фиолетовый) + Кэш (оранжевый)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    UpdateCheckButton(store: store, service: services.updates)
                     Picker("Сортировка", selection: $sortOption) {
                         ForEach(AppSortOption.allCases) { opt in
                             Text(opt.rawValue).tag(opt)
@@ -145,7 +150,10 @@ struct AppsListView: View {
 
             Divider()
 
-            if !store.hasCompletedScan && store.apps.isEmpty {
+            if store.isLoadingSavedScan {
+                ProgressView("Открываю последний скан...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !store.hasCompletedScan && store.apps.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 40))
@@ -159,8 +167,8 @@ struct AppsListView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        ForEach(filteredApps) { app in
-                            AppRowCard(app: app, maxTotalBytes: maxTotalBytes, store: store)
+                        ForEach(apps) { app in
+                            AppRowCard(app: app, maxTotalBytes: largest, store: store)
                         }
                     }
                     .padding(18)
@@ -196,7 +204,7 @@ struct AppsListView: View {
                 )
         )
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleDrop(providers: providers)
+            FileDrop.load(providers) { store.inspectDroppedURLs([$0]) }
         }
     }
 
@@ -215,35 +223,73 @@ struct AppsListView: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        var matched = false
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                matched = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    var url: URL?
-                    if let data = item as? Data {
-                        url = URL(dataRepresentation: data, relativeTo: nil)
-                    } else if let directURL = item as? URL {
-                        url = directURL
+/// Checks Sparkle feeds of installed apps. Nothing is requested until the button is pressed.
+private struct UpdateCheckButton: View {
+    var store: ScannerStore
+    var service: UpdateService
+    @State private var isOpen: Bool = false
+
+    var body: some View {
+        Button {
+            isOpen = true
+            if !service.isChecking && service.lastCheck == nil { service.check(apps: store.apps) }
+        } label: {
+            Label(service.updates.isEmpty ? "Обновления" : "Обновления: \(service.updates.count)", systemImage: "arrow.down.circle")
+        }
+        .disabled(store.apps.isEmpty)
+        .help("Проверить, вышли ли новые версии программ")
+        .popover(isPresented: $isOpen) { list }
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Обновления программ").font(.headline)
+                Spacer()
+                Button("Проверить") { service.check(apps: store.apps) }
+                    .controlSize(.small)
+                    .disabled(service.isChecking)
+            }
+            Text("Проверяются программы с собственным каналом обновлений Sparkle. App Store и Homebrew обновляют свои программы сами. Для проверки приложение обращается к серверам разработчиков.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            if service.isChecking {
+                ProgressView(value: Double(service.checkedCount), total: Double(max(1, service.totalCount))) {
+                    Text("Проверено \(service.checkedCount) из \(service.totalCount)").font(.caption)
+                }
+            } else if service.updates.isEmpty && service.lastCheck != nil {
+                EmptyNote(icon: "checkmark.circle", text: service.totalCount == 0 ? "Программ с каналом Sparkle не найдено." : "У проверенных программ установлены последние версии.")
+            }
+            ForEach(service.updates) { update in
+                HStack(spacing: 10) {
+                    FileIconView(path: update.appPath, size: 26)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(update.appName).font(.subheadline.weight(.medium))
+                        Text("\(update.installed) → \(update.available)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
-                    if let url {
-                        Task { @MainActor in
-                            store.inspectDroppedURLs([url])
-                        }
-                    }
+                    Spacer()
+                    Button("Открыть") { NSWorkspace.shared.open(URL(fileURLWithPath: update.appPath)) }
+                        .controlSize(.small)
+                        .help("Обновление устанавливает сама программа")
                 }
             }
+            if service.failedCount > 0 && !service.isChecking {
+                Text("Не ответили: \(service.failedCount)").font(.caption2).foregroundStyle(.tertiary)
+            }
         }
-        return matched
+        .padding(14)
+        .frame(width: 380)
     }
 }
 
 struct AppRowCard: View {
     let app: InstalledAppItem
     let maxTotalBytes: Int64
-    @Bindable var store: ScannerStore
+    var store: ScannerStore
     @State private var isHovering: Bool = false
 
     var body: some View {

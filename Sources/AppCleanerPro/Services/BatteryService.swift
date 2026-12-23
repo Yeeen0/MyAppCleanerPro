@@ -1,281 +1,262 @@
 import Foundation
 import Observation
+import IOKit.ps
 import SharedCore
 
 @MainActor
 @Observable
 public final class BatteryService {
-    public var snapshot: BatterySnapshot?
-    public var smcState: SMCChargingState = SMCChargingState(keys: [], chargingInhibited: false, adapterInhibited: false, supportedMethods: [])
-    public var config: BatteryLimitConfig = .default
-    public var daemonInstalled: Bool = false
-    public var daemonRunning: Bool = false
-    public var daemonNeedsUpdate: Bool = false
-    public var daemonStatus: BatteryDaemonStatus?
-    public var statusMessage: String = "Загрузка телеметрии..."
-    public var lastError: String?
-    public var isWorking: Bool = false
+    public private(set) var snapshot: BatterySnapshot?
+    public private(set) var smcState = SMCChargingState(keys: [], chargingInhibited: false, adapterInhibited: false, supportedMethods: [])
+    public private(set) var config: BatteryLimitConfig = .default
+    public private(set) var history: [BatteryHistorySample] = []
+    public private(set) var fanSpeeds: [Int] = []
+    public private(set) var daemonInstalled: Bool = false
+    public private(set) var daemonRunning: Bool = false
+    public private(set) var daemonNeedsUpdate: Bool = false
+    public private(set) var daemonPID: Int32 = 0
+    public private(set) var isHeatPaused: Bool = false
+    public private(set) var statusMessage: String = "Загрузка телеметрии..."
+    public private(set) var lastError: String?
+    public private(set) var isWorking: Bool = false
 
-    private var timer: Timer?
-    private let encoder: JSONEncoder = {
-        let e = JSONEncoder()
-        e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        e.dateEncodingStrategy = .iso8601
-        return e
-    }()
-    private let decoder: JSONDecoder = {
-        let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
-        return d
-    }()
+    @ObservationIgnored private var poller: AdaptivePoller?
+    @ObservationIgnored private var powerSource: CFRunLoopSource?
+    @ObservationIgnored private var isRefreshing = false
+    @ObservationIgnored private var configSave: Task<Void, Never>?
+    @ObservationIgnored private var lastHistoryCheck = Date.distantPast
 
-    public init() {
-        loadLocalOrSystemConfig()
-        refresh()
-        startPolling()
+    /// Everything read in one go, away from the main thread.
+    private struct Reading: Sendable {
+        let snapshot: BatterySnapshot?
+        let smc: SMCChargingState
+        let fans: [Int]
+        let installed: Bool
+        let status: BatteryDaemonStatus?
+
+        static func take() -> Reading {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return Reading(
+                snapshot: BatteryTelemetry.read(),
+                smc: SMCController.readChargingState(),
+                fans: SMCController.readFanSpeeds(),
+                installed: FileManager.default.fileExists(atPath: AppPaths.launchDaemonPlist),
+                status: (try? Data(contentsOf: URL(fileURLWithPath: AppPaths.statusPath)))
+                    .flatMap { try? decoder.decode(BatteryDaemonStatus.self, from: $0) }
+            )
+        }
     }
 
-    public func startPolling() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refresh()
-            }
+    public init() {
+        config = Self.loadConfig()
+        refresh()
+        // Every 3 seconds only while a battery screen is visible. The menu bar needs just the percentage.
+        let poller = AdaptivePoller(live: 3, idle: 30) { [weak self] in self?.refresh() }
+        poller.start()
+        self.poller = poller
+        watchPowerSource()
+    }
+
+    public func beginLiveUpdates() { poller?.addViewer() }
+    public func endLiveUpdates() { poller?.removeViewer() }
+
+    /// Plugging the cable in or out shows up at once, whatever the polling interval is.
+    private func watchPowerSource() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOPowerSourceCallbackType = { context in
+            guard let context else { return }
+            let service = Unmanaged<BatteryService>.fromOpaque(context).takeUnretainedValue()
+            Task { @MainActor in service.refresh() }
         }
+        guard let source = IOPSNotificationCreateRunLoopSource(callback, context)?.takeRetainedValue() else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        powerSource = source
     }
 
     public func refresh() {
-        let nextSnap = BatteryTelemetry.read()
-        if let old = snapshot, let new = nextSnap {
-            let changed = old.currentCapacity != new.currentCapacity
-                || old.isCharging != new.isCharging
-                || old.externalConnected != new.externalConnected
-                || abs(old.amperageMilliamps - new.amperageMilliamps) >= 15
-                || abs(old.temperatureCelsius - new.temperatureCelsius) >= 0.2
-                || old.cycleCount != new.cycleCount
-                || old.healthPercent != new.healthPercent
-            if changed { snapshot = new }
-        } else {
-            snapshot = nextSnap
-        }
-
-        let nextSMC = SMCController.readChargingState()
-        if nextSMC != smcState {
-            smcState = nextSMC
-        }
-        let installed = FileManager.default.fileExists(atPath: AppPaths.launchDaemonPlist)
-        if installed != daemonInstalled {
-            daemonInstalled = installed
-        }
-
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: AppPaths.statusPath)),
-           let ds = try? decoder.decode(BatteryDaemonStatus.self, from: data) {
-            daemonStatus = ds
-            let age = Date().timeIntervalSince(ds.updatedAt)
-            daemonRunning = daemonInstalled && ds.daemonRunning && age < 25.0
-            daemonNeedsUpdate = daemonInstalled && (ds.daemonVersion != BatteryDaemonStatus.currentDaemonVersion)
-            if daemonRunning {
-                statusMessage = ds.lastAction
-                lastError = ds.lastError
-            }
-        } else {
-            daemonStatus = nil
-            daemonRunning = false
-            daemonNeedsUpdate = daemonInstalled
-        }
-
-        if !daemonRunning {
-            if let snap = snapshot {
-                let eval = BatteryLimiterEngine.evaluate(config: config, snapshot: snap, smcState: smcState)
-                statusMessage = daemonInstalled
-                    ? "Фоновый сервис установлен, но не отвечает."
-                    : eval.statusSummary
-            }
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task.detached(priority: .utility) { [weak self] in
+            let reading = Reading.take()
+            await self?.apply(reading)
         }
     }
+
+    /// Assigns only what changed: with @Observable every assignment redraws the views that read the property.
+    private func apply(_ reading: Reading) {
+        isRefreshing = false
+        if let new = reading.snapshot, let old = snapshot {
+            if new.isVisiblyDifferent(from: old) { snapshot = new }
+        } else if (snapshot == nil) != (reading.snapshot == nil) {
+            snapshot = reading.snapshot
+        }
+        update(\.smcState, reading.smc)
+        update(\.fanSpeeds, reading.fans)
+        update(\.daemonInstalled, reading.installed)
+
+        let status = reading.status
+        let isFresh = status.map { $0.daemonRunning && Date().timeIntervalSince($0.updatedAt) < 25 } ?? false
+        update(\.daemonRunning, reading.installed && isFresh)
+        update(\.daemonNeedsUpdate, reading.installed && status?.daemonVersion != BatteryDaemonStatus.currentDaemonVersion)
+        update(\.daemonPID, status?.daemonPID ?? 0)
+        update(\.isHeatPaused, daemonRunning && status?.heatPauseActive == true)
+
+        if daemonRunning, let status {
+            update(\.statusMessage, status.lastAction)
+            update(\.lastError, status.lastError)
+        } else if let snapshot {
+            update(\.statusMessage, daemonInstalled
+                ? "Фоновый сервис установлен, но не отвечает."
+                : BatteryLimiterEngine.evaluate(config: config, snapshot: snapshot, smcState: smcState).statusSummary)
+        } else {
+            update(\.statusMessage, "На этом Mac нет батареи")
+        }
+        updateHistoryIfNeeded()
+    }
+
+    private func update<Value: Equatable>(_ path: ReferenceWritableKeyPath<BatteryService, Value>, _ value: Value) {
+        if self[keyPath: path] != value { self[keyPath: path] = value }
+    }
+
+    // MARK: - History
+
+    private func updateHistoryIfNeeded() {
+        guard Date().timeIntervalSince(lastHistoryCheck) >= 1800, let snapshot else { return }
+        lastHistoryCheck = Date()
+        let daemonRecords = daemonRunning && !daemonNeedsUpdate
+        Task.detached(priority: .utility) { [weak self] in
+            // The daemon keeps the main file. Without it the app records its own, while it is open.
+            if !daemonRecords { BatteryHistory.record(snapshot, to: AppPaths.localBatteryHistoryURL) }
+            let merged = BatteryHistory.merged(
+                BatteryHistory.load(from: URL(fileURLWithPath: AppPaths.batteryHistoryPath)),
+                BatteryHistory.load(from: AppPaths.localBatteryHistoryURL)
+            )
+            await self?.setHistory(merged)
+        }
+    }
+
+    private func setHistory(_ samples: [BatteryHistorySample]) { update(\.history, samples) }
+
+    // MARK: - Configuration
 
     public func updateConfig(_ mutate: (inout BatteryLimitConfig) -> Void) {
         var next = config
         mutate(&next)
         next = next.clamped()
+        guard next != config else { return }
         config = next
-        persistConfig(next)
-        refresh()
-    }
-
-    private func loadLocalOrSystemConfig() {
-        let sysURL = URL(fileURLWithPath: AppPaths.configPath)
-        if let data = try? Data(contentsOf: sysURL),
-           let cfg = try? decoder.decode(BatteryLimitConfig.self, from: data) {
-            config = cfg.clamped()
-            return
-        }
-        let localURL = AppPaths.localConfigFallbackURL
-        if let data = try? Data(contentsOf: localURL),
-           let cfg = try? decoder.decode(BatteryLimitConfig.self, from: data) {
-            config = cfg.clamped()
+        // Dragging the slider produces dozens of values; only the last one has to reach the disk.
+        configSave?.cancel()
+        configSave = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            self?.persistConfig()
         }
     }
 
-    private func persistConfig(_ cfg: BatteryLimitConfig) {
-        guard let data = try? encoder.encode(cfg) else { return }
-        // Always save user-local copy.
+    private static func loadConfig() -> BatteryLimitConfig {
+        for url in [URL(fileURLWithPath: AppPaths.configPath), AppPaths.localConfigFallbackURL] {
+            if let data = try? Data(contentsOf: url),
+               let config = try? JSONDecoder().decode(BatteryLimitConfig.self, from: data) {
+                return config.clamped()
+            }
+        }
+        return .default
+    }
+
+    private func persistConfig() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(config) else { return }
         try? FileManager.default.createDirectory(at: AppPaths.userSupportDir, withIntermediateDirectories: true)
         try? data.write(to: AppPaths.localConfigFallbackURL, options: .atomic)
 
-        // Write in-place to root-dir 0666 config file so the daemon picks up slider changes without admin prompts.
-        let sysPath = AppPaths.configPath
-        if FileManager.default.isWritableFile(atPath: sysPath) {
+        // The folder belongs to root, so the shared file is updated in place. The daemon watches it.
+        if FileManager.default.isWritableFile(atPath: AppPaths.configPath) {
             do {
-                try data.write(to: URL(fileURLWithPath: sysPath), options: [])
-                lastError = nil
+                try data.write(to: URL(fileURLWithPath: AppPaths.configPath), options: [])
+                update(\.lastError, nil)
             } catch {
-                lastError = "Не удалось обновить конфиг демона: \(error.localizedDescription)"
+                lastError = "Не удалось передать настройки фоновому сервису: \(error.localizedDescription)"
             }
         }
+        refresh()
     }
 
-    public func helperExecutablePath() -> String? {
-        let bundleHelper = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/macguard-smc").path
-        if FileManager.default.isExecutableFile(atPath: bundleHelper) {
-            return bundleHelper
-        }
-        if FileManager.default.isExecutableFile(atPath: AppPaths.daemonBinaryPath) {
-            return AppPaths.daemonBinaryPath
-        }
-        let sibling = URL(fileURLWithPath: CommandLine.arguments[0])
-            .deletingLastPathComponent()
-            .appendingPathComponent("macguard-smc").path
-        if FileManager.default.isExecutableFile(atPath: sibling) {
-            return sibling
-        }
-        return nil
-    }
+    // MARK: - Administrator actions
 
     public func installDaemon() {
-        guard let helper = helperExecutablePath() else {
-            lastError = "Не найден helper-модуль macguard-smc внутри пакета приложения."
-            return
-        }
-        isWorking = true
-        lastError = nil
-        let escaped = shellEscape(helper)
-        let cmd = "\(escaped) install-daemon --source \(escaped)"
-        runPrivileged(shellCommand: cmd) { [weak self] success, output in
-            guard let self else { return }
-            self.isWorking = false
-            if success {
-                self.persistConfig(self.config)
-                self.statusMessage = "Фоновый сервис установлен и запущен."
-            } else {
-                self.lastError = output.isEmpty ? "Установка отменена пользователем." : output
-            }
-            self.refresh()
+        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
+        run(helper, ["install-daemon", "--source", helper], cancelled: "Установка отменена.") { service in
+            service.persistConfig()
+            service.statusMessage = "Фоновый сервис установлен и запущен."
         }
     }
 
     public func uninstallDaemon() {
-        guard let helper = helperExecutablePath() else {
-            lastError = "Не найден helper-модуль macguard-smc."
-            return
-        }
-        isWorking = true
-        lastError = nil
-        let cmd = "\(shellEscape(helper)) uninstall-daemon"
-        runPrivileged(shellCommand: cmd) { [weak self] success, output in
-            guard let self else { return }
-            self.isWorking = false
-            if success {
-                self.statusMessage = "Фоновый сервис удалён, обычная зарядка восстановлена."
-            } else {
-                self.lastError = output.isEmpty ? "Удаление отменено." : output
-            }
-            self.refresh()
+        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
+        run(helper, ["uninstall-daemon"], cancelled: "Удаление отменено.") { service in
+            service.statusMessage = "Фоновый сервис удалён, обычная зарядка восстановлена."
         }
     }
 
     public func applyLimitOnce() {
-        guard let helper = helperExecutablePath(), let snap = snapshot else {
-            lastError = "Не найден helper-модуль macguard-smc."
+        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
+        guard let snapshot else {
+            lastError = "На этом Mac нет батареи."
             return
         }
-        let action = BatteryLimiterEngine.evaluate(config: config, snapshot: snap, smcState: smcState)
-        let sub: String
-        if action.shouldInhibitCharging {
-            sub = action.desiredMagSafeLED == .green ? "inhibit-charging --green-led" : "inhibit-charging"
-        } else {
-            sub = "enable-charging"
-        }
-        isWorking = true
-        lastError = nil
-        runPrivileged(shellCommand: "\(shellEscape(helper)) \(sub)") { [weak self] success, output in
-            guard let self else { return }
-            self.isWorking = false
-            if success {
-                self.statusMessage = action.shouldInhibitCharging
-                    ? "Разовая команда выполнена: зарядка приостановлена."
-                    : "Разовая команда выполнена: обычная зарядка включена."
-            } else {
-                self.lastError = output.isEmpty ? "Команда отменена или отклонена AppleSMC." : output
-            }
-            self.refresh()
+        let action = BatteryLimiterEngine.evaluate(config: config, snapshot: snapshot, smcState: smcState)
+        let arguments = action.shouldInhibitCharging
+            ? ["inhibit-charging"] + (action.desiredMagSafeLED == .green ? ["--green-led"] : [])
+            : ["enable-charging"]
+        run(helper, arguments, cancelled: "Команда отменена.") { service in
+            service.statusMessage = action.shouldInhibitCharging
+                ? "Зарядка приостановлена до следующей команды."
+                : "Обычная зарядка включена."
         }
     }
 
     public func resetSMC() {
-        guard let helper = helperExecutablePath() else {
-            lastError = "Не найден helper-модуль macguard-smc."
-            return
+        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
+        updateConfig {
+            $0.enabled = false
+            $0.topUpOnce = false
+            $0.heatProtectionEnabled = false
         }
+        run(helper, ["reset"], cancelled: "Сброс отменён.") { service in
+            service.statusMessage = "Ограничения сняты, Mac заряжается как обычно."
+        }
+    }
+
+    private func reportMissingHelper() {
+        lastError = "Не найден helper-модуль macguard-smc внутри приложения."
+    }
+
+    private func run(
+        _ helper: String, _ arguments: [String], cancelled: String,
+        onSuccess: @escaping @MainActor @Sendable (BatteryService) -> Void
+    ) {
+        guard !isWorking else { return }
         isWorking = true
         lastError = nil
-        updateConfig { $0.enabled = false; $0.topUpOnce = false }
-        runPrivileged(shellCommand: "\(shellEscape(helper)) reset") { [weak self] success, output in
-            guard let self else { return }
-            self.isWorking = false
-            if success {
-                self.statusMessage = "SMC сброшен — зарядка восстановлена в обычный режим."
-            } else {
-                self.lastError = output.isEmpty ? "Сброс отменён." : output
-            }
-            self.refresh()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = HelperLocator.runAsAdministrator(helper, arguments)
+            await self?.finish(result, cancelled: cancelled, onSuccess: onSuccess)
         }
     }
 
-    private func shellEscape(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private func runPrivileged(shellCommand: String, completion: @escaping @MainActor (Bool, String) -> Void) {
-        let appleScriptEscaped = shellCommand
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let scriptSource = "do shell script \"\(appleScriptEscaped)\" with administrator privileges"
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", scriptSource]
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-            do {
-                try p.run()
-                p.waitUntilExit()
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let combined = (String(data: errData, encoding: .utf8) ?? "") + (String(data: outData, encoding: .utf8) ?? "")
-                let ok = (p.terminationStatus == 0)
-                Task { @MainActor in
-                    completion(ok, combined.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-            } catch {
-                Task { @MainActor in
-                    completion(false, error.localizedDescription)
-                }
-            }
+    private func finish(_ result: ProcessRunner.Result, cancelled: String, onSuccess: @MainActor (BatteryService) -> Void) {
+        isWorking = false
+        if result.succeeded {
+            onSuccess(self)
+        } else if result.stderr.contains("-128") {
+            lastError = cancelled
+        } else {
+            let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastError = detail.isEmpty ? "Команда не выполнена." : detail
         }
+        refresh()
     }
 }

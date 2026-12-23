@@ -1,5 +1,4 @@
 import SwiftUI
-import Charts
 import AppKit
 import SharedCore
 
@@ -10,211 +9,232 @@ struct DiskExplorerView: View {
     @State private var children: [FolderChildItem] = []
     @State private var isLoading: Bool = false
     @State private var includeHidden: Bool = true
+    @State private var hovered: FolderChildItem?
+    /// Identifies the newest request: a slow answer for a folder the user has already left is ignored.
+    @State private var activeLoad: CancelFlag?
+    @State private var showBasketConfirm: Bool = false
 
     private let home = FileManager.default.homeDirectoryForCurrentUser
 
-    private var chartSlices: [(name: String, bytes: Int64)] {
-        let top = children.prefix(7).map { ($0.name, $0.sizeBytes) }
-        let rest = children.dropFirst(7).reduce(Int64(0)) { $0 + $1.sizeBytes }
-        var arr = Array(top)
-        if rest > 0 { arr.append(("Остальное", rest)) }
-        return arr.filter { $0.1 > 0 }
-    }
-
-    private var breadcrumbs: [URL] {
-        var parts: [URL] = []
-        var u = currentURL.standardizedFileURL
-        while true {
-            parts.insert(u, at: 0)
-            let parent = u.deletingLastPathComponent()
-            if parent.path == u.path { break }
-            u = parent
-        }
-        return parts
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Карта диска")
-                            .font(.system(size: 26, weight: .bold))
-                        Text("Показывает абсолютно все файлы и скрытые папки, отсортированные от самых больших к меньшим.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("Скрытые файлы", isOn: $includeHidden)
-                        .toggleStyle(.checkbox)
-                        .onChange(of: includeHidden) { _, _ in loadDirectory(currentURL) }
-                    Button("Выбрать папку...") { pickFolder() }
-                }
-
-                HStack(spacing: 6) {
-                    quickChip("Дом (~)", url: home)
-                    quickChip("~/Library", url: home.appendingPathComponent("Library"))
-                    quickChip("Application Support", url: home.appendingPathComponent("Library/Application Support"))
-                    quickChip("~/.cache", url: home.appendingPathComponent(".cache"))
-                    quickChip("Загрузки", url: home.appendingPathComponent("Downloads"))
-                    quickChip("Программы", url: URL(fileURLWithPath: "/Applications"))
-                    Spacer()
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, bURL in
-                            if idx > 0 {
-                                Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.tertiary)
-                            }
-                            Button(bURL.path == "/" ? "Mac" : bURL.lastPathComponent) {
-                                loadDirectory(bURL)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(idx == breadcrumbs.count - 1 ? .bold : .regular))
-                            .foregroundStyle(idx == breadcrumbs.count - 1 ? .primary : .secondary)
-                        }
-                    }
-                }
-            }
-            .padding(18)
-
+            header
             Divider()
-
             if isLoading {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("Подсчёт размеров в «\(currentURL.lastPathComponent)»...")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                loadingState
+            } else if children.isEmpty {
+                emptyState
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if !chartSlices.isEmpty {
-                            CardSurface {
-                                HStack(spacing: 24) {
-                                    Chart(chartSlices, id: \.name) { slice in
-                                        SectorMark(
-                                            angle: .value("Байт", slice.bytes),
-                                            innerRadius: .ratio(0.58),
-                                            angularInset: 1.5
-                                        )
-                                        .cornerRadius(4)
-                                        .foregroundStyle(by: .value("Имя", slice.name))
-                                    }
-                                    .chartLegend(position: .trailing, alignment: .center)
-                                    .frame(height: 190)
-                                }
-                            }
-                        }
-
-                        VStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        TreemapView(
+                            items: children,
+                            isInBasket: { store.isInBasket($0.url) },
+                            onOpen: { load($0.url) },
+                            onToggleBasket: { store.toggleBasket($0) },
+                            hovered: $hovered
+                        )
+                        .frame(height: 340)
+                        infoLine
+                        LazyVStack(spacing: 6) {
                             ForEach(children) { child in
-                                HStack(spacing: 12) {
-                                    FileIconView(path: child.url.path, size: 28)
-
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 6) {
-                                            Text(child.name)
-                                                .font(.subheadline.weight(.semibold))
-                                                .lineLimit(1)
-                                            if child.isHidden {
-                                                Text("скрытый")
-                                                    .font(.system(size: 9, weight: .semibold))
-                                                    .padding(.horizontal, 5).padding(.vertical, 1.5)
-                                                    .foregroundStyle(.orange)
-                                                    .background(Color.orange.opacity(0.14), in: Capsule())
-                                            }
-                                            if child.isHardProtected {
-                                                Image(systemName: "lock.shield.fill").font(.caption2).foregroundStyle(.blue)
-                                            }
-                                        }
-                                        GeometryReader { geo in
-                                            ZStack(alignment: .leading) {
-                                                Capsule().fill(Color.secondary.opacity(0.12))
-                                                Capsule()
-                                                    .fill(child.isHidden ? Color.orange.opacity(0.8) : Color.blue.opacity(0.8))
-                                                    .frame(width: max(4, geo.size.width * CGFloat(min(100, child.percentOfParent) / 100.0)))
-                                            }
-                                        }
-                                        .frame(height: 5)
-                                    }
-
-                                    Spacer()
-
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        Text(RUFormat.bytes(child.sizeBytes))
-                                            .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
-                                        Text(String(format: "%.1f%%", child.percentOfParent))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .frame(width: 82, alignment: .trailing)
-
-                                    HStack(spacing: 5) {
-                                        if child.isDirectory {
-                                            Button {
-                                                loadDirectory(child.url)
-                                            } label: {
-                                                Image(systemName: "arrow.right.circle")
-                                            }
-                                            .controlSize(.small)
-                                            .help("Открыть папку")
-                                        }
-                                        Button {
-                                            revealInFinder(child.url)
-                                        } label: {
-                                            Image(systemName: "folder")
-                                        }
-                                        .controlSize(.small)
-
-                                        if !child.isHardProtected {
-                                            Button("В Корзину") {
-                                                store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Карта диска: \(child.name)", permanent: false)
-                                                children.removeAll { $0.id == child.id }
-                                            }
-                                            .controlSize(.small)
-                                        }
-                                    }
-                                }
-                                .padding(10)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
-                                .contentShape(Rectangle())
-                                .onTapGesture(count: 2) {
-                                    if child.isDirectory { loadDirectory(child.url) }
-                                }
+                                DiskRow(child: child, isPicked: store.isInBasket(child.url), store: store) { load(child.url) }
                             }
                         }
                     }
                     .padding(18)
                 }
             }
+            if !store.basket.isEmpty { basketBar }
         }
-        .onAppear {
-            if children.isEmpty {
-                loadDirectory(currentURL)
+        .onAppear { if children.isEmpty { load(currentURL) } }
+        .onDisappear { activeLoad?.cancel() }
+        .onChange(of: store.isDeleting) { _, isDeleting in
+            // Refresh after a deletion, so the map shows what is really on the disk.
+            if !isDeleting { load(currentURL, quietly: true) }
+        }
+        .alert("Переместить собранное в Корзину?", isPresented: $showBasketConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("В Корзину (\(RUFormat.bytes(store.basketBytes)))", role: .destructive) { store.trashBasket() }
+        } message: {
+            Text("\(RUFormat.items(store.basket.count)) общим объёмом \(RUFormat.bytes(store.basketBytes)). Отменить можно через ⌘Z.")
+        }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ScreenHeader(
+                title: "Карта диска",
+                subtitle: "Площадь плитки показывает место на диске. Клик открывает папку, ⌘-клик кладёт её в корзину сбора."
+            ) {
+                HStack {
+                    Toggle("Скрытые файлы", isOn: $includeHidden)
+                        .toggleStyle(.checkbox)
+                        .onChange(of: includeHidden) { _, _ in load(currentURL) }
+                    Button("Выбрать папку...") { pickFolder() }
+                }
+            }
+            HStack(spacing: 6) {
+                quickChip("Дом (~)", home)
+                quickChip("~/Library", home.appendingPathComponent("Library"))
+                quickChip("Application Support", home.appendingPathComponent("Library/Application Support"))
+                quickChip("Загрузки", home.appendingPathComponent("Downloads"))
+                quickChip("Программы", URL(fileURLWithPath: "/Applications"))
+                quickChip("Весь диск", URL(fileURLWithPath: "/"))
+                Spacer()
+            }
+            breadcrumbBar
+        }
+        .padding(18)
+    }
+
+    private var breadcrumbs: [URL] {
+        var parts: [URL] = []
+        var url = currentURL.standardizedFileURL
+        while true {
+            parts.insert(url, at: 0)
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path { return parts }
+            url = parent
+        }
+    }
+
+    private var breadcrumbBar: some View {
+        let parts = breadcrumbs
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(Array(parts.enumerated()), id: \.offset) { index, url in
+                    if index > 0 {
+                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.tertiary)
+                    }
+                    Button(url.path == "/" ? "Mac" : url.lastPathComponent) { load(url) }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(index == parts.count - 1 ? .bold : .regular))
+                        .foregroundStyle(index == parts.count - 1 ? .primary : .secondary)
+                }
             }
         }
     }
 
-    private func quickChip(_ title: String, url: URL) -> some View {
-        let active = currentURL.standardizedFileURL.path == url.standardizedFileURL.path
-        return Button(title) { loadDirectory(url) }
+    private func quickChip(_ title: String, _ url: URL) -> some View {
+        let isActive = currentURL.standardizedFileURL.path == url.standardizedFileURL.path
+        return Button(title) { load(url) }
             .font(.caption.weight(.medium))
             .controlSize(.small)
             .buttonStyle(.bordered)
-            .tint(active ? .blue : .secondary)
+            .tint(isActive ? .blue : .secondary)
     }
 
-    private func loadDirectory(_ url: URL) {
+    // MARK: - Content
+
+    private var loadingState: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text("Подсчёт размеров в «\(currentURL.lastPathComponent)»...")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "folder").font(.system(size: 40)).foregroundStyle(.secondary)
+            Text("Папка пуста или macOS не разрешает её читать").foregroundStyle(.secondary)
+            if !store.hasFullDiskAccess {
+                Button("Открыть «Доступ к диску»") { SystemSettings.openFullDiskAccess() }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var infoLine: some View {
+        HStack(spacing: 14) {
+            if let hovered {
+                Text(hovered.url.path)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Text("\(RUFormat.bytes(hovered.sizeBytes)) · \(String(format: "%.1f%%", hovered.percentOfParent))")
+                    .monospacedDigit()
+            } else {
+                ForEach(presentKinds, id: \.self) { kind in
+                    HStack(spacing: 4) {
+                        Circle().fill(kind.color).frame(width: 8, height: 8)
+                        Text(kind.title)
+                    }
+                }
+                Spacer()
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(height: 16)
+    }
+
+    private var presentKinds: [DiskItemKind] {
+        let present = Set(children.map { DiskItemKind($0) })
+        return DiskItemKind.allCases.filter { present.contains($0) }
+    }
+
+    // MARK: - Basket
+
+    private var basketBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                Image(systemName: "basket.fill").foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Корзина сбора: \(RUFormat.items(store.basket.count)) · \(RUFormat.bytes(store.basketBytes))")
+                        .font(.subheadline.weight(.semibold))
+                    Text(store.basket.map(\.title).joined(separator: ", "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Menu("Состав") {
+                    ForEach(store.basket) { item in
+                        Button("Убрать «\(item.title)» (\(RUFormat.bytes(item.sizeBytes)))") {
+                            store.basket.removeAll { $0.id == item.id }
+                        }
+                    }
+                }
+                .frame(width: 100)
+                Button("Очистить") { store.basket.removeAll() }
+                Button(role: .destructive) {
+                    showBasketConfirm = true
+                } label: {
+                    Label("В Корзину", systemImage: "trash.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(store.isDeleting)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(.regularMaterial)
+        }
+    }
+
+    // MARK: - Loading
+
+    private func load(_ url: URL, quietly: Bool = false) {
+        activeLoad?.cancel()
+        let flag = CancelFlag()
+        activeLoad = flag
         currentURL = url
-        isLoading = true
+        hovered = nil
+        if !quietly { isLoading = true }
         let showHidden = includeHidden
         Task.detached(priority: .userInitiated) {
-            let items = HiddenDataScanner.scanDirectoryChildren(at: url, includeHidden: showHidden, maxChildren: 80)
+            let items = HiddenDataScanner.scanDirectoryChildren(
+                at: url, includeHidden: showHidden, maxChildren: 120, isCancelled: { flag.isCancelled }
+            )
             await MainActor.run {
+                guard !flag.isCancelled else { return }
                 children = items
                 isLoading = false
             }
@@ -226,8 +246,64 @@ struct DiskExplorerView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.showsHiddenFiles = true
-        if panel.runModal() == .OK, let u = panel.url {
-            loadDirectory(u)
+        if panel.runModal() == .OK, let url = panel.url { load(url) }
+    }
+}
+
+private struct DiskRow: View {
+    let child: FolderChildItem
+    let isPicked: Bool
+    var store: ScannerStore
+    let onOpen: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            FileIconView(path: child.url.path, size: 28)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(child.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if child.isHardProtected {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                            .help("Защищено: компонент macOS или папка верхнего уровня")
+                    }
+                }
+                ProgressView(value: min(100, child.percentOfParent), total: 100)
+                    .progressViewStyle(.linear)
+                    .tint(DiskItemKind(child).color)
+            }
+            SizeText(bytes: child.sizeBytes, logicalBytes: child.logicalBytes)
+                .frame(width: 130, alignment: .trailing)
+            HStack(spacing: 5) {
+                Button(action: onOpen) { Image(systemName: "arrow.right.circle") }
+                    .help("Открыть папку")
+                    .disabled(!child.isDirectory)
+                Button { revealInFinder(child.url) } label: { Image(systemName: "folder") }
+                    .help("Показать в Finder")
+                Button { store.toggleBasket(child) } label: {
+                    Image(systemName: isPicked ? "basket.fill" : "basket")
+                        .foregroundStyle(isPicked ? .red : .primary)
+                }
+                .help(isPicked ? "Убрать из корзины сбора" : "Добавить в корзину сбора")
+                .disabled(child.isHardProtected)
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+        .onTapGesture(count: 2) { if child.isDirectory { onOpen() } }
+        .contextMenu {
+            Button("Показать в Finder") { revealInFinder(child.url) }
+            Button("Скопировать путь") { copyPathToClipboard(child.url) }
+            if !child.isHardProtected {
+                Divider()
+                Button("Переместить в Корзину", role: .destructive) {
+                    store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Карта диска: \(child.name)")
+                }
+            }
         }
     }
 }

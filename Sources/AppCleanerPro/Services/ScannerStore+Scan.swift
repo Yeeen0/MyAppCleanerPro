@@ -1,0 +1,301 @@
+import Foundation
+import SharedCore
+
+extension ScannerStore {
+    // MARK: - Saved results
+
+    /// Reads the last scan off the main thread, so the window appears at once however large the file is.
+    func loadSavedScan() {
+        isLoadingSavedScan = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let snapshot = ScanCacheStore.load()
+            let records = ScanCacheStore.loadScanHistory()
+            let cleanups = CleanupService.loadHistory()
+            await self?.showSaved(snapshot, records: records, cleanups: cleanups)
+            guard let snapshot else { return }
+
+            // Quietly drop what has been removed outside the app since then.
+            let missing = Self.missingPaths(in: snapshot)
+            let trash = Self.measureTrash()
+            await self?.finishLoading(missing: missing, trash: trash)
+        }
+    }
+
+    private func showSaved(_ snapshot: SavedScanSnapshot?, records: [ScanHistoryRecord], cleanups: [CleanupHistoryEntry]) {
+        isLoadingSavedScan = false
+        scanHistory = records
+        history = cleanups
+        // The user may already have started a new scan.
+        guard let snapshot, !isScanning, !hasCompletedScan else { return }
+        apps = snapshot.apps
+        clutter = DuplicateGroupReconciler.normalized(snapshot.clutter)
+        steamAudit = snapshot.steamAudit
+        hiddenHeavyItems = snapshot.hiddenHeavyItems
+        appInternalAudits = snapshot.appInternalAudits
+        trashBytes = snapshot.trashBytes
+        lastScanDate = snapshot.savedAt
+        lastScanDuration = snapshot.durationSeconds
+        hasCompletedScan = true
+        loadedFromCache = true
+        refreshTotals()
+    }
+
+    private func finishLoading(missing: Set<String>, trash: Int64) {
+        trashBytes = trash
+        guard loadedFromCache, !missing.isEmpty else { return }
+        removeFromState(missing)
+    }
+
+    nonisolated static func missingPaths(in snapshot: SavedScanSnapshot) -> Set<String> {
+        let urls = snapshot.apps.map(\.url) + snapshot.clutter.map(\.url)
+            + snapshot.hiddenHeavyItems.map(\.url) + snapshot.appInternalAudits.flatMap(\.items).map(\.url)
+        return Set(urls.map(\.standardizedFileURL.path).filter { !MetadataHelper.entryExists(atPath: $0) })
+    }
+
+    nonisolated static func measureTrash() -> Int64 {
+        MetadataHelper.fastDirectorySizeIncludingHidden(
+            at: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+        )
+    }
+
+    func persistCurrentScanSnapshot() {
+        guard hasCompletedScan else { return }
+        let snapshot = SavedScanSnapshot(
+            savedAt: lastScanDate ?? Date(),
+            durationSeconds: lastScanDuration ?? 0,
+            apps: apps,
+            clutter: clutter,
+            steamAudit: steamAudit,
+            hiddenHeavyItems: hiddenHeavyItems,
+            appInternalAudits: appInternalAudits,
+            trashBytes: trashBytes
+        )
+        SnapshotWriter.shared.save(snapshot)
+    }
+
+    public func clearSavedScan() {
+        SnapshotWriter.shared.clear()
+        apps.removeAll()
+        clutter.removeAll()
+        hiddenHeavyItems.removeAll()
+        appInternalAudits.removeAll()
+        growth.removeAll()
+        steamAudit = .empty
+        hasCompletedScan = false
+        loadedFromCache = false
+        lastScanDate = nil
+        lastScanDuration = nil
+        refreshTotals()
+        showToast("Сохранённый скан очищен")
+    }
+
+    // MARK: - Full scan
+
+    private struct ScanResult: Sendable {
+        let snapshot: SavedScanSnapshot
+        let history: [ScanHistoryRecord]
+        let growth: [ScanGrowthItem]
+    }
+
+    public func startFullScan() {
+        guard !isScanning else { return }
+        let flag = CancelFlag()
+        let currentSettings = settings
+        scanFlag = flag
+        isScanning = true
+        isStoppingScan = false
+        scanProgress = 0.02
+        scanPhase = "Подготовка к полному сканированию Mac..."
+        scannedCount = 0
+        hasFullDiskAccess = CleanupService.hasFullDiskAccess()
+
+        let store = WeakRef(self)
+        Task.detached(priority: .userInitiated) {
+            let result = Self.performScan(settings: currentSettings, flag: flag) { phase, count, fraction in
+                Task { @MainActor in store.value?.showProgress(phase: phase, count: count, fraction: fraction) }
+            }
+            await store.value?.finishScan(result)
+        }
+    }
+
+    /// The scan really ends when the background work notices the flag; until then the button says "stopping".
+    /// Results of a stopped scan are thrown away. They used to replace the good ones, on screen and on disk.
+    public func cancelScan() {
+        guard isScanning else { return }
+        scanFlag?.cancel()
+        isStoppingScan = true
+        scanPhase = "Останавливаю сканирование..."
+    }
+
+    private func showProgress(phase: String, count: Int, fraction: Double) {
+        guard isScanning, !isStoppingScan else { return }
+        scanPhase = phase
+        scannedCount = count
+        // Parallel workers report out of order, and a bar that jumps back looks broken.
+        scanProgress = max(scanProgress, fraction)
+    }
+
+    private func finishScan(_ result: ScanResult?) {
+        scanFlag = nil
+        isScanning = false
+        isStoppingScan = false
+        guard let result else {
+            scanPhase = "Сканирование остановлено"
+            scanProgress = 0
+            showToast("Сканирование остановлено, прежние результаты сохранены")
+            return
+        }
+        scanGeneration += 1
+        let snapshot = result.snapshot
+        apps = snapshot.apps
+        clutter = snapshot.clutter
+        steamAudit = snapshot.steamAudit
+        appInternalAudits = snapshot.appInternalAudits
+        hiddenHeavyItems = snapshot.hiddenHeavyItems
+        trashBytes = snapshot.trashBytes
+        lastScanDuration = snapshot.durationSeconds
+        lastScanDate = snapshot.savedAt
+        scanHistory = result.history
+        growth = result.growth
+        loadedFromCache = false
+        hasCompletedScan = true
+        scanProgress = 1.0
+        scanPhase = "Сканирование завершено"
+        refreshTotals()
+        showToast(String(format: "Скан завершён за %.1f сек и сохранён", snapshot.durationSeconds))
+    }
+
+    nonisolated private static func performScan(
+        settings: AppSettings,
+        flag: CancelFlag,
+        report: @escaping @Sendable (_ phase: String, _ count: Int, _ fraction: Double) -> Void
+    ) -> ScanResult? {
+        let startedAt = Date()
+        let throttle = ProgressThrottle()
+        let isCancelled: @Sendable () -> Bool = { flag.isCancelled }
+        DirectorySizeCache.shared.beginSession()
+        defer { DirectorySizeCache.shared.endSession() }
+
+        let foundApps = AppScanner().scanAllApps(
+            settings: settings,
+            onProgress: { if throttle.shouldPass() { report($0.phase, $0.scannedCount, $0.fraction * 0.55) } },
+            isCancelled: isCancelled
+        )
+        if flag.isCancelled { return nil }
+
+        let foundClutter = DeepDiskScanner().scanAll(
+            installedApps: foundApps,
+            settings: settings,
+            onProgress: { report($0.phase, foundApps.count + $0.scannedCount, 0.55 + $0.fraction * 0.35) },
+            isCancelled: isCancelled
+        )
+        if flag.isCancelled { return nil }
+
+        report("Анализ скрытых данных всех приложений и Steam...", foundApps.count + foundClutter.count, 0.90)
+        let steam = HiddenDataScanner.scanSteam()
+        let audits = HiddenDataScanner.scanAllAppsInternalData(installedApps: foundApps, isCancelled: isCancelled)
+        let heavy = HiddenDataScanner.scanHiddenHeavyItems(isCancelled: isCancelled)
+        let trash = measureTrash()
+        if flag.isCancelled { return nil }
+
+        let snapshot = SavedScanSnapshot(
+            savedAt: Date(),
+            durationSeconds: Date().timeIntervalSince(startedAt),
+            apps: foundApps,
+            clutter: foundClutter,
+            steamAudit: steam,
+            hiddenHeavyItems: heavy,
+            appInternalAudits: audits,
+            trashBytes: trash
+        )
+        SnapshotWriter.shared.save(snapshot)
+
+        let sizes = ScanSizeIndex(snapshot: snapshot)
+        let growth = ScanGrowth.load().map { ScanGrowth.compare(previous: $0, current: sizes) } ?? []
+        ScanGrowth.save(sizes)
+
+        let totals = ScanSummary(apps: foundApps, clutter: foundClutter, audits: [])
+        ScanCacheStore.appendScanHistory(ScanHistoryRecord(
+            date: snapshot.savedAt,
+            durationSeconds: snapshot.durationSeconds,
+            appsCount: foundApps.count,
+            clutterCount: foundClutter.count,
+            reclaimableBytes: (totals.reclaimable[.mustDelete] ?? 0) + (totals.reclaimable[.recommended] ?? 0),
+            freeDiskBytes: DiskOverview.readCurrentVolume().freeBytes
+        ))
+        return ScanResult(snapshot: snapshot, history: ScanCacheStore.loadScanHistory(), growth: growth)
+    }
+
+    // MARK: - Partial refreshes
+
+    public func refreshHiddenAndSteam() {
+        guard !isRefreshingHidden, !isScanning else { return }
+        isRefreshingHidden = true
+        let currentApps = apps
+        Task.detached(priority: .userInitiated) { [weak self] in
+            DirectorySizeCache.shared.beginSession()
+            defer { DirectorySizeCache.shared.endSession() }
+            let steam = HiddenDataScanner.scanSteam()
+            let audits = HiddenDataScanner.scanAllAppsInternalData(installedApps: currentApps)
+            let heavy = HiddenDataScanner.scanHiddenHeavyItems()
+            await self?.applyHidden(steam: steam, audits: audits, heavy: heavy, trash: Self.measureTrash())
+        }
+    }
+
+    private func applyHidden(steam: SteamAuditResult, audits: [AppInternalAuditGroup], heavy: [HiddenDataItem], trash: Int64) {
+        isRefreshingHidden = false
+        steamAudit = steam
+        appInternalAudits = audits
+        hiddenHeavyItems = heavy
+        trashBytes = trash
+        refreshTotals()
+        persistCurrentScanSnapshot()
+    }
+
+    public func refreshTrashSize() {
+        Task.detached(priority: .utility) { [weak self] in
+            let size = Self.measureTrash()
+            await self?.setTrashSize(size)
+        }
+    }
+
+    private func setTrashSize(_ size: Int64) { trashBytes = size }
+
+    public func inspectDroppedURLs(_ urls: [URL]) {
+        guard let first = urls.first(where: { $0.pathExtension.lowercased() == "app" }) else {
+            showToast("Перетащите файл приложения с расширением .app")
+            return
+        }
+        let currentSettings = settings
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let inspected = AppScanner().inspectSingleApp(at: first, settings: currentSettings)
+            await self?.inspect(inspected)
+        }
+    }
+
+    private func inspect(_ app: InstalledAppItem) { inspectedApp = app }
+
+    /// Recomputes everything derived from the results. Called once after each change.
+    func refreshTotals() {
+        summary = ScanSummary(apps: apps, clutter: clutter, audits: appInternalAudits)
+        diskOverview = DiskOverview.readCurrentVolume(
+            mustDeleteBytes: summary.reclaimable[.mustDelete] ?? 0,
+            recommendedBytes: summary.reclaimable[.recommended] ?? 0,
+            reviewBytes: summary.reclaimable[.review] ?? 0
+        )
+    }
+}
+
+/// Writes `last-scan.json` in order: a slow older write can no longer land after a newer one.
+final class SnapshotWriter: Sendable {
+    static let shared = SnapshotWriter()
+    private let queue = DispatchQueue(label: "com.appcleanerpro.snapshot", qos: .utility)
+
+    func save(_ snapshot: SavedScanSnapshot) {
+        queue.async { ScanCacheStore.save(snapshot) }
+    }
+
+    func clear() {
+        queue.async { ScanCacheStore.clear() }
+    }
+}

@@ -2,7 +2,7 @@ import SwiftUI
 import SharedCore
 
 struct BatteryView: View {
-    @Bindable var battery: BatteryService
+    var battery: BatteryService
 
     @State private var extendedRange: Bool = false
     @State private var showSMCDiagnostics: Bool = false
@@ -18,14 +18,21 @@ struct BatteryView: View {
                     daemonUpdateBanner
                 }
                 heroChargeCard
+                PowerFlowCard(battery: battery)
                 controlCard
                 telemetryGrid
+                BatteryHistoryCard(battery: battery)
                 daemonCard
                 smcDiagnosticsCard
             }
             .padding(20)
         }
-        .onAppear { battery.refresh() }
+        .onAppear {
+            // A limit below 80% needs the wide slider, otherwise the knob would show 80%.
+            if battery.config.limitPercent < 80 { extendedRange = true }
+            battery.beginLiveUpdates()
+        }
+        .onDisappear { battery.endLiveUpdates() }
     }
 
     private var header: some View {
@@ -55,7 +62,7 @@ struct BatteryView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Обновите фоновый сервис до v\(BatteryDaemonStatus.currentDaemonVersion)")
                         .font(.headline)
-                    Text("Чтобы заработали зелёный индикатор MagSafe (ACLC), остановка зарядки во сне и сохранение лимита при выключении Mac, нажмите кнопку ниже и один раз введите пароль.")
+                    Text("Новая версия возвращает питание от адаптера перед сном и выключением, не даёт батарее разрядиться ниже 25% и умеет ставить зарядку на паузу при перегреве. Нажмите кнопку и один раз введите пароль.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -75,12 +82,13 @@ struct BatteryView: View {
     private var heroChargeCard: some View {
         let pct = battery.snapshot?.currentCapacity ?? 0
         let limit = battery.config.limitPercent
-        let hystFloor = max(20, limit - battery.config.hysteresisPercent)
+        let hystFloor = battery.config.resumePercent
         let ext = battery.snapshot?.externalConnected ?? false
         let chg = battery.snapshot?.isCharging ?? false
         let inhibited = battery.smcState.chargingInhibited
 
         let stateColor: Color = {
+            if battery.isHeatPaused { return .orange }
             if inhibited { return .blue }
             if chg { return .green }
             if pct <= 20 { return .red }
@@ -90,6 +98,9 @@ struct BatteryView: View {
         let powerFlowText: String = {
             if battery.smcState.adapterInhibited {
                 return "Питание от батареи (адаптер временно отключён для разрядки до \(limit)%)"
+            }
+            if battery.isHeatPaused {
+                return "Батарея остывает, зарядка продолжится позже"
             }
             if ext && inhibited {
                 return "Адаптер ⟶ Mac напрямую (батарея на паузе \(pct)%)"
@@ -328,6 +339,8 @@ struct BatteryView: View {
 
                 Divider()
 
+                HeatProtectionControl(battery: battery)
+
                 Toggle(isOn: greenLedBinding) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Зелёный свет на адаптере MagSafe при достижении лимита")
@@ -352,7 +365,7 @@ struct BatteryView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Удерживать запрет зарядки при выключении Mac")
                             .font(.subheadline.weight(.medium))
-                        Text("Не сбрасывает SMC-блокировку при выключении Mac. Важно: на Apple Silicon без запущенной macOS контроллер не следит за процентом с нуля — выключение удерживает паузу, если Mac уже заряжен до лимита (и кабель не переподключался).")
+                        Text("Не сбрасывает SMC-блокировку при выключении Mac. Важно: на Apple Silicon без запущенной macOS контроллер не следит за процентом с нуля — пауза сохраняется, только если Mac уже заряжен до лимита. Если заряд ниже, выключенный Mac будет заряжаться до 100%.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -449,8 +462,8 @@ struct BatteryView: View {
                              : "Требуется фоновый сервис для постоянного удержания лимита")
                             .font(.headline)
                         Text(battery.daemonRunning
-                             ? "Сервис com.appcleanerpro.batteryd (PID \(battery.daemonStatus?.daemonPID ?? 0)) автоматически следит за уровнем заряда каждые 5 секунд."
-                             : "Нажмите «Установить фоновый сервис» и один раз введите пароль macOS — после этого ползунок 80–100% работает мгновенно и даже при закрытом окне.")
+                             ? "Сервис com.appcleanerpro.batteryd (PID \(battery.daemonPID)) следит за зарядом каждые 5 секунд, а когда делать нечего, реже."
+                             : "Нажмите «Установить фоновый сервис» и один раз введите пароль macOS — после этого лимит работает и при закрытом окне.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -534,6 +547,11 @@ struct BatteryView: View {
                     if let err = battery.smcState.openError {
                         Text(err).font(.caption).foregroundStyle(.red)
                     } else {
+                        if !battery.fanSpeeds.isEmpty {
+                            Text("Вентиляторы: " + battery.fanSpeeds.map { "\($0) об/мин" }.joined(separator: ", "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Text("Доступные методы: \(battery.smcState.supportedMethods.joined(separator: ", "))")
                             .font(.caption)
                             .foregroundStyle(.secondary)

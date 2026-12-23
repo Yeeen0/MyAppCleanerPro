@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import SharedCore
 
 extension SafetyCategory {
@@ -46,6 +47,8 @@ final class IconCache: @unchecked Sendable {
 
     private init() {
         cache.countLimit = 400
+        // A 64-point icon with its Retina version takes about 80 KB.
+        cache.totalCostLimit = 32 * 1_048_576
     }
 
     func icon(forPath path: String) -> NSImage {
@@ -53,11 +56,29 @@ final class IconCache: @unchecked Sendable {
         if let hit = cache.object(forKey: key) {
             return hit
         }
+        // System icons carry every size up to 1024 px. Drawing one small bitmap keeps the cache light.
         let raw = NSWorkspace.shared.icon(forFile: path)
-        let copy = (raw.copy() as? NSImage) ?? raw
-        copy.size = NSSize(width: 64, height: 64)
-        cache.setObject(copy, forKey: key)
-        return copy
+        let side: CGFloat = 64
+        let icon = NSImage(size: NSSize(width: side, height: side))
+        icon.addRepresentation(Self.bitmap(of: raw, side: side))
+        cache.setObject(icon, forKey: key, cost: Int(side * 2 * side * 2 * 4))
+        return icon
+    }
+
+    private static func bitmap(of image: NSImage, side: CGFloat) -> NSImageRep {
+        let pixels = Int(side * 2)
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            return image.representations.first ?? NSImageRep()
+        }
+        bitmap.size = NSSize(width: side, height: side)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        image.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap
     }
 }
 
@@ -169,13 +190,109 @@ struct CardSurface<Content: View>: View {
     }
 }
 
+enum SystemSettings {
+    static func openFullDiskAccess() { open("com.apple.preference.security?Privacy_AllFiles") }
+    static func openLoginItems() { open("com.apple.LoginItems-Settings.extension") }
+    static func openExtensions() { open("com.apple.ExtensionsPreferences") }
+
+    private static func open(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:" + pane) { NSWorkspace.shared.open(url) }
+    }
+}
+
+/// Reads dropped file URLs; every drop target in the app shares it.
+enum FileDrop {
+    static func load(_ providers: [NSItemProvider], handler: @escaping @MainActor @Sendable (URL) -> Void) -> Bool {
+        var accepted = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url else { return }
+                Task { @MainActor in handler(url) }
+            }
+        }
+        return accepted
+    }
+}
+
+/// Title, explanation and buttons at the top of a screen.
+struct ScreenHeader<Actions: View>: View {
+    let title: String
+    let subtitle: String
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 28, weight: .bold))
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            actions()
+        }
+    }
+}
+
+struct LoadingRow: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().scaleEffect(0.7)
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 12)
+    }
+}
+
+struct EmptyNote: View {
+    let icon: String
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).foregroundStyle(.secondary)
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 8)
+    }
+}
+
+/// "12,4 ГБ" with "выглядит как 64 ГБ" under it when the file is sparse.
+struct SizeText: View {
+    let bytes: Int64
+    var logicalBytes: Int64?
+    var size: CGFloat = 13
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            Text(RUFormat.bytes(bytes))
+                .font(.system(size: size, weight: .bold, design: .rounded).monospacedDigit())
+            if let logicalBytes {
+                Text("выглядит как \(RUFormat.bytes(logicalBytes))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .help("Finder показывает полный размер файла, но на диске занята только часть. Удаление освободит меньшее число.")
+            }
+        }
+    }
+}
+
 func revealInFinder(_ url: URL) {
     NSWorkspace.shared.activateFileViewerSelecting([url])
 }
 
 func copyPathToClipboard(_ url: URL) {
+    copyToClipboard(url.path)
+}
+
+func copyToClipboard(_ text: String) {
     NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(url.path, forType: .string)
+    NSPasteboard.general.setString(text, forType: .string)
 }
 
 struct FlowLayout: Layout {

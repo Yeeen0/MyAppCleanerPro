@@ -2,7 +2,11 @@ import Foundation
 import CoreServices
 
 public final class SmartDeleteWatcher: @unchecked Sendable {
-    public private(set) var isRunning: Bool = false
+    public var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stream != nil
+    }
 
     private let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
     private let queue = DispatchQueue(label: "com.appcleanerpro.smartdelete", qos: .utility)
@@ -32,7 +36,9 @@ public final class SmartDeleteWatcher: @unchecked Sendable {
     }
 
     public func start() {
-        guard !isRunning else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard stream == nil else { return }
         let pathToWatch = trashURL.path as CFString
         let pathsToWatch = [pathToWatch] as CFArray
 
@@ -67,7 +73,6 @@ public final class SmartDeleteWatcher: @unchecked Sendable {
         FSEventStreamSetDispatchQueue(newStream, queue)
         if FSEventStreamStart(newStream) {
             stream = newStream
-            isRunning = true
         } else {
             FSEventStreamInvalidate(newStream)
             FSEventStreamRelease(newStream)
@@ -75,15 +80,14 @@ public final class SmartDeleteWatcher: @unchecked Sendable {
     }
 
     public func stop() {
-        guard let s = stream else {
-            isRunning = false
-            return
-        }
-        FSEventStreamStop(s)
-        FSEventStreamInvalidate(s)
-        FSEventStreamRelease(s)
+        lock.lock()
+        let active = stream
         stream = nil
-        isRunning = false
+        lock.unlock()
+        guard let active else { return }
+        FSEventStreamStop(active)
+        FSEventStreamInvalidate(active)
+        FSEventStreamRelease(active)
     }
 
     private func seedExistingTrashApps() {
@@ -109,15 +113,18 @@ public final class SmartDeleteWatcher: @unchecked Sendable {
             let relative = String(std.dropFirst(trashPrefix.count))
             // Only care about top-level .app bundles dropped into ~/.Trash.
             guard !relative.contains("/"), relative.lowercased().hasSuffix(".app") else { continue }
+            guard fm.fileExists(atPath: std) else {
+                // Restored or deleted for good: the same app has to be noticed if it is trashed again.
+                seenPaths.remove(std)
+                continue
+            }
             guard !seenPaths.contains(std) else { continue }
             if let exp = suppressedNames[relative.lowercased()], exp > now {
                 seenPaths.insert(std)
                 continue
             }
-            if fm.fileExists(atPath: std) {
-                seenPaths.insert(std)
-                candidates.append(URL(fileURLWithPath: std))
-            }
+            seenPaths.insert(std)
+            candidates.append(URL(fileURLWithPath: std))
         }
         lock.unlock()
 

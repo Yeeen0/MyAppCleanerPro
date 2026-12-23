@@ -1,11 +1,12 @@
 import SwiftUI
 import Charts
+import AppKit
 import SharedCore
 
 struct DashboardView: View {
     @Bindable var store: ScannerStore
-    @Bindable var battery: BatteryService
-    @Bindable var memory: MemoryService
+    var battery: BatteryService
+    var memory: MemoryService
     @State private var showEmptyTrashConfirm: Bool = false
 
     private var chartCategories: [(category: SafetyCategory, bytes: Int64)] {
@@ -28,7 +29,7 @@ struct DashboardView: View {
                 }
 
                 if store.isScanning {
-                    scanningProgressCard
+                    ScanProgressCard(store: store)
                 }
 
                 storageHeroCard
@@ -38,14 +39,25 @@ struct DashboardView: View {
                 if store.hasCompletedScan {
                     chartsRow
                     smartInsightsSection
-                } else if !store.isScanning {
+                    if !store.growth.isEmpty { growthCard }
+                } else if !store.isScanning && !store.isLoadingSavedScan {
                     emptyScanCallout
                 }
 
-                batterySummaryCard
+                if battery.snapshot != nil {
+                    batterySummaryCard
+                }
                 quickSystemRow
             }
             .padding(20)
+        }
+        .onAppear {
+            battery.beginLiveUpdates()
+            memory.beginLiveUpdates()
+        }
+        .onDisappear {
+            battery.endLiveUpdates()
+            memory.endLiveUpdates()
         }
         .sheet(isPresented: $store.showSafeCleanupConfirm) {
             SafeCleanupConfirmSheet(store: store)
@@ -99,6 +111,7 @@ struct DashboardView: View {
                     Label("Остановить", systemImage: "stop.circle.fill")
                 }
                 .controlSize(.large)
+                .disabled(store.isStoppingScan)
             } else {
                 Button {
                     store.startFullScan()
@@ -126,33 +139,40 @@ struct DashboardView: View {
                 }
                 Spacer()
                 Button("Открыть настройки") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    SystemSettings.openFullDiskAccess()
                 }
                 .controlSize(.small)
             }
         }
     }
 
-    private var scanningProgressCard: some View {
+    /// What has grown since the previous scan. Answers the usual question "where did the space go?".
+    private var growthCard: some View {
         CardSurface {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    ProgressView()
-                        .scaleEffect(0.8)
-                    Text(store.scanPhase)
-                        .font(.headline)
-                    Spacer()
-                    Text("\(Int(store.scanProgress * 100))%")
-                        .font(.headline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                Label("Что выросло с прошлого скана", systemImage: "chart.line.uptrend.xyaxis")
+                    .font(.headline)
+                ForEach(store.growth) { item in
+                    HStack(spacing: 10) {
+                        FileIconView(path: item.path, size: 22)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                            Text(item.path).font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text("+\(RUFormat.bytes(item.deltaBytes))")
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.orange)
+                            Text("сейчас \(RUFormat.bytes(item.currentBytes))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Button { revealInFinder(URL(fileURLWithPath: item.path)) } label: { Image(systemName: "folder") }
+                            .controlSize(.small)
+                            .help("Показать в Finder")
+                    }
                 }
-                ProgressView(value: store.scanProgress)
-                    .tint(.accentColor)
-                Text("Проверено объектов: \(store.scannedCount)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -542,7 +562,7 @@ struct DashboardView: View {
 }
 
 struct SafeCleanupConfirmSheet: View {
-    @Bindable var store: ScannerStore
+    var store: ScannerStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -593,5 +613,32 @@ struct SafeCleanupConfirmSheet: View {
         }
         .padding(20)
         .frame(width: 620)
+    }
+}
+
+/// Separate from the dashboard, so ten progress updates a second redraw only this card and not the charts.
+private struct ScanProgressCard: View {
+    var store: ScannerStore
+
+    var body: some View {
+        CardSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                    Text(store.scanPhase)
+                        .font(.headline)
+                    Spacer()
+                    Text("\(Int(store.scanProgress * 100))%")
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: store.scanProgress)
+                    .tint(.accentColor)
+                Text("Проверено объектов: \(store.scannedCount)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
