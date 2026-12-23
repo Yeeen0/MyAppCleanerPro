@@ -1,6 +1,42 @@
-# AppCleaner Pro v2.4.0
+# AppCleaner Pro
 
-Нативное macOS-приложение (SwiftUI + AppKit + Charts + IOKit + AppleSMC + FinderSync) для глубокой очистки диска, безопасного аудита скрытых внутренних данных всех приложений и аппаратного ограничения зарядки аккумулятора на MacBook (Apple Silicon).
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue?logo=apple&logoColor=white)
+![Apple Silicon](https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-black?logo=apple&logoColor=white)
+![Swift](https://img.shields.io/badge/Swift-5.10%2B-orange?logo=swift&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
+[![Download Latest Release](https://img.shields.io/github/v/release/Yeeen0/MyAppCleanerPro?label=Download&color=brightgreen)](https://github.com/Yeeen0/MyAppCleanerPro/releases/latest)
+
+Нативное open-source macOS-приложение (SwiftUI + AppKit + Charts + IOKit + AppleSMC + FinderSync) для глубокой очистки диска, безопасного аудита скрытых внутренних данных всех приложений и аппаратного ограничения зарядки аккумулятора на MacBook (Apple Silicon).
+
+## Скачать и установить
+
+Готовые сборки доступны на странице [**Releases (последняя версия)**](https://github.com/Yeeen0/MyAppCleanerPro/releases/latest):
+
+- **Рекомендуется:** [`AppCleaner-Pro-v2.4.0-arm64.dmg`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v2.4.0/AppCleaner-Pro-v2.4.0-arm64.dmg) — откройте образ и перетащите **AppCleaner Pro** в папку **Applications**.
+- **Альтернатива:** [`AppCleaner-Pro-v2.4.0-arm64.zip`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v2.4.0/AppCleaner-Pro-v2.4.0-arm64.zip) — распакуйте и переместите в `/Applications`.
+- Контрольные суммы: [`SHA256SUMS.txt`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v2.4.0/SHA256SUMS.txt).
+
+### Первый запуск (Gatekeeper)
+
+Поскольку это открытая сборка с ad-hoc подписью (без платной Apple Developer notarization), macOS может показать предупреждение при первом открытии. Снимите карантин одной командой:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/AppCleaner Pro.app"
+```
+
+Или откройте *Системные настройки → Конфиденциальность и безопасность* и нажмите **«Всё равно открыть»**.
+
+### Быстрая сборка из исходников
+
+```bash
+git clone https://github.com/Yeeen0/MyAppCleanerPro.git && cd MyAppCleanerPro && ./Scripts/bundle_app.sh --install
+```
+
+Для создания DMG/ZIP-артефактов релиза и `SHA256SUMS.txt`:
+
+```bash
+./Scripts/package_release.sh
+```
 
 ## Основные возможности
 
@@ -38,6 +74,7 @@
 
 ```text
 Package.swift                  # Swift Package manifest (macOS 14+)
+LICENSE                        # MIT License
 Sources/
   CSMC/                        # C-мост для чтения/записи ключей AppleSMC
   SharedCore/                  # Модели, сканеры, движок вердиктов, SMC, кэш сканов
@@ -48,6 +85,7 @@ Tests/
   SharedCoreTests/             # Модульные тесты (Swift Testing)
 Scripts/
   bundle_app.sh                # Сборка .app, генерация иконок, подпись изнутри наружу, установка
+  package_release.sh           # Упаковка DMG, ZIP и SHA256SUMS.txt для GitHub Releases
 ```
 
 ## Требования
@@ -55,26 +93,17 @@ Scripts/
 - macOS **14.0+** (тестировано на macOS 15.6 Sequoia, Apple Silicon `M1 Pro`)
 - Swift **5.10+** / Command Line Tools (Xcode не обязателен)
 
-## Сборка, тесты и установка
+## Тестирование и диагностика
 
 ```bash
 # Запуск модульных тестов (Swift Testing)
 swift test --enable-swift-testing --disable-xctest
 
-# Сборка и упаковка .app в ./build/AppCleaner Pro.app
-./Scripts/bundle_app.sh
-
-# Сборка, установка в /Applications/AppCleaner Pro.app и регистрация FinderSync
-./Scripts/bundle_app.sh --install
-```
-
-Для read-only проверки без запуска GUI:
-
-```bash
+# Read-only диагностика без запуска GUI
 "/Applications/AppCleaner Pro.app/Contents/MacOS/AppCleanerPro" --smoke-scan
 "/Applications/AppCleaner Pro.app/Contents/Helpers/macguard-smc" status
 ```
 
 ## Лицензия
 
-Этот проект создан для личного использования и обучения. Все операции с AppleSMC и удалением файлов выполняйте с пониманием их последствий; критические системные файлы macOS (SIP) защищены от удаления.
+Проект распространяется под лицензией [MIT License](LICENSE). Вы можете свободно использовать, изучать, изменять и распространять исходный код. Все операции с AppleSMC и удалением файлов выполняйте с пониманием их последствий; критические системные файлы macOS (SIP) защищены от удаления.
