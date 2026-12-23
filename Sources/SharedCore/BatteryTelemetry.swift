@@ -21,6 +21,7 @@ public struct BatterySnapshot: Codable, Equatable, Sendable {
     public let dailyMaxSoc: Int?
     public let deviceName: String
     public let timestamp: Date
+    public let powerFlow: PowerFlow?
 
     public init(
         currentCapacity: Int,
@@ -41,7 +42,8 @@ public struct BatterySnapshot: Codable, Equatable, Sendable {
         dailyMinSoc: Int?,
         dailyMaxSoc: Int?,
         deviceName: String,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        powerFlow: PowerFlow? = nil
     ) {
         self.currentCapacity = currentCapacity
         self.rawStateOfCharge = rawStateOfCharge
@@ -62,10 +64,37 @@ public struct BatterySnapshot: Codable, Equatable, Sendable {
         self.dailyMaxSoc = dailyMaxSoc
         self.deviceName = deviceName
         self.timestamp = timestamp
+        self.powerFlow = powerFlow
+    }
+
+    /// True when a difference is large enough to redraw the UI. Compares everything the screens display.
+    public func isVisiblyDifferent(from other: BatterySnapshot) -> Bool {
+        currentCapacity != other.currentCapacity
+            || isCharging != other.isCharging
+            || externalConnected != other.externalConnected
+            || fullyCharged != other.fullyCharged
+            || cycleCount != other.cycleCount
+            || healthPercent != other.healthPercent
+            || adapterWatts != other.adapterWatts
+            || timeRemainingMinutes != other.timeRemainingMinutes
+            || abs(amperageMilliamps - other.amperageMilliamps) >= 15
+            || abs(temperatureCelsius - other.temperatureCelsius) >= 0.2
+            || abs((powerFlow?.systemWatts ?? 0) - (other.powerFlow?.systemWatts ?? 0)) >= 0.5
+            || abs((powerFlow?.adapterWatts ?? 0) - (other.powerFlow?.adapterWatts ?? 0)) >= 0.5
     }
 }
 
 public enum BatteryTelemetry {
+    /// Cheap check of a single property, without copying the whole battery dictionary.
+    public static func isExternalPowerConnected() -> Bool {
+        guard let matching = IOServiceMatching("AppleSmartBattery") else { return false }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        let value = IORegistryEntryCreateCFProperty(service, "ExternalConnected" as CFString, kCFAllocatorDefault, 0)
+        return boolValue(value?.takeRetainedValue())
+    }
+
     public static func read() -> BatterySnapshot? {
         guard let matching = IOServiceMatching("AppleSmartBattery") else {
             return nil
@@ -123,6 +152,15 @@ public enum BatteryTelemetry {
         let dailyMaxSoc = intValue(batteryData?["DailyMaxSoc"])
         let deviceName = (props["DeviceName"] as? String) ?? "AppleSmartBattery"
 
+        let telemetry = props["PowerTelemetryData"] as? [String: Any]
+        let flow = PowerFlow.compute(
+            voltageVolts: voltageV,
+            amperageMilliamps: amperageMA,
+            externalConnected: externalConnected,
+            inputMilliwatts: signedInt64Value(telemetry?["SystemPowerIn"]),
+            loadMilliwatts: signedInt64Value(telemetry?["SystemLoad"])
+        )
+
         return BatterySnapshot(
             currentCapacity: currentCapacity,
             rawStateOfCharge: rawSoc,
@@ -142,7 +180,8 @@ public enum BatteryTelemetry {
             dailyMinSoc: dailyMinSoc,
             dailyMaxSoc: dailyMaxSoc,
             deviceName: deviceName,
-            timestamp: Date()
+            timestamp: Date(),
+            powerFlow: flow
         )
     }
 

@@ -23,6 +23,19 @@ public enum VerdictEngine {
         "openvpn"
     ]
 
+    /// Folders of a home directory that are never deleted as a whole. Checked for every user in /Users, not only
+    /// the current one: the helper runs as root, whose own home is /var/root, so the user's folders used to be
+    /// unprotected exactly where a mistake costs most.
+    private static let criticalHomeFolders: Set<String> = [
+        "Applications", "Desktop", "Documents", "Downloads", "Movies", "Pictures", "Music", "Public",
+        "Library", "Library/Application Support", "Library/Caches", "Library/Preferences", "Library/Containers",
+        "Library/Group Containers", "Library/Keychains", "Library/LaunchAgents", "Library/Accounts",
+        "Library/Mail", "Library/Messages", "Library/Application Support/com.apple.TCC",
+        // Deleting these would delete the same files from iCloud and from every other device.
+        "Library/Mobile Documents", "Library/Mobile Documents/com~apple~CloudDocs", "Library/CloudStorage",
+        ".ssh", ".gnupg"
+    ]
+
     private static let criticalExactDirectories: Set<String> = {
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
         let rawList: [String] = [
@@ -33,17 +46,12 @@ public enum VerdictEngine {
             "/usr", "/bin", "/sbin", "/dev",
             "/Library/Application Support", "/Library/Caches", "/Library/Preferences",
             "/Library/LaunchAgents", "/Library/LaunchDaemons", "/Library/PrivilegedHelperTools",
-            "/Library/Containers", "/Library/Group Containers",
-            home,
-            "\(home)/Applications", "\(home)/Desktop", "\(home)/Documents",
-            "\(home)/Downloads", "\(home)/Movies", "\(home)/Pictures", "\(home)/Music",
-            "\(home)/Library", "\(home)/Library/Application Support", "\(home)/Library/Caches",
-            "\(home)/Library/Preferences", "\(home)/Library/Containers",
-            "\(home)/Library/Group Containers", "\(home)/Library/Keychains",
-            "\(home)/Library/LaunchAgents", "\(home)/.ssh", "\(home)/.gnupg"
+            "/Library/Containers", "/Library/Group Containers", "/Library/Frameworks", "/Library/Extensions",
+            "/Volumes", "/opt", "/opt/homebrew", "/Users/Shared",
+            home
         ]
         var expanded = Set<String>()
-        for entry in rawList {
+        for entry in rawList + criticalHomeFolders.map({ "\(home)/\($0)" }) {
             expanded.insert(entry)
             let u = URL(fileURLWithPath: entry)
             expanded.insert(u.standardizedFileURL.path)
@@ -66,6 +74,15 @@ public enum VerdictEngine {
             return true
         }
         if std.contains("/../") || std.hasSuffix("/..") {
+            return true
+        }
+        // A whole disk (/Volumes/Name) or somebody's whole home folder (/Users/name).
+        let parts = std.split(separator: "/")
+        if parts.count == 2, parts[0] == "Volumes" || parts[0] == "Users" {
+            return true
+        }
+        if parts.count > 2, parts[0] == "Users",
+           criticalHomeFolders.contains(parts.dropFirst(2).joined(separator: "/")) {
             return true
         }
         if MetadataHelper.isSIPProtected(url: url) {

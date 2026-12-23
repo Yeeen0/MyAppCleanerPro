@@ -19,6 +19,8 @@ public enum DuplicateKeepRule: String, CaseIterable, Identifiable, Codable, Send
 public struct AppSettings: Codable, Equatable, Sendable {
     public var smartDeleteEnabled: Bool
     public var protectRunningApps: Bool
+    /// Kept only so that older settings files stay readable. It never had any effect: system apps are always
+    /// protected, and Apple's own downloads such as GarageBand can always be removed.
     public var protectAppleApps: Bool
     public var showProtectedApps: Bool
     public var playSounds: Bool
@@ -54,7 +56,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.showProtectedApps = try c.decodeIfPresent(Bool.self, forKey: .showProtectedApps) ?? true
         self.playSounds = try c.decodeIfPresent(Bool.self, forKey: .playSounds) ?? true
         self.unusedAppDaysThreshold = try c.decodeIfPresent(Int.self, forKey: .unusedAppDaysThreshold) ?? 90
-        self.duplicateKeepRule = try c.decodeIfPresent(DuplicateKeepRule.self, forKey: .duplicateKeepRule) ?? .oldest
+        self.duplicateKeepRule = (try? c.decodeIfPresent(DuplicateKeepRule.self, forKey: .duplicateKeepRule)) ?? .oldest
         self.userProtectedPaths = try c.decodeIfPresent([String].self, forKey: .userProtectedPaths) ?? []
     }
 

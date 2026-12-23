@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Darwin
 
 public struct TrashedFileRecord: Codable, Equatable, Sendable {
     public let originalURL: URL
@@ -60,12 +61,20 @@ public struct TrashOutcome: Sendable {
         self.benignStubBytes = benignStubBytes
         self.needsFDA = needsFDA
     }
+
+    func with(batch: TrashBatch?) -> TrashOutcome {
+        TrashOutcome(
+            movedURLs: movedURLs, needsElevation: needsElevation, failed: failed, freedBytes: freedBytes,
+            batch: batch, benignStubURLs: benignStubURLs, benignStubBytes: benignStubBytes, needsFDA: needsFDA
+        )
+    }
 }
 
 public struct UndoOutcome: Sendable {
     public let restoredCount: Int
     public let restoredBytes: Int64
     public let failed: [(url: URL, reason: String)]
+    public let restoredURLs: [URL]
 }
 
 public struct PrivilegedDeleteRequest: Codable, Sendable {
@@ -188,26 +197,6 @@ public enum CleanupService {
         return kept
     }
 
-    private static func runQuietly(_ executable: String, _ args: [String], timeout: TimeInterval = 2.0) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: executable)
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do {
-            try p.run()
-        } catch {
-            return
-        }
-        let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if p.isRunning {
-            p.terminate()
-        }
-    }
-
     public static func terminateRunningApps(for urls: [URL]) {
         let targets = urls.map { $0.standardizedFileURL.path }
         let running = NSWorkspace.shared.runningApplications.filter { app in
@@ -228,8 +217,8 @@ public enum CleanupService {
         }
         // Also terminate orphaned helper subprocesses (e.g. crashpad_handler) inside .app bundles.
         for path in targets where path.lowercased().hasSuffix(".app") {
-            let contentsPrefix = path + "/Contents/"
-            runQuietly("/usr/bin/pkill", ["-TERM", "-f", contentsPrefix], timeout: 2.0)
+            let pattern = ProcessRunner.pkillPattern(forPath: path + "/Contents/")
+            ProcessRunner.run("/usr/bin/pkill", ["-TERM", "-f", pattern], timeout: 2)
         }
     }
 
@@ -251,7 +240,7 @@ public enum CleanupService {
     private static func releaseExtensionHoldIfNeeded(for url: URL) {
         let bundleID = url.lastPathComponent
         guard !bundleID.isEmpty, bundleID.contains(".") else { return }
-        runQuietly("/usr/bin/pluginkit", ["-e", "ignore", "-i", bundleID], timeout: 2.0)
+        ProcessRunner.run("/usr/bin/pluginkit", ["-e", "ignore", "-i", bundleID], timeout: 2)
     }
 
     private struct SandboxFallbackResult {
@@ -324,115 +313,54 @@ public enum CleanupService {
     }
 
     public static func moveToTrash(
-        items rawItems: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
+        items: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
         summaryTitle: String,
         recordHistory: Bool = true,
         playSound: Bool = false,
-        quitRunning: Bool = false
+        quitRunning: Bool = false,
+        isCancelled: (() -> Bool)? = nil
     ) -> TrashOutcome {
-        let fm = FileManager.default
-        let items = deduplicateParentChildPaths(rawItems)
-        var moved: [URL] = []
         var records: [TrashedFileRecord] = []
-        var needsElevation: [(URL, Int64)] = []
-        var failed: [(URL, String)] = []
-        var benignStubURLs: [URL] = []
-        var benignStubBytes: Int64 = 0
-        var needsFDA = false
-        var freed: Int64 = 0
-
-        if quitRunning {
-            let safeURLs = items.filter { !$0.isProtected && !VerdictEngine.isHardCriticalPath($0.url.path) }.map(\.url)
-            terminateRunningApps(for: safeURLs)
-        }
-
-        let runningPaths = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL.path })
-
-        for item in items {
-            let stdPath = item.url.standardizedFileURL.path
-            if item.isProtected || VerdictEngine.isHardCriticalPath(stdPath) {
-                failed.append((item.url, "Защищённый системный файл — удаление заблокировано."))
-                continue
-            }
-            if !quitRunning && runningPaths.contains(stdPath) {
-                failed.append((item.url, "Приложение сейчас запущено. Закройте его перед удалением."))
-                continue
-            }
-            guard fm.fileExists(atPath: stdPath) else {
-                continue
-            }
-
-            let isContainer = isManagedSandboxContainer(item.url)
-            if isContainer {
-                releaseExtensionHoldIfNeeded(for: item.url)
-            }
-
-            do {
-                var resulting: NSURL?
-                try fm.trashItem(at: item.url, resultingItemURL: &resulting)
-                moved.append(item.url)
-                freed += item.sizeBytes
-                if let trashedURL = resulting as URL? {
-                    records.append(TrashedFileRecord(
-                        originalURL: item.url,
-                        trashedURL: trashedURL,
-                        sizeBytes: item.sizeBytes
-                    ))
-                }
-            } catch {
-                if isPermissionError(error) {
-                    if isContainer {
-                        let fallback = handleProtectedSandboxContainer(at: item.url, originalSize: item.sizeBytes)
-                        freed += fallback.freedBytes
-                        if fallback.needsFDA {
-                            needsFDA = true
-                            failed.append((item.url, fallback.message))
-                        } else if fallback.isBenignStub {
-                            benignStubURLs.append(item.url)
-                            benignStubBytes += fallback.remainingBytes
-                        } else {
-                            failed.append((item.url, fallback.message))
-                        }
-                    } else {
-                        needsElevation.append((item.url, item.sizeBytes))
-                    }
-                } else {
-                    failed.append((item.url, error.localizedDescription))
-                }
+        let outcome = removeItems(items, quitRunning: quitRunning, isCancelled: isCancelled) { item in
+            var resulting: NSURL?
+            try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
+            if let trashedURL = resulting as URL? {
+                records.append(TrashedFileRecord(originalURL: item.url, trashedURL: trashedURL, sizeBytes: item.sizeBytes))
             }
         }
 
-        if recordHistory && !moved.isEmpty && needsElevation.isEmpty {
+        if recordHistory && !outcome.movedURLs.isEmpty && outcome.needsElevation.isEmpty {
             appendHistory(CleanupHistoryEntry(
-                itemCount: moved.count,
-                freedBytes: freed,
+                itemCount: outcome.movedURLs.count,
+                freedBytes: outcome.freedBytes,
                 summary: summaryTitle
             ))
         }
-        if playSound && !moved.isEmpty && needsElevation.isEmpty {
+        if playSound && !outcome.movedURLs.isEmpty && outcome.needsElevation.isEmpty {
             SoundPlayer.playTrashSound(enabled: true)
         }
-
-        let batch = records.isEmpty ? nil : TrashBatch(summary: summaryTitle, records: records)
-        return TrashOutcome(
-            movedURLs: moved,
-            needsElevation: needsElevation,
-            failed: failed,
-            freedBytes: freed,
-            batch: batch,
-            benignStubURLs: benignStubURLs,
-            benignStubBytes: benignStubBytes,
-            needsFDA: needsFDA
-        )
+        return outcome.with(batch: records.isEmpty ? nil : TrashBatch(summary: summaryTitle, records: records))
     }
 
     /// Permanently removes items inside the AppCleaner Pro process first so it inherits Full Disk Access
     /// for TCC-protected user containers. Only root-owned paths are returned in `needsElevation`.
     public static func shredLocally(
-        items rawItems: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
-        quitRunning: Bool = true
+        items: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
+        quitRunning: Bool = true,
+        isCancelled: (() -> Bool)? = nil
     ) -> TrashOutcome {
-        let fm = FileManager.default
+        removeItems(items, quitRunning: quitRunning, isCancelled: isCancelled) { item in
+            try FileManager.default.removeItem(at: item.url)
+        }
+    }
+
+    /// Shared pipeline of both deletion modes: safety checks first, then `remove`, then the TCC and root fallbacks.
+    private static func removeItems(
+        _ rawItems: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
+        quitRunning: Bool,
+        isCancelled: (() -> Bool)?,
+        remove: ((url: URL, sizeBytes: Int64, isProtected: Bool)) throws -> Void
+    ) -> TrashOutcome {
         let items = deduplicateParentChildPaths(rawItems)
         var removed: [URL] = []
         var needsElevation: [(URL, Int64)] = []
@@ -450,6 +378,7 @@ public enum CleanupService {
         let runningPaths = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL.path })
 
         for item in items {
+            if isCancelled?() == true { break }
             let stdPath = item.url.standardizedFileURL.path
             if item.isProtected || VerdictEngine.isHardCriticalPath(stdPath) {
                 failed.append((item.url, "Защищённый системный файл — удаление заблокировано."))
@@ -459,9 +388,8 @@ public enum CleanupService {
                 failed.append((item.url, "Приложение сейчас запущено. Закройте его перед удалением."))
                 continue
             }
-            guard fm.fileExists(atPath: stdPath) else {
-                continue
-            }
+            // Not `fileExists`: it follows links, so a leftover symlink to a removed app was silently skipped.
+            guard MetadataHelper.entryExists(atPath: stdPath) else { continue }
 
             let isContainer = isManagedSandboxContainer(item.url)
             if isContainer {
@@ -469,28 +397,29 @@ public enum CleanupService {
             }
 
             do {
-                try fm.removeItem(at: item.url)
+                try remove(item)
                 removed.append(item.url)
                 freed += item.sizeBytes
+                DirectorySizeCache.shared.invalidate(path: stdPath)
             } catch {
-                if isPermissionError(error) {
-                    if isContainer {
-                        let fallback = handleProtectedSandboxContainer(at: item.url, originalSize: item.sizeBytes)
-                        freed += fallback.freedBytes
-                        if fallback.needsFDA {
-                            needsFDA = true
-                            failed.append((item.url, fallback.message))
-                        } else if fallback.isBenignStub {
-                            benignStubURLs.append(item.url)
-                            benignStubBytes += fallback.remainingBytes
-                        } else {
-                            failed.append((item.url, fallback.message))
-                        }
-                    } else {
-                        needsElevation.append((item.url, item.sizeBytes))
-                    }
-                } else {
+                guard isPermissionError(error) else {
                     failed.append((item.url, error.localizedDescription))
+                    continue
+                }
+                guard isContainer else {
+                    needsElevation.append((item.url, item.sizeBytes))
+                    continue
+                }
+                let fallback = handleProtectedSandboxContainer(at: item.url, originalSize: item.sizeBytes)
+                freed += fallback.freedBytes
+                if fallback.needsFDA {
+                    needsFDA = true
+                    failed.append((item.url, fallback.message))
+                } else if fallback.isBenignStub {
+                    benignStubURLs.append(item.url)
+                    benignStubBytes += fallback.remainingBytes
+                } else {
+                    failed.append((item.url, fallback.message))
                 }
             }
         }
@@ -512,7 +441,7 @@ public enum CleanupService {
     public static func runPrivilegedDelete(
         helperPath: String,
         request: PrivilegedDeleteRequest,
-        onProcessStarted: (@Sendable (Process) -> Void)? = nil,
+        isCancelled: (@Sendable () -> Bool)? = nil,
         onProgress: (@Sendable (PrivilegedDeleteProgress) -> Void)? = nil
     ) -> PrivilegedDeleteResponse {
         let uuid = UUID().uuidString
@@ -521,7 +450,11 @@ public enum CleanupService {
         let progressURL = tmpDir.appendingPathComponent("acpro_progress_\(uuid).json")
         let outputURL = tmpDir.appendingPathComponent("acpro_output_\(uuid).json")
         let errURL = tmpDir.appendingPathComponent("acpro_err_\(uuid).log")
+        let cancelURL = tmpDir.appendingPathComponent("acpro_cancel_\(uuid)")
+        var cancelSent = false
         defer {
+            // After a cancellation the file stays: the helper may be just starting and has to find it.
+            if !cancelSent { try? FileManager.default.removeItem(at: cancelURL) }
             try? FileManager.default.removeItem(at: manifestURL)
             try? FileManager.default.removeItem(at: progressURL)
             try? FileManager.default.removeItem(at: outputURL)
@@ -536,14 +469,13 @@ public enum CleanupService {
             return PrivilegedDeleteResponse(results: [], fatalError: "Не удалось создать манифест удаления: \(error.localizedDescription)")
         }
 
-        func shEscape(_ s: String) -> String {
-            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        }
-        let shellCmd = "\(shEscape(helperPath)) force-delete --manifest \(shEscape(manifestURL.path)) --progress \(shEscape(progressURL.path)) --output \(shEscape(outputURL.path))"
-        let asEscaped = shellCmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(asEscaped)\" with administrator privileges"
+        let arguments = [
+            "--manifest", manifestURL.path, "--progress", progressURL.path,
+            "--output", outputURL.path, "--cancel-file", cancelURL.path
+        ]
+        let shellCmd = ProcessRunner.shellQuote(helperPath) + " force-delete "
+            + arguments.map(ProcessRunner.shellQuote).joined(separator: " ")
+        let script = ProcessRunner.administratorScript(for: shellCmd)
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -554,7 +486,6 @@ public enum CleanupService {
 
         do {
             try p.run()
-            onProcessStarted?(p)
         } catch {
             try? errHandle?.close()
             return PrivilegedDeleteResponse(results: [], fatalError: error.localizedDescription)
@@ -563,6 +494,14 @@ public enum CleanupService {
         var lastProgressData = Data()
         while p.isRunning {
             Thread.sleep(forTimeInterval: 0.15)
+            if !cancelSent, isCancelled?() == true {
+                cancelSent = true
+                // Killing osascript would leave the root helper deleting on its own, so the helper looks for
+                // this file before every item and stops there.
+                _ = FileManager.default.createFile(atPath: cancelURL.path, contents: Data())
+                // No progress yet means that the password prompt is still open: close it.
+                if lastProgressData.isEmpty { p.terminate() }
+            }
             if let data = try? Data(contentsOf: progressURL), !data.isEmpty, data != lastProgressData {
                 lastProgressData = data
                 if let prog = try? JSONDecoder().decode(PrivilegedDeleteProgress.self, from: data) {
@@ -600,15 +539,16 @@ public enum CleanupService {
     public static func undoBatch(_ batch: TrashBatch, playSound: Bool = false) -> UndoOutcome {
         let fm = FileManager.default
         var restored = 0
+        var restoredURLs: [URL] = []
         var bytes: Int64 = 0
         var failed: [(URL, String)] = []
 
         for rec in batch.records {
-            guard fm.fileExists(atPath: rec.trashedURL.path) else {
+            guard MetadataHelper.entryExists(atPath: rec.trashedURL.path) else {
                 failed.append((rec.originalURL, "Файл уже удалён из Корзины."))
                 continue
             }
-            if fm.fileExists(atPath: rec.originalURL.path) {
+            if MetadataHelper.entryExists(atPath: rec.originalURL.path) {
                 failed.append((rec.originalURL, "На исходном месте уже существует файл."))
                 continue
             }
@@ -617,6 +557,7 @@ public enum CleanupService {
                 try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 try fm.moveItem(at: rec.trashedURL, to: rec.originalURL)
                 restored += 1
+                restoredURLs.append(rec.originalURL)
                 bytes += rec.sizeBytes
             } catch {
                 failed.append((rec.originalURL, error.localizedDescription))
@@ -626,7 +567,7 @@ public enum CleanupService {
         if playSound && restored > 0 {
             SoundPlayer.playRestoreSound(enabled: true)
         }
-        return UndoOutcome(restoredCount: restored, restoredBytes: bytes, failed: failed)
+        return UndoOutcome(restoredCount: restored, restoredBytes: bytes, failed: failed, restoredURLs: restoredURLs)
     }
 
     public static func loadHistory() -> [CleanupHistoryEntry] {
@@ -657,9 +598,17 @@ public enum CleanupService {
         }
     }
 
+    /// Opens a file that only Full Disk Access unlocks. A plain permission check on ~/Library/Safari is not
+    /// enough: it looks at POSIX rights, while TCC refuses later, when the file is really opened.
     public static func hasFullDiskAccess() -> Bool {
-        let testURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Safari")
-        return FileManager.default.isReadableFile(atPath: testURL.path)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let database = home.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db").path
+        let descriptor = open(database, O_RDONLY)
+        if descriptor >= 0 {
+            close(descriptor)
+            return true
+        }
+        guard errno == ENOENT else { return false }
+        return (try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("Library/Safari").path)) != nil
     }
 }

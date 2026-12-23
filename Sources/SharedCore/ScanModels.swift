@@ -260,6 +260,26 @@ public struct InstalledAppItem: Identifiable, Codable, Sendable {
     }
 }
 
+extension InstalledAppItem {
+    /// The same app after some of its files are gone, with the totals recalculated.
+    public func replacingFiles(_ files: [RelatedFileItem]) -> InstalledAppItem {
+        func bytes(_ isIncluded: (RelatedFileItem) -> Bool) -> Int64 {
+            files.filter(isIncluded).reduce(Int64(0)) { $0 + $1.sizeBytes }
+        }
+        return InstalledAppItem(
+            name: name, bundleID: bundleID, version: version, url: url, architecture: architecture,
+            isSystemApp: isSystemApp, isRunning: isRunning, isProtected: isProtected, isHardProtected: isHardProtected,
+            isInDownloads: isInDownloads, isUserLocked: isUserLocked, isAlreadyInTrash: isAlreadyInTrash,
+            appBundleBytes: appBundleBytes,
+            supportDataBytes: bytes { $0.kind != .appBundle && !$0.kind.isCacheLike },
+            cacheBytes: bytes { $0.kind.isCacheLike },
+            totalBytes: bytes { _ in true },
+            lastUsedDate: lastUsedDate, dateAdded: dateAdded, useCount: useCount, unusedDays: unusedDays, ageDays: ageDays,
+            category: category, verdictReason: verdictReason, tags: tags, relatedFiles: files
+        )
+    }
+}
+
 public enum ClutterSection: String, CaseIterable, Identifiable, Codable, Sendable {
     case installers
     case orphans
@@ -324,6 +344,8 @@ public struct ClutterItem: Identifiable, Codable, Sendable {
     public var isSelected: Bool
     public let duplicateGroupID: String?
     public let isOriginalCopy: Bool
+    /// File length when it differs noticeably from the space really occupied (sparse files), otherwise nil.
+    public let logicalBytes: Int64?
 
     public init(
         title: String,
@@ -339,7 +361,8 @@ public struct ClutterItem: Identifiable, Codable, Sendable {
         isProtected: Bool,
         isSelected: Bool,
         duplicateGroupID: String? = nil,
-        isOriginalCopy: Bool = false
+        isOriginalCopy: Bool = false,
+        logicalBytes: Int64? = nil
     ) {
         self.title = title
         self.subtitle = subtitle
@@ -355,6 +378,7 @@ public struct ClutterItem: Identifiable, Codable, Sendable {
         self.isSelected = isSelected
         self.duplicateGroupID = duplicateGroupID
         self.isOriginalCopy = isOriginalCopy
+        self.logicalBytes = logicalBytes
     }
 }
 

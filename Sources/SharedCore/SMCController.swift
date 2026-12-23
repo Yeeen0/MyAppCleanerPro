@@ -344,12 +344,12 @@ public enum SMCController {
         )
     }
 
-    public static func setAdapterInhibited(_ inhibit: Bool, currentPercent: Int) -> SMCWriteReport {
-        if inhibit && currentPercent <= 20 {
+    public static func setAdapterInhibited(_ inhibit: Bool, currentPercent: Int?) -> SMCWriteReport {
+        if inhibit && !SMCSafetyPolicy.mayInhibitAdapter(percent: currentPercent) {
             return SMCWriteReport(
                 success: false,
                 outcomes: [],
-                errorMessage: "Защита батареи: отключение питания от адаптера запрещено при заряде ≤ 20% (сейчас \(currentPercent)%).",
+                errorMessage: SMCSafetyPolicy.adapterRefusalMessage(percent: currentPercent),
                 stateAfter: readChargingState()
             )
         }
@@ -405,6 +405,36 @@ public enum SMCController {
             errorMessage: errorMsg,
             stateAfter: stateAfter
         )
+    }
+
+    /// Fan speeds in RPM. Read-only, and empty on Macs without fans.
+    public static func readFanSpeeds() -> [Int] {
+        var conn: io_connect_t = 0
+        guard smc_open(&conn) == kIOReturnSuccess, conn != 0 else { return [] }
+        defer { smc_close(conn) }
+        var speeds: [Int] = []
+        for index in 0..<4 {
+            let snap = readKey(conn: conn, name: "F\(index)Ac")
+            guard snap.exists, let rpm = decodeRPM(type: snap.dataType, bytes: snap.rawBytes) else { break }
+            speeds.append(rpm)
+        }
+        return speeds
+    }
+
+    /// Apple Silicon reports `flt ` (little-endian Float), Intel Macs report `fpe2` (big-endian 14.2 fixed point).
+    static func decodeRPM(type: String, bytes: [UInt8]) -> Int? {
+        let value: Double
+        switch type.trimmingCharacters(in: .whitespaces) {
+        case "flt" where bytes.count == 4:
+            let raw = UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+            value = Double(Float(bitPattern: raw))
+        case "fpe2" where bytes.count == 2:
+            value = Double(UInt16(bytes[0]) << 8 | UInt16(bytes[1])) / 4.0
+        default:
+            return nil
+        }
+        guard value.isFinite, (0...20_000).contains(value) else { return nil }
+        return Int(value.rounded())
     }
 
     private static func readKey(conn: io_connect_t, name: String) -> SMCKeySnapshot {

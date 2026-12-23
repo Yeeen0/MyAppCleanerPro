@@ -136,17 +136,9 @@ public enum MemoryMonitor {
     }
 
     public static func readTopProcesses(limit: Int = 15) -> [ProcessMemoryItem] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/ps")
-        p.arguments = ["-axo", "pid=,rss=,%cpu=,comm="]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        guard (try? p.run()) != nil else { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-
-        let text = String(data: data, encoding: .utf8) ?? ""
+        let result = ProcessRunner.run("/bin/ps", ["-axo", "pid=,rss=,%cpu=,comm="], timeout: 5, captureOutput: true)
+        guard result.succeeded else { return [] }
+        let text = result.stdout
         let myPID = getpid()
 
         var runningByPID: [Int32: NSRunningApplication] = [:]
@@ -176,24 +168,5 @@ public enum MemoryMonitor {
         }
 
         return Array(items.sorted { $0.rssBytes > $1.rssBytes }.prefix(limit))
-    }
-
-    /// Returns ONLY user Time Machine local snapshots (never system com.apple.os.update-* snapshots!).
-    public static func listTimeMachineSnapshots() -> [String] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil")
-        p.arguments = ["listlocalsnapshots", "/"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        guard (try? p.run()) != nil else { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-
-        let text = String(data: data, encoding: .utf8) ?? ""
-        return text
-            .split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.hasPrefix("com.apple.TimeMachine.") }
     }
 }

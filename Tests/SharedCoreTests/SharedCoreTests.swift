@@ -2,6 +2,13 @@ import Foundation
 import Testing
 @testable import SharedCore
 
+/// Hardware checks run only where the hardware exists; CI machines have no battery and no MagSafe.
+enum Hardware {
+    static let hasBattery = BatteryTelemetry.read() != nil
+    static let hasChargingControl = !SMCController.readChargingState().supportedMethods.isEmpty
+    static let hasMagSafeLED = SMCController.readChargingState().supportsMagSafeLED
+}
+
 @Suite("SharedCore Unit & Hardware Tests")
 struct SharedCoreTests {
     @Test("Russian pluralization")
@@ -22,7 +29,7 @@ struct SharedCoreTests {
         #expect(RUFormat.launches(12) == "12 запусков")
     }
 
-    @Test("Battery telemetry reads sane signed values")
+    @Test("Battery telemetry reads sane signed values", .enabled(if: Hardware.hasBattery))
     func batteryTelemetryReadsSaneSignedValues() {
         let snap = BatteryTelemetry.read()
         #expect(snap != nil)
@@ -34,7 +41,7 @@ struct SharedCoreTests {
         #expect((-20_000...20_000).contains(snap.amperageMilliamps))
     }
 
-    @Test("SMC read keys works without root")
+    @Test("SMC read keys works without root", .enabled(if: Hardware.hasChargingControl))
     func smcReadKeysWorksWithoutRoot() {
         let state = SMCController.readChargingState()
         #expect(state.openError == nil)
@@ -396,7 +403,8 @@ struct SharedCoreTests {
 
     @Test("DirectorySizeCache caches and invalidates cleanly")
     func directorySizeCacheTest() {
-        let cache = DirectorySizeCache.shared
+        // Its own instance: other tests measure folders through the shared one in parallel.
+        let cache = DirectorySizeCache()
         cache.beginSession()
         defer { cache.endSession() }
 
@@ -512,7 +520,7 @@ struct SharedCoreTests {
             let url = root.appendingPathComponent(rel)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let chunk = Data(repeating: 7, count: 1_048_576)
-            fm.createFile(atPath: url.path, contents: nil)
+            #expect(fm.createFile(atPath: url.path, contents: nil))
             let fh = try FileHandle(forWritingTo: url)
             defer { try? fh.close() }
             for _ in 0..<megabytes {
@@ -564,13 +572,15 @@ struct SharedCoreTests {
         #expect(snap.durationSeconds == 4.2)
     }
 
-    @Test("MagSafe LED ACLC read, byte round-trip, and limiter engine LED/sleep decisions")
-    func magsafeLEDAndSleepDecisions() {
+    @Test("MagSafe LED key ACLC is readable", .enabled(if: Hardware.hasMagSafeLED))
+    func magsafeLEDKeyIsReadable() {
         let state = SMCController.readChargingState()
         #expect(state.openError == nil)
-        #expect(state.supportsMagSafeLED)
         #expect(state.keys.contains { $0.key == "ACLC" && $0.exists })
+    }
 
+    @Test("MagSafe LED byte round-trip and limiter engine LED/sleep decisions")
+    func magsafeLEDAndSleepDecisions() {
         #expect(MagSafeLEDMode(smcByte: 0x00) == .auto)
         #expect(MagSafeLEDMode(smcByte: 0x01) == .off)
         #expect(MagSafeLEDMode(smcByte: 0x03) == .green)

@@ -1,0 +1,131 @@
+import Foundation
+
+/// A set of removed paths that also covers everything below them.
+/// Each lookup walks up the parents of one path instead of comparing it with every removed path.
+public struct RemovedPathSet: Sendable {
+    private let paths: Set<String>
+
+    public init(_ paths: Set<String>) { self.paths = paths }
+
+    public var isEmpty: Bool { paths.isEmpty }
+
+    public func contains(_ url: URL) -> Bool {
+        var path = url.standardizedFileURL.path
+        while !path.isEmpty {
+            if paths.contains(path) { return true }
+            guard let slash = path.lastIndex(of: "/"), slash > path.startIndex else { return false }
+            path = String(path[..<slash])
+        }
+        return false
+    }
+}
+
+public struct DeletionJob: Sendable {
+    public typealias Target = (url: URL, sizeBytes: Int64, isProtected: Bool)
+
+    public let targets: [Target]
+    public let permanent: Bool
+    public let quitRunning: Bool
+    public let summary: String
+    public let helperPath: String?
+
+    public init(targets: [Target], permanent: Bool, quitRunning: Bool, summary: String, helperPath: String?) {
+        self.targets = targets
+        self.permanent = permanent
+        self.quitRunning = quitRunning
+        self.summary = summary
+        self.helperPath = helperPath
+    }
+}
+
+public struct DeletionReport: Sendable {
+    public fileprivate(set) var removedPaths = Set<String>()
+    public fileprivate(set) var trashed: [TrashedFileRecord] = []
+    public fileprivate(set) var errors: [String] = []
+    public fileprivate(set) var stubCount = 0
+    public fileprivate(set) var stubBytes: Int64 = 0
+    public fileprivate(set) var freedBytes: Int64 = 0
+    public fileprivate(set) var needsFDA = false
+    public fileprivate(set) var wasCancelled = false
+}
+
+/// Runs one deletion from start to finish: first inside the app, which has Full Disk Access, and then a
+/// single administrator request for whatever belongs to root. Both modes, Trash and permanent, share it.
+public enum DeletionRunner {
+    public static func run(
+        _ job: DeletionJob,
+        isCancelled: @escaping @Sendable () -> Bool,
+        onPhase: @escaping @Sendable (_ label: String, _ total: Int) -> Void,
+        onProgress: @escaping @Sendable (PrivilegedDeleteProgress) -> Void
+    ) -> DeletionReport {
+        var report = DeletionReport()
+        let local = job.permanent
+            ? CleanupService.shredLocally(items: job.targets, quitRunning: job.quitRunning, isCancelled: isCancelled)
+            : CleanupService.moveToTrash(
+                items: job.targets, summaryTitle: job.summary, recordHistory: false,
+                quitRunning: job.quitRunning, isCancelled: isCancelled
+            )
+
+        report.removedPaths = Set(local.movedURLs.map { $0.standardizedFileURL.path })
+        report.trashed = local.batch?.records ?? []
+        report.freedBytes = local.freedBytes
+        report.stubCount = local.benignStubURLs.count
+        report.stubBytes = local.benignStubBytes
+        report.needsFDA = local.needsFDA
+        report.errors = local.failed.map { "\($0.url.lastPathComponent): \($0.reason)" }
+
+        if !local.needsElevation.isEmpty && !isCancelled() {
+            if let helper = job.helperPath {
+                onPhase("Запрос прав администратора (\(RUFormat.items(local.needsElevation.count)))...", local.needsElevation.count)
+                elevate(local.needsElevation.map(\.url.path), job: job, helper: helper, isCancelled: isCancelled, onProgress: onProgress, into: &report)
+            } else {
+                report.errors.append("Нет прав доступа, а helper-модуль macguard-smc не найден.")
+            }
+        }
+        report.wasCancelled = isCancelled()
+
+        if !report.removedPaths.isEmpty {
+            CleanupService.appendHistory(CleanupHistoryEntry(
+                itemCount: report.removedPaths.count, freedBytes: report.freedBytes, summary: job.summary
+            ))
+        }
+        return report
+    }
+
+    private static func elevate(
+        _ paths: [String],
+        job: DeletionJob,
+        helper: String,
+        isCancelled: @escaping @Sendable () -> Bool,
+        onProgress: @escaping @Sendable (PrivilegedDeleteProgress) -> Void,
+        into report: inout DeletionReport
+    ) {
+        let request = PrivilegedDeleteRequest(
+            paths: paths,
+            mode: job.permanent ? "shred" : "trash",
+            trashDir: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path,
+            uid: getuid(),
+            gid: getgid(),
+            quitRunningApps: job.quitRunning
+        )
+        let response = CleanupService.runPrivilegedDelete(
+            helperPath: helper, request: request, isCancelled: isCancelled, onProgress: onProgress
+        )
+        // Stopping on request is not an error worth an alert.
+        if let fatal = response.fatalError, !isCancelled() { report.errors.append(fatal) }
+        for result in response.results {
+            let original = URL(fileURLWithPath: result.originalPath)
+            if result.success {
+                report.removedPaths.insert(original.standardizedFileURL.path)
+                report.freedBytes += result.sizeBytes
+                if let trashedPath = result.trashedPath {
+                    report.trashed.append(TrashedFileRecord(
+                        originalURL: original, trashedURL: URL(fileURLWithPath: trashedPath), sizeBytes: result.sizeBytes
+                    ))
+                }
+            } else if let error = result.error {
+                report.errors.append("\(original.lastPathComponent): \(error)")
+            }
+        }
+    }
+}

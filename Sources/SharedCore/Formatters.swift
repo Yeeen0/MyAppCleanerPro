@@ -1,14 +1,26 @@
 import Foundation
 
 public enum RUFormat {
-    private static let byteFormatter: ByteCountFormatter = {
-        let f = ByteCountFormatter()
-        f.countStyle = .file
-        f.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
-        f.includesUnit = true
-        f.isAdaptive = true
-        return f
-    }()
+    /// `ByteCountFormatter` is not thread-safe, so it never leaves this lock.
+    private final class SystemByteFormatter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: ByteCountFormatter = {
+            let f = ByteCountFormatter()
+            f.countStyle = .file
+            f.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
+            f.includesUnit = true
+            f.isAdaptive = true
+            return f
+        }()
+
+        func string(_ bytes: Int64) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return formatter.string(fromByteCount: bytes)
+        }
+    }
+
+    private static let byteFormatter = SystemByteFormatter()
 
     private static let shortDateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -81,9 +93,7 @@ public enum RUFormat {
     }
 
     public static func systemBytes(_ bytes: Int64) -> String {
-        formatterLock.lock()
-        defer { formatterLock.unlock() }
-        return byteFormatter.string(fromByteCount: max(0, bytes))
+        byteFormatter.string(max(0, bytes))
     }
 
     public static func durationMinutes(_ minutes: Int) -> String {

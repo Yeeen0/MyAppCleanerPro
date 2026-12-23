@@ -2,58 +2,6 @@ import Foundation
 import CoreServices
 import Darwin
 
-public final class DirectorySizeCache: @unchecked Sendable {
-    public static let shared = DirectorySizeCache()
-
-    private let lock = NSLock()
-    private var sessionActive = false
-    private var entries: [String: Int64] = [:]
-
-    private init() {}
-
-    public func beginSession() {
-        lock.lock()
-        entries.removeAll(keepingCapacity: true)
-        sessionActive = true
-        lock.unlock()
-    }
-
-    public func endSession() {
-        lock.lock()
-        sessionActive = false
-        entries.removeAll(keepingCapacity: false)
-        lock.unlock()
-    }
-
-    public func get(_ standardizedPath: String) -> Int64? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard sessionActive else { return nil }
-        return entries[standardizedPath]
-    }
-
-    public func set(_ standardizedPath: String, value: Int64) {
-        lock.lock()
-        if sessionActive {
-            entries[standardizedPath] = value
-        }
-        lock.unlock()
-    }
-
-    public func invalidate(path: String) {
-        let std = URL(fileURLWithPath: path).standardizedFileURL.path
-        lock.lock()
-        entries.removeValue(forKey: std)
-        lock.unlock()
-    }
-
-    public var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries.count
-    }
-}
-
 public struct FileMetadataInfo: Sendable {
     public let lastUsedDate: Date?
     public let dateAdded: Date?
@@ -113,123 +61,34 @@ public enum MetadataHelper {
             return .unknown
         }
         let execURL = appURL.appendingPathComponent("Contents/MacOS").appendingPathComponent(execName)
-        guard let handle = try? FileHandle(forReadingFrom: execURL) else {
-            return .unknown
-        }
-        defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: 4096), header.count >= 8 else {
-            return .unknown
-        }
-
-        let magicLE = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }
-        let magicBE = UInt32(bigEndian: magicLE)
-
-        // Thin 64-bit Mach-O
-        if magicLE == 0xFEEDFACF {
-            let cpuType = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
-            if cpuType == 0x0100000C { return .appleSilicon }
-            if cpuType == 0x01000007 { return .intelRosetta }
-            return .unknown
-        }
-
-        // Universal Fat Mach-O
-        if magicBE == 0xCAFEBABE || magicBE == 0xCAFEBABF {
-            let nfat = Int(UInt32(bigEndian: header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }))
-            let isFat64 = (magicBE == 0xCAFEBABF)
-            let archSize = isFat64 ? 32 : 20
-            var hasArm64 = false
-            var hasX86 = false
-            let maxCount = min(nfat, 8)
-            for i in 0..<maxCount {
-                let offset = 8 + i * archSize
-                guard offset + 4 <= header.count else { break }
-                let cpu = UInt32(bigEndian: header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) })
-                if cpu == 0x0100000C { hasArm64 = true }
-                if cpu == 0x01000007 { hasX86 = true }
-            }
-            if hasArm64 && hasX86 { return .universal }
-            if hasArm64 { return .appleSilicon }
-            if hasX86 { return .intelRosetta }
-        }
-
-        return .unknown
+        return MachOInspector.architecture(of: MachOInspector.slices(at: execURL))
     }
 
+    /// Bytes occupied on disk by a file or folder, hidden files included.
     public static func fileOrDirectorySize(at url: URL) -> Int64 {
-        let fm = FileManager.default
-        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]) else {
-            return 0
-        }
-        if values.isSymbolicLink == true {
-            return 0
-        }
-        if values.isDirectory != true {
-            return Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-        }
-
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles],
-            errorHandler: { _, _ in true }
-        ) else {
-            return 0
-        }
-
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let rv = try? fileURL.resourceValues(forKeys: Set(keys)) else { continue }
-            if rv.isSymbolicLink == true { continue }
-            if rv.isRegularFile == true {
-                total += Int64(rv.totalFileAllocatedSize ?? rv.fileSize ?? 0)
-            }
-        }
-        return total
+        fastDirectorySizeIncludingHidden(at: url)
     }
 
     public static func fastDirectorySizeIncludingHidden(at url: URL) -> Int64 {
-        let stdPath = url.standardizedFileURL.path
-        if let cached = DirectorySizeCache.shared.get(stdPath) {
-            return cached
-        }
-        let fm = FileManager.default
-        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]) else {
-            return 0
-        }
-        if values.isSymbolicLink == true {
-            return 0
-        }
-        if values.isDirectory != true {
-            let sz = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-            DirectorySizeCache.shared.set(stdPath, value: sz)
-            return sz
-        }
+        measure(at: url).allocatedBytes
+    }
 
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [],
-            errorHandler: { _, _ in true }
-        ) else {
-            return 0
-        }
+    /// Physical and logical size of a file or folder measured in one pass.
+    public static func measure(at url: URL, isCancelled: (() -> Bool)? = nil) -> DirectoryMeasure {
+        DirectoryMeasurer.measure(path: url.standardizedFileURL.path, isCancelled: isCancelled)
+    }
 
-        var total: Int64 = 0
-        var count = 0
-        let maxEntries = 120_000
-        for case let fileURL as URL in enumerator {
-            count += 1
-            if count > maxEntries { break }
-            guard let rv = try? fileURL.resourceValues(forKeys: Set(keys)) else { continue }
-            if rv.isSymbolicLink == true { continue }
-            if rv.isRegularFile == true {
-                total += Int64(rv.totalFileAllocatedSize ?? rv.fileSize ?? 0)
-            }
-        }
-        DirectorySizeCache.shared.set(stdPath, value: total)
-        return total
+    /// True when an entry exists at `path`, including a symlink whose target is gone.
+    /// `FileManager.fileExists` follows links and reports such leftovers as missing.
+    public static func entryExists(atPath path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
+    /// True when the file is an iCloud placeholder whose content is not on this Mac.
+    public static func isDataless(path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_flags & DirectoryMeasurer.datalessFlag) != 0
     }
 
     private static let sfRestrictedFlag: UInt32 = 0x00080000 // SF_RESTRICTED from <sys/stat.h>
@@ -246,18 +105,18 @@ public enum MetadataHelper {
                 return true
             }
         }
-        let exactOS = ["/System", "/usr", "/bin", "/sbin", "/dev"]
+        let exactOS = ["/System", "/usr", "/bin", "/sbin", "/dev", "/Applications/Safari.app"]
         if exactOS.contains(stdPath) || exactOS.contains(resolvedPath) {
             return true
         }
 
         var st = stat()
-        if Darwin.lstat(stdPath, &st) == 0, (st.st_flags & sfRestrictedFlag) != 0 {
+        if lstat(stdPath, &st) == 0, (st.st_flags & sfRestrictedFlag) != 0 {
             return true
         }
         if resolvedPath != stdPath {
             var st2 = stat()
-            if Darwin.lstat(resolvedPath, &st2) == 0, (st2.st_flags & sfRestrictedFlag) != 0 {
+            if lstat(resolvedPath, &st2) == 0, (st2.st_flags & sfRestrictedFlag) != 0 {
                 return true
             }
         }

@@ -56,7 +56,9 @@ public final class AppScanner: @unchecked Sendable {
     ]
 
     private let fm = FileManager.default
-    private var locationEntriesCache: [String: [String]] = [:]
+    /// Folder listings taken once per scan. Passed around as a value, so scanning, SmartDelete and a dropped
+    /// .app can run at the same time; they used to rebuild one shared dictionary under each other's feet.
+    private typealias LocationIndex = [String: [String]]
 
     public init() {}
 
@@ -106,15 +108,13 @@ public final class AppScanner: @unchecked Sendable {
         onProgress: (@Sendable (ScanProgress) -> Void)? = nil,
         isCancelled: (@Sendable () -> Bool)? = nil
     ) -> [InstalledAppItem] {
-        buildLocationCache()
+        let locations = makeLocationIndex()
         let discovered = discoverAppURLs()
         let runningBundleIDs = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
         let runningURLs = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL.path })
 
         let total = max(1, discovered.count)
-        let lock = NSLock()
-        var results: [InstalledAppItem?] = Array(repeating: nil, count: discovered.count)
-        var completed = 0
+        let results = ResultBuffer(count: discovered.count)
 
         DispatchQueue.concurrentPerform(iterations: discovered.count) { index in
             if isCancelled?() == true { return }
@@ -125,13 +125,10 @@ public final class AppScanner: @unchecked Sendable {
                 isInDownloads: entry.isInDownloads,
                 settings: settings,
                 runningBundleIDs: runningBundleIDs,
-                runningURLs: runningURLs
+                runningURLs: runningURLs,
+                locations: locations
             )
-            lock.lock()
-            results[index] = app
-            completed += 1
-            let doneNow = completed
-            lock.unlock()
+            let doneNow = results.store(app, at: index)
 
             onProgress?(ScanProgress(
                 phase: "Анализ приложений: \(app.name)",
@@ -140,7 +137,7 @@ public final class AppScanner: @unchecked Sendable {
             ))
         }
 
-        return results.compactMap { $0 }.sorted { lhs, rhs in
+        return results.apps.sorted { lhs, rhs in
             if lhs.category.sortRank != rhs.category.sortRank {
                 return lhs.category.sortRank < rhs.category.sortRank
             }
@@ -149,7 +146,6 @@ public final class AppScanner: @unchecked Sendable {
     }
 
     public func inspectSingleApp(at url: URL, settings: AppSettings = AppSettingsStore.load()) -> InstalledAppItem {
-        buildLocationCache()
         let runningBundleIDs = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
         let runningURLs = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL.path })
         let stdPath = url.standardizedFileURL.path
@@ -161,7 +157,8 @@ public final class AppScanner: @unchecked Sendable {
             isInDownloads: isInDL,
             settings: settings,
             runningBundleIDs: runningBundleIDs,
-            runningURLs: runningURLs
+            runningURLs: runningURLs,
+            locations: makeLocationIndex()
         )
     }
 
@@ -169,7 +166,6 @@ public final class AppScanner: @unchecked Sendable {
         guard fm.fileExists(atPath: trashAppURL.path), trashAppURL.pathExtension.lowercased() == "app" else {
             return nil
         }
-        buildLocationCache()
         let infoPlistURL = trashAppURL.appendingPathComponent("Contents/Info.plist")
         let plist = (try? Data(contentsOf: infoPlistURL))
             .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
@@ -188,7 +184,7 @@ public final class AppScanner: @unchecked Sendable {
             return nil
         }
 
-        let leftovers = findRelatedFiles(appName: name, bundleID: bundleID, isProtected: false)
+        let leftovers = findRelatedFiles(appName: name, bundleID: bundleID, isProtected: false, locations: makeLocationIndex())
         guard !leftovers.isEmpty else { return nil }
 
         let appBytes = MetadataHelper.fastDirectorySizeIncludingHidden(at: trashAppURL)
@@ -243,11 +239,35 @@ public final class AppScanner: @unchecked Sendable {
         return results.sorted { $0.totalBytes > $1.totalBytes }
     }
 
-    private func buildLocationCache() {
-        locationEntriesCache.removeAll(keepingCapacity: true)
+    private func makeLocationIndex() -> LocationIndex {
+        var index: LocationIndex = [:]
         for loc in Self.relatedLocations {
             guard let entries = try? fm.contentsOfDirectory(atPath: loc.path) else { continue }
-            locationEntriesCache[loc.path] = entries
+            index[loc.path] = entries
+        }
+        return index
+    }
+
+    /// Collects results of parallel inspections.
+    private final class ResultBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slots: [InstalledAppItem?]
+        private var completed = 0
+
+        init(count: Int) { slots = Array(repeating: nil, count: count) }
+
+        func store(_ app: InstalledAppItem, at index: Int) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            slots[index] = app
+            completed += 1
+            return completed
+        }
+
+        var apps: [InstalledAppItem] {
+            lock.lock()
+            defer { lock.unlock() }
+            return slots.compactMap { $0 }
         }
     }
 
@@ -257,7 +277,8 @@ public final class AppScanner: @unchecked Sendable {
         isInDownloads: Bool,
         settings: AppSettings,
         runningBundleIDs: Set<String>,
-        runningURLs: Set<String>
+        runningURLs: Set<String>,
+        locations: LocationIndex
     ) -> InstalledAppItem {
         let infoPlistURL = url.appendingPathComponent("Contents/Info.plist")
         let plist = (try? Data(contentsOf: infoPlistURL))
@@ -299,7 +320,7 @@ public final class AppScanner: @unchecked Sendable {
         // Only skip hunting tails for TRUE SIP/OS system apps; user-installed Apple apps
         // (Final Cut Pro, GarageBand, Pages, Keynote, Numbers, etc.) DO have removable Library tails!
         if !isSystem {
-            let found = findRelatedFiles(appName: name, bundleID: bundleID, isProtected: hardProtected)
+            let found = findRelatedFiles(appName: name, bundleID: bundleID, isProtected: hardProtected, locations: locations)
             related.append(contentsOf: found)
 
             // Detect single-app wrapper folders like /Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app
@@ -405,7 +426,7 @@ public final class AppScanner: @unchecked Sendable {
         return siblings
     }
 
-    private func findRelatedFiles(appName: String, bundleID: String, isProtected: Bool) -> [RelatedFileItem] {
+    private func findRelatedFiles(appName: String, bundleID: String, isProtected: Bool, locations: LocationIndex) -> [RelatedFileItem] {
         let lowBundle = bundleID.lowercased()
         let isAppleUserApp = lowBundle.hasPrefix("com.apple.")
         let lowName = appName.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -465,7 +486,7 @@ public final class AppScanner: @unchecked Sendable {
         }
 
         for loc in Self.relatedLocations {
-            guard let entries = locationEntriesCache[loc.path] else { continue }
+            guard let entries = locations[loc.path] else { continue }
             for entry in entries {
                 if entry.hasPrefix(".") { continue }
                 let fullURL = URL(fileURLWithPath: loc.path).appendingPathComponent(entry)

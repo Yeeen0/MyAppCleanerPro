@@ -4,6 +4,7 @@ public enum AppPaths {
     public static let supportDir = "/Library/Application Support/AppCleanerPro"
     public static let configPath = "/Library/Application Support/AppCleanerPro/battery-config.json"
     public static let statusPath = "/Library/Application Support/AppCleanerPro/battery-status.json"
+    public static let batteryHistoryPath = "/Library/Application Support/AppCleanerPro/battery-history.json"
     public static let daemonBinaryPath = "/Library/Application Support/AppCleanerPro/macguard-smc"
     public static let launchDaemonLabel = "com.appcleanerpro.batteryd"
     public static let launchDaemonPlist = "/Library/LaunchDaemons/com.appcleanerpro.batteryd.plist"
@@ -30,6 +31,14 @@ public enum AppPaths {
         userSupportDir.appendingPathComponent("scan-history.json")
     }
 
+    public static var localBatteryHistoryURL: URL {
+        userSupportDir.appendingPathComponent("battery-history.json")
+    }
+
+    public static var scanSizesURL: URL {
+        userSupportDir.appendingPathComponent("scan-sizes.json")
+    }
+
     public static var localConfigFallbackURL: URL {
         userSupportDir.appendingPathComponent("battery-config.json")
     }
@@ -45,6 +54,11 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
     public var magsafeGreenLedWhenPaused: Bool
     public var keepLimitOnShutdown: Bool
     public var preventSleepUntilLimit: Bool
+    /// Pauses charging while the battery is hotter than `heatLimitCelsius`. Works with the limit on or off.
+    public var heatProtectionEnabled: Bool
+    public var heatLimitCelsius: Double
+
+    public static let heatLimitRange: ClosedRange<Double> = 35...42
 
     public init(
         enabled: Bool = false,
@@ -55,7 +69,9 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
         keepLimitDuringSleep: Bool = true,
         magsafeGreenLedWhenPaused: Bool = true,
         keepLimitOnShutdown: Bool = true,
-        preventSleepUntilLimit: Bool = false
+        preventSleepUntilLimit: Bool = false,
+        heatProtectionEnabled: Bool = false,
+        heatLimitCelsius: Double = 38
     ) {
         self.enabled = enabled
         self.limitPercent = min(100, max(50, limitPercent))
@@ -66,11 +82,19 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
         self.magsafeGreenLedWhenPaused = magsafeGreenLedWhenPaused
         self.keepLimitOnShutdown = keepLimitOnShutdown
         self.preventSleepUntilLimit = preventSleepUntilLimit
+        self.heatProtectionEnabled = heatProtectionEnabled
+        self.heatLimitCelsius = Self.clampHeat(heatLimitCelsius)
+    }
+
+    private static func clampHeat(_ value: Double) -> Double {
+        guard value.isFinite else { return 38 }
+        return min(heatLimitRange.upperBound, max(heatLimitRange.lowerBound, value))
     }
 
     private enum CodingKeys: String, CodingKey {
         case enabled, limitPercent, hysteresisPercent, topUpOnce, allowDischargeToLimit
         case keepLimitDuringSleep, magsafeGreenLedWhenPaused, keepLimitOnShutdown, preventSleepUntilLimit
+        case heatProtectionEnabled, heatLimitCelsius
     }
 
     public init(from decoder: Decoder) throws {
@@ -84,6 +108,8 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
         magsafeGreenLedWhenPaused = try c.decodeIfPresent(Bool.self, forKey: .magsafeGreenLedWhenPaused) ?? true
         keepLimitOnShutdown = try c.decodeIfPresent(Bool.self, forKey: .keepLimitOnShutdown) ?? true
         preventSleepUntilLimit = try c.decodeIfPresent(Bool.self, forKey: .preventSleepUntilLimit) ?? false
+        heatProtectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .heatProtectionEnabled) ?? false
+        heatLimitCelsius = Self.clampHeat(try c.decodeIfPresent(Double.self, forKey: .heatLimitCelsius) ?? 38)
     }
 
     public static let `default` = BatteryLimitConfig()
@@ -98,13 +124,21 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
             keepLimitDuringSleep: keepLimitDuringSleep,
             magsafeGreenLedWhenPaused: magsafeGreenLedWhenPaused,
             keepLimitOnShutdown: keepLimitOnShutdown,
-            preventSleepUntilLimit: preventSleepUntilLimit
+            preventSleepUntilLimit: preventSleepUntilLimit,
+            heatProtectionEnabled: heatProtectionEnabled,
+            heatLimitCelsius: heatLimitCelsius
         )
     }
+
+    /// Below this charge the limiter resumes charging.
+    public var resumePercent: Int { max(20, limitPercent - hysteresisPercent) }
+
+    /// The limit is on and really restricts charging right now.
+    public var isLimitActive: Bool { enabled && limitPercent < 100 && !topUpOnce }
 }
 
 public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
-    public static let currentDaemonVersion = "2.4.0"
+    public static let currentDaemonVersion = AppVersion.current
 
     public let daemonRunning: Bool
     public let daemonPID: Int32
@@ -114,6 +148,7 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
     public let lastAction: String
     public let lastError: String?
     public let daemonVersion: String?
+    public let heatPauseActive: Bool
 
     public init(
         daemonRunning: Bool,
@@ -123,7 +158,8 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
         smcState: SMCChargingState,
         lastAction: String,
         lastError: String? = nil,
-        daemonVersion: String? = nil
+        daemonVersion: String? = nil,
+        heatPauseActive: Bool = false
     ) {
         self.daemonRunning = daemonRunning
         self.daemonPID = daemonPID
@@ -133,10 +169,11 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
         self.lastAction = lastAction
         self.lastError = lastError
         self.daemonVersion = daemonVersion
+        self.heatPauseActive = heatPauseActive
     }
 
     private enum CodingKeys: String, CodingKey {
-        case daemonRunning, daemonPID, updatedAt, activeConfig, smcState, lastAction, lastError, daemonVersion
+        case daemonRunning, daemonPID, updatedAt, activeConfig, smcState, lastAction, lastError, daemonVersion, heatPauseActive
     }
 
     public init(from decoder: Decoder) throws {
@@ -149,131 +186,6 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
         lastAction = try c.decode(String.self, forKey: .lastAction)
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion)
-    }
-}
-
-public struct BatteryControlAction: Equatable, Sendable {
-    public let shouldInhibitCharging: Bool
-    public let shouldInhibitAdapter: Bool
-    public let shouldClearTopUp: Bool
-    public let desiredMagSafeLED: MagSafeLEDMode
-    public let shouldPreventIdleSleep: Bool
-    public let statusSummary: String
-
-    public init(
-        shouldInhibitCharging: Bool,
-        shouldInhibitAdapter: Bool,
-        shouldClearTopUp: Bool,
-        desiredMagSafeLED: MagSafeLEDMode = .auto,
-        shouldPreventIdleSleep: Bool = false,
-        statusSummary: String
-    ) {
-        self.shouldInhibitCharging = shouldInhibitCharging
-        self.shouldInhibitAdapter = shouldInhibitAdapter
-        self.shouldClearTopUp = shouldClearTopUp
-        self.desiredMagSafeLED = desiredMagSafeLED
-        self.shouldPreventIdleSleep = shouldPreventIdleSleep
-        self.statusSummary = statusSummary
-    }
-}
-
-public enum BatteryLimiterEngine {
-    public static func evaluate(
-        config rawConfig: BatteryLimitConfig,
-        snapshot: BatterySnapshot,
-        smcState: SMCChargingState
-    ) -> BatteryControlAction {
-        let config = rawConfig.clamped()
-
-        if !config.enabled || config.limitPercent >= 100 {
-            let reason = config.enabled
-                ? "Лимит установлен на 100% — обычная зарядка"
-                : "Лимит зарядки выключен — обычная зарядка"
-            return BatteryControlAction(
-                shouldInhibitCharging: false,
-                shouldInhibitAdapter: false,
-                shouldClearTopUp: config.topUpOnce,
-                statusSummary: reason
-            )
-        }
-
-        var clearTopUp = false
-        if config.topUpOnce {
-            if snapshot.currentCapacity >= 100 || snapshot.fullyCharged || !snapshot.externalConnected {
-                clearTopUp = true
-            } else {
-                return BatteryControlAction(
-                    shouldInhibitCharging: false,
-                    shouldInhibitAdapter: false,
-                    shouldClearTopUp: false,
-                    statusSummary: "Разовая дозарядка до 100% (сейчас \(snapshot.currentCapacity)%)"
-                )
-            }
-        }
-
-        let limit = config.limitPercent
-        let hysteresisFloor = max(20, limit - config.hysteresisPercent)
-
-        if snapshot.currentCapacity >= limit {
-            let canForceDischarge = config.allowDischargeToLimit
-                && snapshot.externalConnected
-                && snapshot.currentCapacity > limit + 1
-                && snapshot.currentCapacity > 25
-
-            if canForceDischarge {
-                return BatteryControlAction(
-                    shouldInhibitCharging: true,
-                    shouldInhibitAdapter: true,
-                    shouldClearTopUp: clearTopUp,
-                    desiredMagSafeLED: .auto,
-                    shouldPreventIdleSleep: false,
-                    statusSummary: "Разрядка до лимита \(limit)% (сейчас \(snapshot.currentCapacity)%)"
-                )
-            } else {
-                let desiredLED: MagSafeLEDMode = (config.magsafeGreenLedWhenPaused && snapshot.externalConnected) ? .green : .auto
-                let summary = snapshot.externalConnected
-                    ? "Удержание на \(limit)% — питание напрямую от адаптера"
-                    : "Лимит \(limit)% активен (работа от батареи)"
-                return BatteryControlAction(
-                    shouldInhibitCharging: true,
-                    shouldInhibitAdapter: false,
-                    shouldClearTopUp: clearTopUp,
-                    desiredMagSafeLED: desiredLED,
-                    shouldPreventIdleSleep: false,
-                    statusSummary: summary
-                )
-            }
-        }
-
-        if snapshot.currentCapacity <= hysteresisFloor {
-            let preventSleep = config.preventSleepUntilLimit && snapshot.externalConnected
-            let summary = snapshot.externalConnected
-                ? "Зарядка до лимита \(limit)% (сейчас \(snapshot.currentCapacity)%)"
-                : "Ожидание подключения адаптера (лимит \(limit)%)"
-            return BatteryControlAction(
-                shouldInhibitCharging: false,
-                shouldInhibitAdapter: false,
-                shouldClearTopUp: clearTopUp,
-                desiredMagSafeLED: .auto,
-                shouldPreventIdleSleep: preventSleep,
-                statusSummary: summary
-            )
-        }
-
-        // Inside hysteresis band: preserve existing chargingInhibited state to prevent micro-cycles.
-        let keepInhibited = smcState.chargingInhibited
-        let desiredLED: MagSafeLEDMode = (keepInhibited && config.magsafeGreenLedWhenPaused && snapshot.externalConnected) ? .green : .auto
-        let preventSleep = (!keepInhibited && config.preventSleepUntilLimit && snapshot.externalConnected)
-        let summary = keepInhibited
-            ? "Зона гистерезиса \(hysteresisFloor)–\(limit)% — удержание на паузе"
-            : "Зарядка до лимита \(limit)% (сейчас \(snapshot.currentCapacity)%)"
-        return BatteryControlAction(
-            shouldInhibitCharging: keepInhibited,
-            shouldInhibitAdapter: false,
-            shouldClearTopUp: clearTopUp,
-            desiredMagSafeLED: desiredLED,
-            shouldPreventIdleSleep: preventSleep,
-            statusSummary: summary
-        )
+        heatPauseActive = try c.decodeIfPresent(Bool.self, forKey: .heatPauseActive) ?? false
     }
 }
