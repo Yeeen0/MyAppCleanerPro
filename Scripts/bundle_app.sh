@@ -4,7 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "▶ Сборка release-версии..."
+# Версия берётся из кода, поэтому приложение, расширение и фоновый сервис не могут разойтись.
+VERSION="$(sed -n 's/.*static let current = "\([0-9.]*\)".*/\1/p' Sources/SharedCore/AppVersion.swift)"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "❌ Не удалось прочитать версию из Sources/SharedCore/AppVersion.swift" >&2
+    exit 1
+fi
+BUILD_NUMBER="${VERSION//./}"
+
+echo "▶ Сборка release-версии ${VERSION} (${BUILD_NUMBER})..."
 swift build -c release
 
 BUILD_DIR="$ROOT_DIR/build"
@@ -253,9 +261,9 @@ cat > "$APPEX_CONTENTS/Info.plist" <<'APPEXPLIST'
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.4.0</string>
+    <string>@VERSION@</string>
     <key>CFBundleVersion</key>
-    <string>240</string>
+    <string>@BUILD@</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -295,9 +303,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.4.0</string>
+    <string>@VERSION@</string>
     <key>CFBundleVersion</key>
-    <string>240</string>
+    <string>@BUILD@</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -335,6 +343,11 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+for plist in "$CONTENTS/Info.plist" "$APPEX_CONTENTS/Info.plist"; do
+    sed -i '' -e "s/@VERSION@/${VERSION}/" -e "s/@BUILD@/${BUILD_NUMBER}/" "$plist"
+    plutil -lint -s "$plist"
+done
+
 echo "▶ Подпись (строго изнутри наружу, БЕЗ --deep на внешнем бандле)..."
 codesign --force --sign - "$HELPERS_DIR/macguard-smc"
 codesign --force --sign - --entitlements "$ROOT_DIR/Sources/FinderSyncExt/FinderSync.entitlements" "$APPEX_BUNDLE"
@@ -342,15 +355,41 @@ codesign --force --sign - "$APP_BUNDLE"
 
 echo "✅ Готово: $APP_BUNDLE"
 
+codesign --verify --deep --strict "$APP_BUNDLE"
+
 if [[ "${1:-}" == "--install" ]]; then
-    echo "▶ Установка в /Applications/AppCleaner Pro.app..."
+    TARGET="/Applications/AppCleaner Pro.app"
+    STAGED="/Applications/.AppCleaner Pro.new.app"
+    APPEX_ID="com.appcleanerpro.app.FinderSync"
+    LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+    echo "▶ Установка в ${TARGET}..."
+    # Сначала копия рядом и проверка подписи: если копирование сорвётся, старая версия останется на месте.
+    rm -rf "$STAGED"
+    ditto "$APP_BUNDLE" "$STAGED"
+    codesign --verify --deep --strict "$STAGED"
     pkill -x AppCleanerPro 2>/dev/null || true
     sleep 1
-    rm -rf "/Applications/AppCleaner Pro.app"
-    ditto "$APP_BUNDLE" "/Applications/AppCleaner Pro.app"
-    codesign --verify --deep --strict "/Applications/AppCleaner Pro.app"
+    rm -rf "$TARGET"
+    mv "$STAGED" "$TARGET"
+
     echo "▶ Регистрация расширения Finder..."
-    pluginkit -a "/Applications/AppCleaner Pro.app/Contents/PlugIns/AppCleanerFinderSync.appex" || true
-    pluginkit -e use -i com.appcleanerpro.app.FinderSync || true
-    echo "✅ Установлено в /Applications/AppCleaner Pro.app"
+    # LaunchServices замечает замену приложения не сразу, поэтому pluginkit приходится повторять.
+    "$LSREGISTER" -f "$TARGET" || true
+    REGISTERED=0
+    for _ in 1 2 3 4 5 6; do
+        pluginkit -a "$TARGET/Contents/PlugIns/AppCleanerFinderSync.appex" 2>/dev/null || true
+        pluginkit -e use -i "$APPEX_ID" 2>/dev/null || true
+        if pluginkit -m -i "$APPEX_ID" 2>/dev/null | grep -q "$APPEX_ID"; then
+            REGISTERED=1
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$REGISTERED" == 1 ]]; then
+        echo "✅ Расширение Finder зарегистрировано"
+    else
+        echo "⚠️  macOS пока не видит расширение. Включите его в приложении: Настройки → «Включить кнопку в Finder»."
+    fi
+    echo "✅ Установлено в ${TARGET}"
 fi
