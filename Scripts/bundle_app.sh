@@ -372,6 +372,8 @@ if [[ "${1:-}" == "--install" ]]; then
     sleep 1
     rm -rf "$TARGET"
     mv "$STAGED" "$TARGET"
+    "$LSREGISTER" -u "$APP_BUNDLE" 2>/dev/null || true
+    rm -rf "$APP_BUNDLE"
 
     echo "▶ Регистрация расширения Finder..."
     # LaunchServices замечает замену приложения не сразу, поэтому pluginkit приходится повторять.
