@@ -39,12 +39,25 @@ public struct PowerFlow: Codable, Equatable, Sendable {
             return Double(raw) / 1000.0
         }
         if let input = plausible(inputMilliwatts) {
-            let load = plausible(loadMilliwatts)
+            let derived = max(0, input - battery)
+            let tolerance = max(3.0, input * 0.12)
+            // On some Apple Silicon Macs during fast charging, SystemLoad includes charging current
+            // and exceeds SystemPowerIn. Fall back to the energy balance when the pair contradicts itself.
+            if let load = plausible(loadMilliwatts),
+               (battery <= 0 || load <= input),
+               load + battery <= input + tolerance {
+                return PowerFlow(
+                    adapterWatts: input,
+                    systemWatts: load,
+                    batteryWatts: battery,
+                    isMeasured: true
+                )
+            }
             return PowerFlow(
                 adapterWatts: input,
-                systemWatts: load ?? max(0, input - battery),
+                systemWatts: derived,
                 batteryWatts: battery,
-                isMeasured: load != nil
+                isMeasured: false
             )
         }
         if let load = plausible(loadMilliwatts) {

@@ -187,6 +187,16 @@ struct BatterySafetyTests {
         let derived = try #require(PowerFlow.compute(voltageVolts: 12, amperageMilliamps: 1000, externalConnected: true, inputMilliwatts: 30_000, loadMilliwatts: nil))
         #expect(derived.systemWatts == 18 && !derived.isMeasured)
 
+        // Real M1 Pro fast-charge reading where SystemLoad (150.5 W) contradicts SystemPowerIn (126.2 W) + Battery (106.8 W).
+        let fastCharge = try #require(PowerFlow.compute(
+            voltageVolts: 12.047, amperageMilliamps: 8866, externalConnected: true,
+            inputMilliwatts: 126_234, loadMilliwatts: 150_498
+        ))
+        #expect(!fastCharge.isMeasured)
+        #expect(fastCharge.adapterWatts == 126.234)
+        #expect(fastCharge.systemWatts > 18 && fastCharge.systemWatts < 21)
+        #expect(abs(fastCharge.adapterWatts - (fastCharge.systemWatts + fastCharge.batteryWatts)) < 0.01)
+
         #expect(PowerFlow.compute(voltageVolts: 12, amperageMilliamps: 1000, externalConnected: true, inputMilliwatts: nil, loadMilliwatts: nil) == nil)
         #expect(PowerFlow.compute(voltageVolts: 12, amperageMilliamps: 1000, externalConnected: true, inputMilliwatts: -5, loadMilliwatts: 9_999_999) == nil)
     }
