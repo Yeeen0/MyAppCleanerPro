@@ -258,9 +258,12 @@ final class BatteryDaemon: @unchecked Sendable {
         }
     }
 
-    /// Reacts to the slider immediately, which is what makes a rare idle tick acceptable.
+    /// Reacts to atomic config replacement inside `Config/` immediately, making a rare idle tick acceptable.
     private func watchConfig() {
-        let descriptor = open(AppPaths.configPath, O_EVTONLY)
+        let watchPath = FileManager.default.fileExists(atPath: AppPaths.secureConfigDir)
+            ? AppPaths.secureConfigDir
+            : AppPaths.configPath
+        let descriptor = open(watchPath, O_EVTONLY)
         guard descriptor >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: descriptor, eventMask: [.write, .extend, .delete, .rename], queue: queue
@@ -272,8 +275,7 @@ final class BatteryDaemon: @unchecked Sendable {
                 self.configWatcher = nil
                 self.queue.asyncAfter(deadline: .now() + 1) { self.watchConfig() }
             }
-            // The app writes in place, so let the write finish before reading the file.
-            self.queue.asyncAfter(deadline: .now() + 0.2) { self.tick() }
+            self.queue.asyncAfter(deadline: .now() + 0.15) { self.tick() }
         }
         source.setCancelHandler { close(descriptor) }
         configWatcher = source

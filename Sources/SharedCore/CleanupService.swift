@@ -75,6 +75,13 @@ public struct UndoOutcome: Sendable {
     public let restoredBytes: Int64
     public let failed: [(url: URL, reason: String)]
     public let restoredURLs: [URL]
+
+    public init(restoredCount: Int, restoredBytes: Int64, failed: [(url: URL, reason: String)], restoredURLs: [URL]) {
+        self.restoredCount = restoredCount
+        self.restoredBytes = restoredBytes
+        self.failed = failed
+        self.restoredURLs = restoredURLs
+    }
 }
 
 public struct PrivilegedDeleteRequest: Codable, Sendable {
@@ -121,10 +128,23 @@ public struct PrivilegedDeleteItemResult: Codable, Sendable {
 public struct PrivilegedDeleteResponse: Codable, Sendable {
     public let results: [PrivilegedDeleteItemResult]
     public let fatalError: String?
+    public let quarantineBatchID: UUID?
 
-    public init(results: [PrivilegedDeleteItemResult], fatalError: String? = nil) {
+    public init(results: [PrivilegedDeleteItemResult], fatalError: String? = nil, quarantineBatchID: UUID? = nil) {
         self.results = results
         self.fatalError = fatalError
+        self.quarantineBatchID = quarantineBatchID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case results, fatalError, quarantineBatchID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        results = try c.decode([PrivilegedDeleteItemResult].self, forKey: .results)
+        fatalError = try c.decodeIfPresent(String.self, forKey: .fatalError)
+        quarantineBatchID = try c.decodeIfPresent(UUID.self, forKey: .quarantineBatchID)
     }
 }
 
@@ -466,42 +486,56 @@ public enum CleanupService {
         )
     }
 
-    /// Runs macguard-smc `force-delete` as root via ONE macOS admin password prompt.
-    /// Uses temp files for manifest, progress polling, and result JSON — zero pipe deadlocks!
-    public static func runPrivilegedDelete(
+    /// Runs `macguard-smc` privileged operation as root via ONE macOS admin password prompt.
+    ///
+    /// Security invariants:
+    /// - Manifest is written with mode `0600` and its SHA-256 is computed BEFORE the password prompt and passed via CLI.
+    /// - Root helper NEVER writes or chmods caller-supplied paths: final JSON is read from `osascript` stdout (owned by the
+    ///   unprivileged app process), and live progress is polled from the root-owned private `AppPaths.runDir/progress-<uuid>.json`.
+    /// - Cancel file is strictly read-only on the helper side (`O_NOFOLLOW` + owner UID check).
+    public static func runPrivilegedOperation(
         helperPath: String,
-        request: PrivilegedDeleteRequest,
+        manifest: PrivilegedManifest,
         isCancelled: (@Sendable () -> Bool)? = nil,
         onProgress: (@Sendable (PrivilegedDeleteProgress) -> Void)? = nil
     ) -> PrivilegedDeleteResponse {
-        let uuid = UUID().uuidString
+        let runID = UUID()
+        let uuid = runID.uuidString
         let tmpDir = FileManager.default.temporaryDirectory
-        let manifestURL = tmpDir.appendingPathComponent("acpro_delete_\(uuid).json")
-        let progressURL = tmpDir.appendingPathComponent("acpro_progress_\(uuid).json")
-        let outputURL = tmpDir.appendingPathComponent("acpro_output_\(uuid).json")
+        let manifestURL = tmpDir.appendingPathComponent("acpro_manifest_\(uuid).json")
+        let outURL = tmpDir.appendingPathComponent("acpro_stdout_\(uuid).json")
         let errURL = tmpDir.appendingPathComponent("acpro_err_\(uuid).log")
         let cancelURL = tmpDir.appendingPathComponent("acpro_cancel_\(uuid)")
+        let progressURL = URL(fileURLWithPath: AppPaths.runDir).appendingPathComponent("progress-\(uuid).json")
         var cancelSent = false
         defer {
-            // After a cancellation the file stays: the helper may be just starting and has to find it.
             if !cancelSent { try? FileManager.default.removeItem(at: cancelURL) }
             try? FileManager.default.removeItem(at: manifestURL)
-            try? FileManager.default.removeItem(at: progressURL)
-            try? FileManager.default.removeItem(at: outputURL)
+            try? FileManager.default.removeItem(at: outURL)
             try? FileManager.default.removeItem(at: errURL)
         }
 
+        let manifestSHA256: String
         do {
-            let data = try JSONEncoder().encode(request)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(manifest)
             try data.write(to: manifestURL, options: .atomic)
+            chmod(manifestURL.path, 0o600)
+            manifestSHA256 = PrivilegedManifest.sha256Hex(of: data)
+            try Data().write(to: outURL)
+            chmod(outURL.path, 0o600)
             try Data().write(to: errURL)
+            chmod(errURL.path, 0o600)
         } catch {
-            return PrivilegedDeleteResponse(results: [], fatalError: "Не удалось создать манифест удаления: \(error.localizedDescription)")
+            return PrivilegedDeleteResponse(results: [], fatalError: "Не удалось создать манифест операции: \(error.localizedDescription)")
         }
 
         let arguments = [
-            "--manifest", manifestURL.path, "--progress", progressURL.path,
-            "--output", outputURL.path, "--cancel-file", cancelURL.path
+            "--manifest", manifestURL.path,
+            "--manifest-sha256", manifestSHA256,
+            "--run-id", uuid,
+            "--cancel-file", cancelURL.path
         ]
         let shellCmd = ProcessRunner.shellQuote(helperPath) + " force-delete "
             + arguments.map(ProcessRunner.shellQuote).joined(separator: " ")
@@ -510,13 +544,16 @@ public enum CleanupService {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-e", script]
-        p.standardOutput = FileHandle.nullDevice
+        // Output files are owned and written by the UNPRIVILEGED osascript process, never by root.
+        let outHandle = try? FileHandle(forWritingTo: outURL)
         let errHandle = try? FileHandle(forWritingTo: errURL)
+        p.standardOutput = outHandle ?? FileHandle.nullDevice
         p.standardError = errHandle ?? FileHandle.nullDevice
 
         do {
             try p.run()
         } catch {
+            try? outHandle?.close()
             try? errHandle?.close()
             return PrivilegedDeleteResponse(results: [], fatalError: error.localizedDescription)
         }
@@ -526,10 +563,8 @@ public enum CleanupService {
             Thread.sleep(forTimeInterval: 0.15)
             if !cancelSent, isCancelled?() == true {
                 cancelSent = true
-                // Killing osascript would leave the root helper deleting on its own, so the helper looks for
-                // this file before every item and stops there.
                 _ = FileManager.default.createFile(atPath: cancelURL.path, contents: Data())
-                // No progress yet means that the password prompt is still open: close it.
+                chmod(cancelURL.path, 0o600)
                 if lastProgressData.isEmpty { p.terminate() }
             }
             if let data = try? Data(contentsOf: progressURL), !data.isEmpty, data != lastProgressData {
@@ -540,9 +575,9 @@ public enum CleanupService {
             }
         }
         p.waitUntilExit()
+        try? outHandle?.close()
         try? errHandle?.close()
 
-        // Final progress read
         if let data = try? Data(contentsOf: progressURL),
            let prog = try? JSONDecoder().decode(PrivilegedDeleteProgress.self, from: data) {
             onProgress?(prog)
@@ -556,14 +591,41 @@ public enum CleanupService {
             if errText.contains("-128") || errText.lowercased().contains("canceled") || errText.lowercased().contains("отмен") {
                 return PrivilegedDeleteResponse(results: [], fatalError: "Ввод пароля администратора отменён.")
             }
+            // Helper may have printed structured JSON error on stdout before exiting non-zero.
+            if let outData = try? Data(contentsOf: outURL),
+               let decoded = try? JSONDecoder().decode(PrivilegedDeleteResponse.self, from: outData) {
+                return decoded
+            }
             return PrivilegedDeleteResponse(results: [], fatalError: errText.isEmpty ? "Ошибка запуска с правами администратора." : errText)
         }
 
-        if let outData = try? Data(contentsOf: outputURL),
+        if let outData = try? Data(contentsOf: outURL),
            let decoded = try? JSONDecoder().decode(PrivilegedDeleteResponse.self, from: outData) {
             return decoded
         }
-        return PrivilegedDeleteResponse(results: [], fatalError: "Не удалось прочитать результат удаления.")
+        return PrivilegedDeleteResponse(results: [], fatalError: "Не удалось прочитать результат привилегированной операции.")
+    }
+
+    /// Backwards-compatible wrapper translating legacy `PrivilegedDeleteRequest` into a hardened `PrivilegedManifest`.
+    public static func runPrivilegedDelete(
+        helperPath: String,
+        request: PrivilegedDeleteRequest,
+        isCancelled: (@Sendable () -> Bool)? = nil,
+        onProgress: (@Sendable (PrivilegedDeleteProgress) -> Void)? = nil
+    ) -> PrivilegedDeleteResponse {
+        let op: PrivilegedOperationKind = request.mode == "shred" ? .permanentDelete : .quarantine
+        let manifest = PrivilegedManifest(
+            operation: op,
+            paths: request.paths,
+            summary: op == .permanentDelete ? "Удаление навсегда" : "Системный карантин",
+            quitRunningApps: request.quitRunningApps
+        )
+        return runPrivilegedOperation(
+            helperPath: helperPath,
+            manifest: manifest,
+            isCancelled: isCancelled,
+            onProgress: onProgress
+        )
     }
 
     public static func undoBatch(_ batch: TrashBatch, playSound: Bool = false) -> UndoOutcome {

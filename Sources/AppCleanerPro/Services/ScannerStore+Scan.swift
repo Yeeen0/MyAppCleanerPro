@@ -7,6 +7,7 @@ extension ScannerStore {
     /// Reads the last scan off the main thread, so the window appears at once however large the file is.
     func loadSavedScan() {
         isLoadingSavedScan = true
+        loadPersistedUndoAndQuarantine()
         Task.detached(priority: .userInitiated) { [weak self] in
             let snapshot = ScanCacheStore.load()
             let records = ScanCacheStore.loadScanHistory()

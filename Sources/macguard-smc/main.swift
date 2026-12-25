@@ -40,7 +40,7 @@ let usage = """
   daemon                          цикл управления (запускает launchd)
   install-daemon --source PATH    установить фоновый сервис
   uninstall-daemon                удалить фоновый сервис
-  force-delete --manifest PATH [--progress PATH] [--output PATH] [--cancel-file PATH]
+  force-delete --manifest PATH --manifest-sha256 HEX [--run-id UUID] [--cancel-file PATH]
   delete-snapshot --stamp YYYY-MM-DD-HHMMSS
   purge-memory
   flush-dns
@@ -107,14 +107,14 @@ case "install-daemon":
 case "uninstall-daemon":
     exit(runUninstallDaemon())
 case "force-delete":
-    guard let manifest = option("--manifest") else {
-        printJSON(PrivilegedDeleteResponse(results: [], fatalError: "Не указан путь --manifest"))
+    guard let manifest = option("--manifest"), let sha256 = option("--manifest-sha256") else {
+        printJSON(PrivilegedDeleteResponse(results: [], fatalError: "Не указаны обязательные аргументы --manifest и --manifest-sha256"))
         exit(2)
     }
     exit(runForceDelete(
         manifestPath: manifest,
-        progressPath: option("--progress"),
-        outputPath: option("--output"),
+        manifestSHA256: sha256,
+        runIDString: option("--run-id"),
         cancelPath: option("--cancel-file")
     ))
 case "delete-snapshot":

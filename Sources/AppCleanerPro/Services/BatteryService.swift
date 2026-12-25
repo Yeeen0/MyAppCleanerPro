@@ -156,7 +156,11 @@ public final class BatteryService {
     }
 
     private static func loadConfig() -> BatteryLimitConfig {
-        for url in [URL(fileURLWithPath: AppPaths.configPath), AppPaths.localConfigFallbackURL] {
+        for url in [
+            URL(fileURLWithPath: AppPaths.secureConfigPath),
+            URL(fileURLWithPath: AppPaths.legacyConfigPath),
+            AppPaths.localConfigFallbackURL
+        ] {
             if let data = try? Data(contentsOf: url),
                let config = try? JSONDecoder().decode(BatteryLimitConfig.self, from: data) {
                 return config.clamped()
@@ -171,15 +175,25 @@ public final class BatteryService {
         guard let data = try? encoder.encode(config) else { return }
         try? FileManager.default.createDirectory(at: AppPaths.userSupportDir, withIntermediateDirectories: true)
         try? data.write(to: AppPaths.localConfigFallbackURL, options: .atomic)
+        chmod(AppPaths.localConfigFallbackURL.path, 0o600)
 
-        // The folder belongs to root, so the shared file is updated in place. The daemon watches it.
-        if FileManager.default.isWritableFile(atPath: AppPaths.configPath) {
+        // Secure user-owned Config/ directory (`0700 <user>:wheel`) allows true atomic tmp + rename (`0600`).
+        if FileManager.default.isWritableFile(atPath: AppPaths.secureConfigDir) {
             do {
-                try data.write(to: URL(fileURLWithPath: AppPaths.configPath), options: [])
+                let dirFD = try DescriptorFileOps.openDirectoryNoFollow(path: AppPaths.secureConfigDir)
+                defer { close(dirFD) }
+                try DescriptorFileOps.writeAtomic(
+                    data: data,
+                    filename: "battery-config.json",
+                    inDirectoryFD: dirFD,
+                    mode: 0o600
+                )
                 update(\.lastError, nil)
             } catch {
                 lastError = "Не удалось передать настройки фоновому сервису: \(error.localizedDescription)"
             }
+        } else if daemonInstalled {
+            lastError = "Переустановите фоновый сервис для безопасного хранения настроек (без 0666)."
         }
         refresh()
     }

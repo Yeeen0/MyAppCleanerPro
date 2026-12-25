@@ -18,6 +18,7 @@ public final class ScannerStore {
     public var hasFullDiskAccess: Bool = CleanupService.hasFullDiskAccess()
 
     public var undoStack: [UndoEntry] = []
+    public var quarantineBatches: [QuarantineBatchRecord] = []
     public var smartDeleteActive: Bool = false
     public var smartWatchActive: Bool = false
     public var smartDeleteApp: InstalledAppItem?

@@ -50,6 +50,7 @@ public struct DeletionJob: Sendable {
 public struct DeletionReport: Sendable {
     public fileprivate(set) var removedPaths = Set<String>()
     public fileprivate(set) var trashed: [TrashedFileRecord] = []
+    public fileprivate(set) var quarantineBatchID: UUID? = nil
     public fileprivate(set) var errors: [String] = []
     public fileprivate(set) var stubCount = 0
     public fileprivate(set) var stubBytes: Int64 = 0
@@ -118,29 +119,26 @@ public enum DeletionRunner {
         onProgress: @escaping @Sendable (PrivilegedDeleteProgress) -> Void,
         into report: inout DeletionReport
     ) {
-        let request = PrivilegedDeleteRequest(
+        let operation: PrivilegedOperationKind = job.permanent ? .permanentDelete : .quarantine
+        let manifest = PrivilegedManifest(
+            operation: operation,
             paths: paths,
-            mode: job.permanent ? "shred" : "trash",
-            trashDir: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path,
-            uid: getuid(),
-            gid: getgid(),
+            summary: job.summary,
             quitRunningApps: job.quitRunning
         )
-        let response = CleanupService.runPrivilegedDelete(
-            helperPath: helper, request: request, isCancelled: isCancelled, onProgress: onProgress
+        let response = CleanupService.runPrivilegedOperation(
+            helperPath: helper, manifest: manifest, isCancelled: isCancelled, onProgress: onProgress
         )
         // Stopping on request is not an error worth an alert.
         if let fatal = response.fatalError, !isCancelled() { report.errors.append(fatal) }
+        if let batchID = response.quarantineBatchID {
+            report.quarantineBatchID = batchID
+        }
         for result in response.results {
             let original = URL(fileURLWithPath: result.originalPath)
             if result.success {
                 report.removedPaths.insert(original.standardizedFileURL.path)
                 report.freedBytes += result.sizeBytes
-                if let trashedPath = result.trashedPath {
-                    report.trashed.append(TrashedFileRecord(
-                        originalURL: original, trashedURL: URL(fileURLWithPath: trashedPath), sizeBytes: result.sizeBytes
-                    ))
-                }
             } else if let error = result.error {
                 report.errors.append("\(original.lastPathComponent): \(error)")
             }

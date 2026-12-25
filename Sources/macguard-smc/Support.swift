@@ -29,17 +29,56 @@ func runTool(_ executable: String, _ args: [String], timeoutSeconds: TimeInterva
     ProcessRunner.run(executable, args, timeout: timeoutSeconds).exitCode
 }
 
-/// Reads the shared config. Returns nil when the file is missing or was caught in the middle of a write.
-func readConfig() -> BatteryLimitConfig? {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: AppPaths.configPath)) else { return nil }
-    return (try? makeDecoder().decode(BatteryLimitConfig.self, from: data))?.clamped()
+/// Reads the authorized console-user UID recorded by `install-daemon` in root-owned `daemon-owner.json`.
+func readAuthorizedOwnerUID() -> UInt32? {
+    let fd = open(AppPaths.daemonOwnerPath, O_RDONLY | O_NOFOLLOW)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          st.st_uid == 0,
+          (st.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+          st.st_size > 0 && st.st_size <= 4096 else {
+        return nil
+    }
+    var buf = [UInt8](repeating: 0, count: Int(st.st_size))
+    let n = read(fd, &buf, buf.count)
+    guard n == buf.count else { return nil }
+    return (try? makeDecoder().decode(DaemonOwnerRecord.self, from: Data(buf)))?.uid
 }
 
-/// The folder belongs to root while the file is writable by the app, so it is updated in place.
+/// Reads the battery config with strict security validation (`O_NOFOLLOW`, owner UID, non-0666 mode, JSON schema).
+/// Returns nil if missing or failing security validation so the daemon retains its last verified config.
+func readConfig() -> BatteryLimitConfig? {
+    let expectedUID = readAuthorizedOwnerUID() ?? (try? SessionUserResolver.resolveActiveConsoleUser().uid) ?? geteuid()
+    return try? ConfigSecurityValidator.readValidatedBatteryConfig(
+        path: AppPaths.secureConfigPath,
+        authorizedOwnerUID: expectedUID
+    )
+}
+
+/// Atomically updates `Config/battery-config.json` with strict `0600` ownership — NEVER `0666`!
 func saveConfig(_ config: BatteryLimitConfig) {
+    let ownerUID = readAuthorizedOwnerUID() ?? geteuid()
+    guard let dirFD = try? DescriptorFileOps.ensureSecureDirectory(
+        path: AppPaths.secureConfigDir,
+        expectedOwnerUID: ownerUID,
+        mode: 0o700,
+        requireStrictOwnerOnFinal: true
+    ) else { return }
+    defer { close(dirFD) }
+
     guard let data = try? makeEncoder().encode(config.clamped()) else { return }
-    try? data.write(to: URL(fileURLWithPath: AppPaths.configPath), options: [])
-    chmod(AppPaths.configPath, 0o666)
+    try? DescriptorFileOps.writeAtomic(
+        data: data,
+        filename: "battery-config.json",
+        inDirectoryFD: dirFD,
+        mode: 0o600
+    )
+    if geteuid() == 0 {
+        _ = fchownat(dirFD, "battery-config.json", ownerUID, 0, AT_SYMLINK_NOFOLLOW)
+    }
 }
 
 func loadDaemonStatus() -> BatteryDaemonStatus? {
@@ -48,7 +87,13 @@ func loadDaemonStatus() -> BatteryDaemonStatus? {
 }
 
 func saveDaemonStatus(_ status: BatteryDaemonStatus) {
+    guard let dirFD = try? DescriptorFileOps.openDirectoryNoFollow(path: AppPaths.supportDir) else { return }
+    defer { close(dirFD) }
     guard let data = try? makeEncoder().encode(status) else { return }
-    try? data.write(to: URL(fileURLWithPath: AppPaths.statusPath), options: .atomic)
-    chmod(AppPaths.statusPath, 0o644)
+    try? DescriptorFileOps.writeAtomic(
+        data: data,
+        filename: "battery-status.json",
+        inDirectoryFD: dirFD,
+        mode: 0o644
+    )
 }

@@ -2,7 +2,14 @@ import Foundation
 
 public enum AppPaths {
     public static let supportDir = "/Library/Application Support/AppCleanerPro"
-    public static let configPath = "/Library/Application Support/AppCleanerPro/battery-config.json"
+    public static let quarantineDir = "/Library/Application Support/AppCleanerPro/Quarantine"
+    public static let runDir = "/Library/Application Support/AppCleanerPro/Run"
+    public static let secureConfigDir = "/Library/Application Support/AppCleanerPro/Config"
+    public static let secureConfigPath = "/Library/Application Support/AppCleanerPro/Config/battery-config.json"
+    public static let daemonOwnerPath = "/Library/Application Support/AppCleanerPro/daemon-owner.json"
+    /// Legacy path kept only for one-time migration away from 0666.
+    public static let legacyConfigPath = "/Library/Application Support/AppCleanerPro/battery-config.json"
+    public static let configPath = secureConfigPath
     public static let statusPath = "/Library/Application Support/AppCleanerPro/battery-status.json"
     public static let batteryHistoryPath = "/Library/Application Support/AppCleanerPro/battery-history.json"
     public static let daemonBinaryPath = "/Library/Application Support/AppCleanerPro/macguard-smc"
@@ -17,6 +24,10 @@ public enum AppPaths {
 
     public static var historyURL: URL {
         userSupportDir.appendingPathComponent("history.json")
+    }
+
+    public static var undoJournalURL: URL {
+        userSupportDir.appendingPathComponent("undo-journal.json")
     }
 
     public static var settingsURL: URL {

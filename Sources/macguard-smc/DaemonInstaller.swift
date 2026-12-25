@@ -11,46 +11,134 @@ func runInstallDaemon(sourcePath: String) -> Int32 {
         printError("Ошибка: install-daemon должен запускаться с правами администратора (root).")
         return 1
     }
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: sourcePath) else {
-        printError("Ошибка: не найден бинарный файл helper по пути \(sourcePath)")
+
+    let sessionUser: SessionUser
+    do {
+        sessionUser = try SessionUserResolver.resolveActiveConsoleUser()
+    } catch let err as SessionUserError {
+        printError("Ошибка: \(err.localizedDescription)")
+        return 1
+    } catch {
+        printError("Ошибка определения пользователя: \(error.localizedDescription)")
+        return 1
+    }
+
+    let trustedPrefixes = [
+        "/Applications/AppCleaner Pro.app/Contents/Helpers",
+        "\(sessionUser.homePath)/Applications/AppCleaner Pro.app/Contents/Helpers",
+        AppPaths.supportDir
+    ]
+
+    let binaryData: Data
+    do {
+        binaryData = try ConfigSecurityValidator.loadValidatedHelperBinary(
+            sourcePath: sourcePath,
+            authorizedOwnerUID: sessionUser.uid,
+            trustedPrefixes: trustedPrefixes
+        )
+    } catch let err as ConfigSecurityError {
+        printError("Ошибка проверки бинарного файла helper: \(err)")
+        return 1
+    } catch {
+        printError("Ошибка чтения бинарного файла helper: \(error.localizedDescription)")
         return 1
     }
 
     do {
-        try fm.createDirectory(atPath: AppPaths.supportDir, withIntermediateDirectories: true)
-        chmod(AppPaths.supportDir, 0o755)
-        chown(AppPaths.supportDir, 0, 0)
+        let supportFD = try DescriptorFileOps.ensureSecureDirectory(
+            path: AppPaths.supportDir,
+            expectedOwnerUID: 0,
+            mode: 0o755,
+            requireStrictOwnerOnFinal: true
+        )
+        defer { close(supportFD) }
 
         // Stop old daemon if loaded.
         _ = runLaunchctl(["bootout", "system/\(AppPaths.launchDaemonLabel)"])
 
-        // Copy next to the old binary and swap atomically, so a failed copy never leaves the Mac without a
-        // daemon. When the installed binary reinstalls itself there is nothing to copy.
-        let destination = AppPaths.daemonBinaryPath
-        let source = URL(fileURLWithPath: sourcePath).resolvingSymlinksInPath().path
-        if source != destination {
-            let staged = destination + ".new"
-            try? fm.removeItem(atPath: staged)
-            try fm.copyItem(atPath: source, toPath: staged)
-            guard rename(staged, destination) == 0 else {
-                printError("Ошибка: не удалось заменить \(destination)")
-                return 1
-            }
-        }
-        chmod(AppPaths.daemonBinaryPath, 0o755)
-        chown(AppPaths.daemonBinaryPath, 0, 0)
+        // Write validated binary bytes atomically via descriptor (single-open, no TOCTOU) with 0755 root:wheel.
+        try DescriptorFileOps.writeAtomic(
+            data: binaryData,
+            filename: "macguard-smc",
+            inDirectoryFD: supportFD,
+            mode: 0o755
+        )
+        _ = fchownat(supportFD, "macguard-smc", 0, 0, AT_SYMLINK_NOFOLLOW)
 
-        if !fm.fileExists(atPath: AppPaths.configPath) {
-            let data = try makeEncoder().encode(BatteryLimitConfig.default)
-            try data.write(to: URL(fileURLWithPath: AppPaths.configPath))
-        }
-        chmod(AppPaths.configPath, 0o666)
+        // Record authorized owner UID in root-only file (`0644 root:wheel`) so daemon strictly validates Config/.
+        let ownerRecord = DaemonOwnerRecord(uid: sessionUser.uid, gid: sessionUser.gid)
+        let ownerData = try makeEncoder().encode(ownerRecord)
+        try DescriptorFileOps.writeAtomic(
+            data: ownerData,
+            filename: "daemon-owner.json",
+            inDirectoryFD: supportFD,
+            mode: 0o644
+        )
+        _ = fchownat(supportFD, "daemon-owner.json", 0, 0, AT_SYMLINK_NOFOLLOW)
 
-        if !fm.fileExists(atPath: AppPaths.statusPath) {
-            try Data("{}".utf8).write(to: URL(fileURLWithPath: AppPaths.statusPath))
+        // Create private user-owned Config/ directory (`0700 <user>:wheel`) — ZERO 0666 permissions!
+        if mkdirat(supportFD, "Config", 0o700) != 0 && errno != EEXIST {
+            printError("Ошибка создания каталога Config (errno=\(errno)).")
+            return 1
         }
-        chmod(AppPaths.statusPath, 0o644)
+        _ = fchownat(supportFD, "Config", sessionUser.uid, 0, AT_SYMLINK_NOFOLLOW)
+        _ = fchmodat(supportFD, "Config", 0o700, AT_SYMLINK_NOFOLLOW)
+
+        let configDirFD = try DescriptorFileOps.ensureSecureDirectory(
+            path: AppPaths.secureConfigDir,
+            expectedOwnerUID: sessionUser.uid,
+            mode: 0o700,
+            requireStrictOwnerOnFinal: true
+        )
+        defer { close(configDirFD) }
+
+        // Migrate legacy 0666 config if present, then remove the insecure legacy file.
+        var existingConfig = BatteryLimitConfig.default
+        if let legacyData = try? Data(contentsOf: URL(fileURLWithPath: AppPaths.legacyConfigPath)),
+           let decoded = try? makeDecoder().decode(BatteryLimitConfig.self, from: legacyData) {
+            existingConfig = decoded.clamped()
+            _ = unlinkat(supportFD, "battery-config.json", 0)
+        } else if let current = try? ConfigSecurityValidator.readValidatedBatteryConfig(
+            path: AppPaths.secureConfigPath,
+            authorizedOwnerUID: sessionUser.uid
+        ) {
+            existingConfig = current
+        }
+
+        let cfgData = try makeEncoder().encode(existingConfig.clamped())
+        try DescriptorFileOps.writeAtomic(
+            data: cfgData,
+            filename: "battery-config.json",
+            inDirectoryFD: configDirFD,
+            mode: 0o600
+        )
+        _ = fchownat(configDirFD, "battery-config.json", sessionUser.uid, 0, AT_SYMLINK_NOFOLLOW)
+
+        // Ensure Quarantine/ and Run/ directories exist with strict root ownership.
+        let qFD = try DescriptorFileOps.ensureSecureDirectory(
+            path: AppPaths.quarantineDir,
+            expectedOwnerUID: 0,
+            mode: 0o755,
+            requireStrictOwnerOnFinal: true
+        )
+        close(qFD)
+        let rFD = try DescriptorFileOps.ensureSecureDirectory(
+            path: AppPaths.runDir,
+            expectedOwnerUID: 0,
+            mode: 0o755,
+            requireStrictOwnerOnFinal: true
+        )
+        close(rFD)
+
+        if !FileManager.default.fileExists(atPath: AppPaths.statusPath) {
+            try DescriptorFileOps.writeAtomic(
+                data: Data("{}".utf8),
+                filename: "battery-status.json",
+                inDirectoryFD: supportFD,
+                mode: 0o644
+            )
+            _ = fchownat(supportFD, "battery-status.json", 0, 0, AT_SYMLINK_NOFOLLOW)
+        }
 
         let plist: [String: Any] = [
             "Label": AppPaths.launchDaemonLabel,
