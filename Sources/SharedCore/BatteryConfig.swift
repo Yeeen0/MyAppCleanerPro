@@ -55,6 +55,21 @@ public enum AppPaths {
     }
 }
 
+/// On macOS 26.4+ (Apple Silicon built-in Charge Limit 80–100%), users can keep Apple Native mode
+/// (no SMC writes, zero conflict with macOS) or opt into Advanced SMC mode for 50–79%, Heat Protection,
+/// MagSafe LED, and Auto-Discharge.
+public enum BatteryControlMode: String, Codable, Equatable, CaseIterable, Sendable {
+    case appleNative
+    case advancedSMC
+
+    public var title: String {
+        switch self {
+        case .appleNative: return "Системный лимит macOS (Apple Native)"
+        case .advancedSMC: return "Расширенный режим AppleSMC"
+        }
+    }
+}
+
 public struct BatteryLimitConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var limitPercent: Int
@@ -68,6 +83,7 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
     /// Pauses charging while the battery is hotter than `heatLimitCelsius`. Works with the limit on or off.
     public var heatProtectionEnabled: Bool
     public var heatLimitCelsius: Double
+    public var controlMode: BatteryControlMode
 
     public static let heatLimitRange: ClosedRange<Double> = 35...42
 
@@ -82,7 +98,8 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
         keepLimitOnShutdown: Bool = true,
         preventSleepUntilLimit: Bool = false,
         heatProtectionEnabled: Bool = false,
-        heatLimitCelsius: Double = 38
+        heatLimitCelsius: Double = 38,
+        controlMode: BatteryControlMode = .advancedSMC
     ) {
         self.enabled = enabled
         self.limitPercent = min(100, max(50, limitPercent))
@@ -95,6 +112,7 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
         self.preventSleepUntilLimit = preventSleepUntilLimit
         self.heatProtectionEnabled = heatProtectionEnabled
         self.heatLimitCelsius = Self.clampHeat(heatLimitCelsius)
+        self.controlMode = controlMode
     }
 
     private static func clampHeat(_ value: Double) -> Double {
@@ -105,7 +123,7 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case enabled, limitPercent, hysteresisPercent, topUpOnce, allowDischargeToLimit
         case keepLimitDuringSleep, magsafeGreenLedWhenPaused, keepLimitOnShutdown, preventSleepUntilLimit
-        case heatProtectionEnabled, heatLimitCelsius
+        case heatProtectionEnabled, heatLimitCelsius, controlMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -121,6 +139,7 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
         preventSleepUntilLimit = try c.decodeIfPresent(Bool.self, forKey: .preventSleepUntilLimit) ?? false
         heatProtectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .heatProtectionEnabled) ?? false
         heatLimitCelsius = Self.clampHeat(try c.decodeIfPresent(Double.self, forKey: .heatLimitCelsius) ?? 38)
+        controlMode = (try? c.decodeIfPresent(BatteryControlMode.self, forKey: .controlMode)) ?? .advancedSMC
     }
 
     public static let `default` = BatteryLimitConfig()
@@ -137,7 +156,8 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
             keepLimitOnShutdown: keepLimitOnShutdown,
             preventSleepUntilLimit: preventSleepUntilLimit,
             heatProtectionEnabled: heatProtectionEnabled,
-            heatLimitCelsius: heatLimitCelsius
+            heatLimitCelsius: heatLimitCelsius,
+            controlMode: controlMode
         )
     }
 
@@ -150,6 +170,7 @@ public struct BatteryLimitConfig: Codable, Equatable, Sendable {
 
 public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
     public static let currentDaemonVersion = AppVersion.current
+    public static let currentProtocolVersion = AppVersion.daemonProtocolVersion
 
     public let daemonRunning: Bool
     public let daemonPID: Int32
@@ -158,7 +179,10 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
     public let smcState: SMCChargingState
     public let lastAction: String
     public let lastError: String?
+    /// Separate status for MagSafe LED failures so an LED issue never masks a charging/adapter failure.
+    public let ledError: String?
     public let daemonVersion: String?
+    public let daemonProtocolVersion: String?
     public let heatPauseActive: Bool
 
     public init(
@@ -169,7 +193,9 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
         smcState: SMCChargingState,
         lastAction: String,
         lastError: String? = nil,
+        ledError: String? = nil,
         daemonVersion: String? = nil,
+        daemonProtocolVersion: String? = Self.currentProtocolVersion,
         heatPauseActive: Bool = false
     ) {
         self.daemonRunning = daemonRunning
@@ -179,12 +205,15 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
         self.smcState = smcState
         self.lastAction = lastAction
         self.lastError = lastError
+        self.ledError = ledError
         self.daemonVersion = daemonVersion
+        self.daemonProtocolVersion = daemonProtocolVersion
         self.heatPauseActive = heatPauseActive
     }
 
     private enum CodingKeys: String, CodingKey {
-        case daemonRunning, daemonPID, updatedAt, activeConfig, smcState, lastAction, lastError, daemonVersion, heatPauseActive
+        case daemonRunning, daemonPID, updatedAt, activeConfig, smcState, lastAction, lastError, ledError
+        case daemonVersion, daemonProtocolVersion, heatPauseActive
     }
 
     public init(from decoder: Decoder) throws {
@@ -196,7 +225,9 @@ public struct BatteryDaemonStatus: Codable, Equatable, Sendable {
         smcState = try c.decode(SMCChargingState.self, forKey: .smcState)
         lastAction = try c.decode(String.self, forKey: .lastAction)
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        ledError = try c.decodeIfPresent(String.self, forKey: .ledError)
         daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion)
+        daemonProtocolVersion = try c.decodeIfPresent(String.self, forKey: .daemonProtocolVersion)
         heatPauseActive = try c.decodeIfPresent(Bool.self, forKey: .heatPauseActive) ?? false
     }
 }

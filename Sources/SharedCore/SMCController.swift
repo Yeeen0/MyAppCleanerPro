@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import Darwin
 import CSMC
 
 public struct SMCKeySnapshot: Codable, Equatable, Identifiable, Sendable {
@@ -121,6 +122,44 @@ public struct SMCChargingState: Codable, Equatable, Sendable {
     }
 }
 
+/// Read-only hardware & OS capability profile probed via `hw.model`, OS version/build, and read-only SMC key checks.
+/// Never writes unknown keys; determines macOS 26.4+ native Charge Limit availability cleanly without reading private plists.
+public struct SMCCapabilityProfile: Codable, Equatable, Sendable {
+    public let hardwareModel: String
+    public let osVersion: String
+    public let osBuild: String
+    public let supportsNativeOSChargeLimit: Bool
+    public let chargingKeys: [String]
+    public let adapterKeys: [String]
+    public let supportsMagSafeLED: Bool
+
+    public var supportsSMCChargingControl: Bool { !chargingKeys.isEmpty }
+    public var supportsAdapterControl: Bool { !adapterKeys.isEmpty }
+
+    public init(
+        hardwareModel: String,
+        osVersion: String,
+        osBuild: String,
+        supportsNativeOSChargeLimit: Bool,
+        chargingKeys: [String],
+        adapterKeys: [String],
+        supportsMagSafeLED: Bool
+    ) {
+        self.hardwareModel = hardwareModel
+        self.osVersion = osVersion
+        self.osBuild = osBuild
+        self.supportsNativeOSChargeLimit = supportsNativeOSChargeLimit
+        self.chargingKeys = chargingKeys
+        self.adapterKeys = adapterKeys
+        self.supportsMagSafeLED = supportsMagSafeLED
+    }
+
+    public static func supportsNativeChargeLimit(version: OperatingSystemVersion) -> Bool {
+        if version.majorVersion > 26 { return true }
+        return version.majorVersion == 26 && version.minorVersion >= 4
+    }
+}
+
 public struct SMCWriteKeyOutcome: Codable, Equatable, Sendable {
     public let key: String
     public let attemptedBytesHex: String
@@ -129,6 +168,24 @@ public struct SMCWriteKeyOutcome: Codable, Equatable, Sendable {
     public let kernReturnHex: String
     public let smcResult: UInt8
     public let message: String
+
+    public init(
+        key: String,
+        attemptedBytesHex: String,
+        success: Bool,
+        kernReturn: Int32,
+        kernReturnHex: String,
+        smcResult: UInt8,
+        message: String
+    ) {
+        self.key = key
+        self.attemptedBytesHex = attemptedBytesHex
+        self.success = success
+        self.kernReturn = kernReturn
+        self.kernReturnHex = kernReturnHex
+        self.smcResult = smcResult
+        self.message = message
+    }
 }
 
 public struct SMCWriteReport: Codable, Equatable, Sendable {
@@ -136,17 +193,155 @@ public struct SMCWriteReport: Codable, Equatable, Sendable {
     public let outcomes: [SMCWriteKeyOutcome]
     public let errorMessage: String?
     public let stateAfter: SMCChargingState?
+    public let rolledBack: Bool
 
     public init(
         success: Bool,
         outcomes: [SMCWriteKeyOutcome],
         errorMessage: String?,
-        stateAfter: SMCChargingState?
+        stateAfter: SMCChargingState?,
+        rolledBack: Bool = false
     ) {
         self.success = success
         self.outcomes = outcomes
         self.errorMessage = errorMessage
         self.stateAfter = stateAfter
+        self.rolledBack = rolledBack
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case success, outcomes, errorMessage, stateAfter, rolledBack
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        success = try c.decode(Bool.self, forKey: .success)
+        outcomes = try c.decode([SMCWriteKeyOutcome].self, forKey: .outcomes)
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        stateAfter = try c.decodeIfPresent(SMCChargingState.self, forKey: .stateAfter)
+        rolledBack = try c.decodeIfPresent(Bool.self, forKey: .rolledBack) ?? false
+    }
+}
+
+/// Hardware transport abstraction enabling deterministic unit testing of partial writes, bad read-back,
+/// retry, rollback, and macOS 26.4+ profiles without ever touching live AppleSMC.
+public protocol SMCTransport: Sendable {
+    func open() -> (kr: Int32, handle: UInt32)
+    func close(_ handle: UInt32)
+    func readKey(handle: UInt32, name: String) -> SMCKeySnapshot
+    func writeKey(handle: UInt32, name: String, bytes: [UInt8]) -> SMCWriteKeyOutcome
+    func hardwareModel() -> String
+    func osVersion() -> OperatingSystemVersion
+    func osBuild() -> String
+}
+
+public struct LiveSMCTransport: SMCTransport {
+    private static let kIOReturnNotPrivilegedValue: Int32 = Int32(bitPattern: 0xe00002c1)
+
+    public init() {}
+
+    public func open() -> (kr: Int32, handle: UInt32) {
+        var conn: io_connect_t = 0
+        let kr = smc_open(&conn)
+        return (kr, conn)
+    }
+
+    public func close(_ handle: UInt32) {
+        if handle != 0 {
+            _ = smc_close(handle)
+        }
+    }
+
+    public func readKey(handle: UInt32, name: String) -> SMCKeySnapshot {
+        var result = SMCReadResult()
+        let rc = name.withCString { ptr in
+            smc_read_key(handle, ptr, &result)
+        }
+        let exists = (rc == 0 || rc == -3)
+        let dataType = withUnsafeBytes(of: &result.dataType) { buf in
+            let bytes = Array(buf.prefix(4)).filter { $0 != 0 }
+            return String(bytes: bytes, encoding: .ascii) ?? ""
+        }
+        let rawBytes = withUnsafeBytes(of: &result.bytes) { buf in
+            Array(buf.prefix(Int(min(result.dataSize, 32))))
+        }
+        let valueHex = rawBytes.map { String(format: "%02x", $0) }.joined(separator: " ")
+        let attrHex = String(format: "0x%02x", result.dataAttributes)
+        let isWritable = (result.dataAttributes & 0x40) != 0
+
+        return SMCKeySnapshot(
+            key: name,
+            exists: exists,
+            dataType: dataType,
+            dataSize: Int(result.dataSize),
+            attributesHex: attrHex,
+            valueHex: valueHex,
+            isWritable: isWritable,
+            rawBytes: rawBytes,
+            kernReturn: result.kernReturn,
+            smcResult: result.smcResult
+        )
+    }
+
+    public func writeKey(handle: UInt32, name: String, bytes: [UInt8]) -> SMCWriteKeyOutcome {
+        var kr: Int32 = 0
+        var smcRes: UInt8 = 0
+        let rc = name.withCString { keyPtr in
+            bytes.withUnsafeBufferPointer { bufPtr in
+                smc_write_key(handle, keyPtr, bufPtr.baseAddress, UInt32(bytes.count), &kr, &smcRes)
+            }
+        }
+        let krHex = "0x" + String(UInt32(bitPattern: kr), radix: 16)
+        let bytesHex = bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
+
+        if rc == 0 {
+            return SMCWriteKeyOutcome(
+                key: name,
+                attemptedBytesHex: bytesHex,
+                success: true,
+                kernReturn: kr,
+                kernReturnHex: krHex,
+                smcResult: smcRes,
+                message: "OK"
+            )
+        }
+
+        let msg: String
+        if kr == Self.kIOReturnNotPrivilegedValue {
+            msg = "Нет прав доступа (kIOReturnNotPrivileged \(krHex))"
+        } else {
+            msg = "Ошибка записи rc=\(rc), kr=\(krHex), smc=\(smcRes)"
+        }
+        return SMCWriteKeyOutcome(
+            key: name,
+            attemptedBytesHex: bytesHex,
+            success: false,
+            kernReturn: kr,
+            kernReturnHex: krHex,
+            smcResult: smcRes,
+            message: msg
+        )
+    }
+
+    public func hardwareModel() -> String {
+        Self.sysctlString("hw.model") ?? "Unknown"
+    }
+
+    public func osVersion() -> OperatingSystemVersion {
+        ProcessInfo.processInfo.operatingSystemVersion
+    }
+
+    public func osBuild() -> String {
+        Self.sysctlString("kern.osversion") ?? "Unknown"
+    }
+
+    private static func sysctlString(_ name: String) -> String? {
+        var size: Int = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return nil }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
+        let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 
@@ -154,9 +349,37 @@ public enum SMCController {
     public static let trackedKeys = ["CHTE", "CH0B", "CH0C", "CHIE", "CH0I", "ACLC"]
     private static let kIOReturnNotPrivilegedValue: Int32 = Int32(bitPattern: 0xe00002c1)
 
-    public static func readChargingState() -> SMCChargingState {
-        var conn: io_connect_t = 0
-        let openKr = smc_open(&conn)
+    /// Builds a read-only hardware/OS capability profile without writing any SMC keys.
+    public static func probeCapabilityProfile(transport: SMCTransport = LiveSMCTransport()) -> SMCCapabilityProfile {
+        let state = readChargingState(transport: transport)
+        let byKey = Dictionary(uniqueKeysWithValues: state.keys.map { ($0.key, $0) })
+
+        var chargingKeys: [String] = []
+        if let k = byKey["CHTE"], k.exists, k.dataSize == 4, k.isWritable { chargingKeys.append("CHTE") }
+        if let k = byKey["CH0B"], k.exists, k.dataSize == 1, k.isWritable { chargingKeys.append("CH0B") }
+        if let k = byKey["CH0C"], k.exists, k.dataSize == 1, k.isWritable { chargingKeys.append("CH0C") }
+
+        var adapterKeys: [String] = []
+        if let k = byKey["CHIE"], k.exists, k.dataSize == 1, k.isWritable { adapterKeys.append("CHIE") }
+        if let k = byKey["CH0I"], k.exists, k.dataSize == 1, k.isWritable { adapterKeys.append("CH0I") }
+
+        let ledWritable = byKey["ACLC"].map { $0.exists && $0.dataSize == 1 && $0.isWritable } ?? false
+        let ver = transport.osVersion()
+        let verStr = "\(ver.majorVersion).\(ver.minorVersion).\(ver.patchVersion)"
+
+        return SMCCapabilityProfile(
+            hardwareModel: transport.hardwareModel(),
+            osVersion: verStr,
+            osBuild: transport.osBuild(),
+            supportsNativeOSChargeLimit: SMCCapabilityProfile.supportsNativeChargeLimit(version: ver),
+            chargingKeys: chargingKeys,
+            adapterKeys: adapterKeys,
+            supportsMagSafeLED: ledWritable
+        )
+    }
+
+    public static func readChargingState(transport: SMCTransport = LiveSMCTransport()) -> SMCChargingState {
+        let (openKr, conn) = transport.open()
         guard openKr == kIOReturnSuccess, conn != 0 else {
             return SMCChargingState(
                 keys: [],
@@ -166,13 +389,13 @@ public enum SMCController {
                 openError: "Не удалось открыть AppleSMC (kr=0x\(String(UInt32(bitPattern: openKr), radix: 16)))"
             )
         }
-        defer { smc_close(conn) }
+        defer { transport.close(conn) }
 
         var snapshots: [SMCKeySnapshot] = []
         var byKey: [String: SMCKeySnapshot] = [:]
 
         for key in trackedKeys {
-            let snap = readKey(conn: conn, name: key)
+            let snap = transport.readKey(handle: conn, name: key)
             snapshots.append(snap)
             byKey[key] = snap
         }
@@ -220,9 +443,12 @@ public enum SMCController {
         )
     }
 
-    public static func setMagSafeLED(_ mode: MagSafeLEDMode) -> SMCWriteReport {
-        var conn: io_connect_t = 0
-        let openKr = smc_open(&conn)
+    /// Independent MagSafe LED control (ACLC). Failures here never mask charging or adapter status.
+    public static func setMagSafeLED(
+        _ mode: MagSafeLEDMode,
+        transport: SMCTransport = LiveSMCTransport()
+    ) -> SMCWriteReport {
+        let (openKr, conn) = transport.open()
         guard openKr == kIOReturnSuccess, conn != 0 else {
             return SMCWriteReport(
                 success: false,
@@ -231,190 +457,327 @@ public enum SMCController {
                 stateAfter: nil
             )
         }
-        defer { smc_close(conn) }
 
-        let aclcSnap = readKey(conn: conn, name: "ACLC")
+        let aclcSnap = transport.readKey(handle: conn, name: "ACLC")
         guard aclcSnap.exists && aclcSnap.dataSize == 1 else {
+            transport.close(conn)
             return SMCWriteReport(
                 success: false,
                 outcomes: [],
                 errorMessage: "Ключ MagSafe LED (ACLC) не найден на этом Mac.",
-                stateAfter: readChargingState()
+                stateAfter: readChargingState(transport: transport)
             )
         }
 
-        let outcome = writeKey(conn: conn, name: "ACLC", bytes: [mode.smcByte])
-        smc_close(conn)
-        conn = 0
-        let stateAfter = readChargingState()
+        let outcome = transport.writeKey(handle: conn, name: "ACLC", bytes: [mode.smcByte])
+        transport.close(conn)
+        let stateAfter = readChargingState(transport: transport)
+
+        // Confirm read-back when not .auto (macOS immediately picks amber/green for .auto, so 0x00 may read as 0x03/0x04).
+        let readBackOK = outcome.success && stateAfter.openError == nil
+            && (mode == .auto || stateAfter.magsafeLEDMode == mode)
+
         let errorMsg: String?
-        if outcome.success {
+        if readBackOK {
             errorMsg = nil
         } else if outcome.kernReturn == kIOReturnNotPrivilegedValue {
             errorMsg = "AppleSMC отклонил запись ACLC (kIOReturnNotPrivileged 0xe00002c1). Нужны права администратора."
+        } else if outcome.success {
+            errorMsg = "Чтение ACLC после записи не подтвердило режим \(mode.displayName)."
         } else {
             errorMsg = "Не удалось изменить цвет индикатора MagSafe (ACLC)."
         }
 
         return SMCWriteReport(
-            success: outcome.success,
+            success: readBackOK,
             outcomes: [outcome],
             errorMessage: errorMsg,
             stateAfter: stateAfter
         )
     }
 
-    public static func setChargingInhibited(_ inhibit: Bool) -> SMCWriteReport {
-        var conn: io_connect_t = 0
-        let openKr = smc_open(&conn)
-        guard openKr == kIOReturnSuccess, conn != 0 else {
+    /// Writes charging inhibit keys and succeeds ONLY when ALL required keys succeed AND read-back confirms
+    /// the exact target state (zero `anySuccess`!). Retries on transient failure and rolls back partial writes.
+    public static func setChargingInhibited(
+        _ inhibit: Bool,
+        transport: SMCTransport = LiveSMCTransport(),
+        maxRetries: Int = 2
+    ) -> SMCWriteReport {
+        let profile = probeCapabilityProfile(transport: transport)
+        let requiredWrites = chargingPayloads(inhibit: inhibit, profile: profile)
+        guard !requiredWrites.isEmpty else {
             return SMCWriteReport(
                 success: false,
                 outcomes: [],
-                errorMessage: "Не удалось открыть AppleSMC (kr=0x\(String(UInt32(bitPattern: openKr), radix: 16)))",
-                stateAfter: nil
+                errorMessage: "На этом Mac не найдены поддерживаемые записываемые SMC-ключи управления зарядкой.",
+                stateAfter: readChargingState(transport: transport)
             )
         }
-        defer { smc_close(conn) }
 
-        var outcomes: [SMCWriteKeyOutcome] = []
-        var writes: [(String, [UInt8])] = []
+        var lastOutcomes: [SMCWriteKeyOutcome] = []
+        var lastState: SMCChargingState?
 
-        let chteSnap = readKey(conn: conn, name: "CHTE")
-        if chteSnap.exists && chteSnap.dataSize == 4 {
-            writes.append(("CHTE", inhibit ? [0x01, 0x00, 0x00, 0x00] : [0x00, 0x00, 0x00, 0x00]))
+        for attempt in 0...max(0, maxRetries) {
+            if attempt > 0 { usleep(50_000) }
+
+            let (openKr, conn) = transport.open()
+            guard openKr == kIOReturnSuccess, conn != 0 else {
+                return SMCWriteReport(
+                    success: false,
+                    outcomes: lastOutcomes,
+                    errorMessage: "Не удалось открыть AppleSMC (kr=0x\(String(UInt32(bitPattern: openKr), radix: 16)))",
+                    stateAfter: nil
+                )
+            }
+
+            var outcomes: [SMCWriteKeyOutcome] = []
+            for (key, payload) in requiredWrites {
+                outcomes.append(transport.writeKey(handle: conn, name: key, bytes: payload))
+            }
+            transport.close(conn)
+
+            let stateAfter = readChargingState(transport: transport)
+            lastOutcomes = outcomes
+            lastState = stateAfter
+
+            let allWritesOK = outcomes.allSatisfy(\.success)
+            let readBackConfirmed = confirmChargingReadBack(
+                inhibit: inhibit,
+                requiredKeys: requiredWrites.map(\.0),
+                stateAfter: stateAfter
+            )
+
+            if allWritesOK && readBackConfirmed {
+                return SMCWriteReport(
+                    success: true,
+                    outcomes: outcomes,
+                    errorMessage: nil,
+                    stateAfter: stateAfter
+                )
+            }
+
+            // Do not retry if AppleSMC explicitly rejected due to missing root privilege.
+            if outcomes.contains(where: { $0.kernReturn == kIOReturnNotPrivilegedValue }) {
+                break
+            }
         }
 
-        let ch0bSnap = readKey(conn: conn, name: "CH0B")
-        if ch0bSnap.exists && ch0bSnap.dataSize == 1 {
-            writes.append(("CH0B", inhibit ? [0x02] : [0x00]))
-        }
-
-        let ch0cSnap = readKey(conn: conn, name: "CH0C")
-        if ch0cSnap.exists && ch0cSnap.dataSize == 1 {
-            writes.append(("CH0C", inhibit ? [0x02] : [0x00]))
-        }
-
-        // When re-enabling charging, always clear adapter inhibit flags too so charging cannot stay stuck.
-        if !inhibit {
-            let chieSnap = readKey(conn: conn, name: "CHIE")
-            if chieSnap.exists && chieSnap.dataSize == 1 {
-                writes.append(("CHIE", [0x00]))
-            }
-            let ch0iSnap = readKey(conn: conn, name: "CH0I")
-            if ch0iSnap.exists && ch0iSnap.dataSize == 1 {
-                writes.append(("CH0I", [0x00]))
+        // Partial-write rollback: if inhibiting failed partway, clear charging keys so SMC is not left half-locked.
+        var didRollback = false
+        if inhibit && lastOutcomes.contains(where: \.success) {
+            let clearPayloads = chargingPayloads(inhibit: false, profile: profile)
+            let (openKr, conn) = transport.open()
+            if openKr == kIOReturnSuccess, conn != 0 {
+                for (key, payload) in clearPayloads {
+                    _ = transport.writeKey(handle: conn, name: key, bytes: payload)
+                }
+                transport.close(conn)
+                lastState = readChargingState(transport: transport)
+                didRollback = true
             }
         }
 
-        var anySuccess = false
-        var anyNotPrivileged = false
-
-        for (key, payload) in writes {
-            let outcome = writeKey(conn: conn, name: key, bytes: payload)
-            outcomes.append(outcome)
-            if outcome.success {
-                anySuccess = true
-            }
-            if outcome.kernReturn == kIOReturnNotPrivilegedValue {
-                anyNotPrivileged = true
-            }
-        }
-
-        smc_close(conn)
-        conn = 0
-        let stateAfter = readChargingState()
-
-        var errorMsg: String?
-        if writes.isEmpty {
-            errorMsg = "На этом Mac не найдены поддерживаемые SMC-ключи управления зарядкой."
-        } else if !anySuccess {
-            if anyNotPrivileged {
-                errorMsg = "AppleSMC отклонил запись (kIOReturnNotPrivileged 0xe00002c1). Требуются права администратора или фоновый сервис."
-            } else {
-                errorMsg = "Не удалось записать SMC-ключи зарядки. Проверьте диагностику."
-            }
+        let anyNotPrivileged = lastOutcomes.contains { $0.kernReturn == kIOReturnNotPrivilegedValue }
+        let failedKeys = lastOutcomes.filter { !$0.success }.map(\.key)
+        let errorMsg: String
+        if anyNotPrivileged {
+            errorMsg = "AppleSMC отклонил запись (kIOReturnNotPrivileged 0xe00002c1). Требуются права администратора или фоновый сервис."
+        } else if !failedKeys.isEmpty {
+            errorMsg = "Частичный сбой записи SMC-ключей (\(failedKeys.joined(separator: ", ")))\(didRollback ? " — выполнен откат" : "")."
+        } else {
+            errorMsg = "Чтение AppleSMC после записи не подтвердило состояние зарядки (\(inhibit ? "пауза" : "обычная зарядка"))\(didRollback ? " — выполнен откат" : "")."
         }
 
         return SMCWriteReport(
-            success: anySuccess,
-            outcomes: outcomes,
+            success: false,
+            outcomes: lastOutcomes,
             errorMessage: errorMsg,
-            stateAfter: stateAfter
+            stateAfter: lastState,
+            rolledBack: didRollback
         )
     }
 
-    public static func setAdapterInhibited(_ inhibit: Bool, currentPercent: Int?) -> SMCWriteReport {
+    /// Writes adapter inhibit keys (`CHIE`/`CH0I`). Strictly refuses at `<= 25%` or unknown charge.
+    /// Succeeds ONLY when ALL present adapter keys succeed AND read-back confirms `stateAfter.adapterInhibited == inhibit`.
+    public static func setAdapterInhibited(
+        _ inhibit: Bool,
+        currentPercent: Int?,
+        transport: SMCTransport = LiveSMCTransport(),
+        maxRetries: Int = 2
+    ) -> SMCWriteReport {
         if inhibit && !SMCSafetyPolicy.mayInhibitAdapter(percent: currentPercent) {
             return SMCWriteReport(
                 success: false,
                 outcomes: [],
                 errorMessage: SMCSafetyPolicy.adapterRefusalMessage(percent: currentPercent),
-                stateAfter: readChargingState()
+                stateAfter: readChargingState(transport: transport)
             )
         }
 
-        var conn: io_connect_t = 0
-        let openKr = smc_open(&conn)
-        guard openKr == kIOReturnSuccess, conn != 0 else {
+        let profile = probeCapabilityProfile(transport: transport)
+        let requiredWrites = adapterPayloads(inhibit: inhibit, profile: profile)
+        guard !requiredWrites.isEmpty else {
             return SMCWriteReport(
                 success: false,
                 outcomes: [],
-                errorMessage: "Не удалось открыть AppleSMC (kr=0x\(String(UInt32(bitPattern: openKr), radix: 16)))",
-                stateAfter: nil
+                errorMessage: "Ключи управления адаптером (CHIE / CH0I) не найдены.",
+                stateAfter: readChargingState(transport: transport)
             )
         }
-        defer { smc_close(conn) }
 
-        var outcomes: [SMCWriteKeyOutcome] = []
-        var anySuccess = false
-        var anyNotPrivileged = false
+        var lastOutcomes: [SMCWriteKeyOutcome] = []
+        var lastState: SMCChargingState?
 
-        let chieSnap = readKey(conn: conn, name: "CHIE")
-        if chieSnap.exists && chieSnap.dataSize == 1 {
-            let outcome = writeKey(conn: conn, name: "CHIE", bytes: inhibit ? [0x08] : [0x00])
-            outcomes.append(outcome)
-            if outcome.success { anySuccess = true }
-            if outcome.kernReturn == kIOReturnNotPrivilegedValue { anyNotPrivileged = true }
+        for attempt in 0...max(0, maxRetries) {
+            if attempt > 0 { usleep(50_000) }
+
+            let (openKr, conn) = transport.open()
+            guard openKr == kIOReturnSuccess, conn != 0 else {
+                return SMCWriteReport(
+                    success: false,
+                    outcomes: lastOutcomes,
+                    errorMessage: "Не удалось открыть AppleSMC (kr=0x\(String(UInt32(bitPattern: openKr), radix: 16)))",
+                    stateAfter: nil
+                )
+            }
+
+            var outcomes: [SMCWriteKeyOutcome] = []
+            for (key, payload) in requiredWrites {
+                outcomes.append(transport.writeKey(handle: conn, name: key, bytes: payload))
+            }
+            transport.close(conn)
+
+            let stateAfter = readChargingState(transport: transport)
+            lastOutcomes = outcomes
+            lastState = stateAfter
+
+            let allWritesOK = outcomes.allSatisfy(\.success)
+            let readBackOK = confirmAdapterReadBack(
+                inhibit: inhibit,
+                requiredKeys: requiredWrites.map(\.0),
+                stateAfter: stateAfter
+            )
+
+            if allWritesOK && readBackOK {
+                return SMCWriteReport(
+                    success: true,
+                    outcomes: outcomes,
+                    errorMessage: nil,
+                    stateAfter: stateAfter
+                )
+            }
+
+            if outcomes.contains(where: { $0.kernReturn == kIOReturnNotPrivilegedValue }) {
+                break
+            }
         }
 
-        let ch0iSnap = readKey(conn: conn, name: "CH0I")
-        if ch0iSnap.exists && ch0iSnap.dataSize == 1 {
-            let outcome = writeKey(conn: conn, name: "CH0I", bytes: inhibit ? [0x01] : [0x00])
-            outcomes.append(outcome)
-            if outcome.success { anySuccess = true }
-            if outcome.kernReturn == kIOReturnNotPrivilegedValue { anyNotPrivileged = true }
+        // Rollback partial adapter inhibit so Mac is never left cut off from AC power on partial failure.
+        var didRollback = false
+        if inhibit && lastOutcomes.contains(where: \.success) {
+            let clearPayloads = adapterPayloads(inhibit: false, profile: profile)
+            let (openKr, conn) = transport.open()
+            if openKr == kIOReturnSuccess, conn != 0 {
+                for (key, payload) in clearPayloads {
+                    _ = transport.writeKey(handle: conn, name: key, bytes: payload)
+                }
+                transport.close(conn)
+                lastState = readChargingState(transport: transport)
+                didRollback = true
+            }
         }
 
-        smc_close(conn)
-        conn = 0
-        let stateAfter = readChargingState()
-
-        var errorMsg: String?
-        if outcomes.isEmpty {
-            errorMsg = "Ключи управления адаптером (CHIE / CH0I) не найдены."
-        } else if !anySuccess {
-            errorMsg = anyNotPrivileged
-                ? "AppleSMC отклонил запись (kIOReturnNotPrivileged 0xe00002c1). Нужны права администратора."
-                : "Не удалось переключить питание от адаптера."
+        let anyNotPrivileged = lastOutcomes.contains { $0.kernReturn == kIOReturnNotPrivilegedValue }
+        let failedKeys = lastOutcomes.filter { !$0.success }.map(\.key)
+        let errorMsg: String
+        if anyNotPrivileged {
+            errorMsg = "AppleSMC отклонил запись (kIOReturnNotPrivileged 0xe00002c1). Нужны права администратора."
+        } else if !failedKeys.isEmpty {
+            errorMsg = "Частичный сбой записи ключей адаптера (\(failedKeys.joined(separator: ", ")))\(didRollback ? " — выполнен откат" : "")."
+        } else {
+            errorMsg = "Чтение AppleSMC после записи не подтвердило состояние адаптера\(didRollback ? " — выполнен откат" : "")."
         }
 
         return SMCWriteReport(
-            success: anySuccess,
-            outcomes: outcomes,
+            success: false,
+            outcomes: lastOutcomes,
             errorMessage: errorMsg,
-            stateAfter: stateAfter
+            stateAfter: lastState,
+            rolledBack: didRollback
         )
     }
 
+    private static func chargingPayloads(inhibit: Bool, profile: SMCCapabilityProfile) -> [(String, [UInt8])] {
+        var writes: [(String, [UInt8])] = []
+        if profile.chargingKeys.contains("CHTE") {
+            writes.append(("CHTE", inhibit ? [0x01, 0x00, 0x00, 0x00] : [0x00, 0x00, 0x00, 0x00]))
+        }
+        if profile.chargingKeys.contains("CH0B") {
+            writes.append(("CH0B", inhibit ? [0x02] : [0x00]))
+        }
+        if profile.chargingKeys.contains("CH0C") {
+            writes.append(("CH0C", inhibit ? [0x02] : [0x00]))
+        }
+        // When re-enabling charging, ALWAYS clear adapter inhibit keys too so charging cannot stay stuck.
+        if !inhibit {
+            writes.append(contentsOf: adapterPayloads(inhibit: false, profile: profile))
+        }
+        return writes
+    }
+
+    private static func adapterPayloads(inhibit: Bool, profile: SMCCapabilityProfile) -> [(String, [UInt8])] {
+        var writes: [(String, [UInt8])] = []
+        if profile.adapterKeys.contains("CHIE") {
+            writes.append(("CHIE", inhibit ? [0x08] : [0x00]))
+        }
+        if profile.adapterKeys.contains("CH0I") {
+            writes.append(("CH0I", inhibit ? [0x01] : [0x00]))
+        }
+        return writes
+    }
+
+    private static func confirmChargingReadBack(
+        inhibit: Bool,
+        requiredKeys: [String],
+        stateAfter: SMCChargingState
+    ) -> Bool {
+        guard stateAfter.openError == nil else { return false }
+        let byKey = Dictionary(uniqueKeysWithValues: stateAfter.keys.map { ($0.key, $0) })
+        if !inhibit {
+            guard !stateAfter.chargingInhibited && !stateAfter.adapterInhibited else { return false }
+            return requiredKeys.allSatisfy { key in
+                (byKey[key]?.rawBytes.first ?? 1) == 0
+            }
+        } else {
+            guard stateAfter.chargingInhibited else { return false }
+            return requiredKeys.allSatisfy { key in
+                (byKey[key]?.rawBytes.first ?? 0) != 0
+            }
+        }
+    }
+
+    private static func confirmAdapterReadBack(
+        inhibit: Bool,
+        requiredKeys: [String],
+        stateAfter: SMCChargingState
+    ) -> Bool {
+        guard stateAfter.openError == nil else { return false }
+        guard stateAfter.adapterInhibited == inhibit else { return false }
+        let byKey = Dictionary(uniqueKeysWithValues: stateAfter.keys.map { ($0.key, $0) })
+        return requiredKeys.allSatisfy { key in
+            let byte = byKey[key]?.rawBytes.first ?? 0
+            return inhibit ? (byte != 0) : (byte == 0)
+        }
+    }
+
     /// Fan speeds in RPM. Read-only, and empty on Macs without fans.
-    public static func readFanSpeeds() -> [Int] {
-        var conn: io_connect_t = 0
-        guard smc_open(&conn) == kIOReturnSuccess, conn != 0 else { return [] }
-        defer { smc_close(conn) }
+    public static func readFanSpeeds(transport: SMCTransport = LiveSMCTransport()) -> [Int] {
+        let (kr, conn) = transport.open()
+        guard kr == kIOReturnSuccess, conn != 0 else { return [] }
+        defer { transport.close(conn) }
         var speeds: [Int] = []
         for index in 0..<4 {
-            let snap = readKey(conn: conn, name: "F\(index)Ac")
+            let snap = transport.readKey(handle: conn, name: "F\(index)Ac")
             guard snap.exists, let rpm = decodeRPM(type: snap.dataType, bytes: snap.rawBytes) else { break }
             speeds.append(rpm)
         }
@@ -435,76 +798,5 @@ public enum SMCController {
         }
         guard value.isFinite, (0...20_000).contains(value) else { return nil }
         return Int(value.rounded())
-    }
-
-    private static func readKey(conn: io_connect_t, name: String) -> SMCKeySnapshot {
-        var result = SMCReadResult()
-        let rc = name.withCString { ptr in
-            smc_read_key(conn, ptr, &result)
-        }
-        let exists = (rc == 0 || rc == -3)
-        let dataType = withUnsafeBytes(of: &result.dataType) { buf in
-            let bytes = Array(buf.prefix(4)).filter { $0 != 0 }
-            return String(bytes: bytes, encoding: .ascii) ?? ""
-        }
-        let rawBytes = withUnsafeBytes(of: &result.bytes) { buf in
-            Array(buf.prefix(Int(min(result.dataSize, 32))))
-        }
-        let valueHex = rawBytes.map { String(format: "%02x", $0) }.joined(separator: " ")
-        let attrHex = String(format: "0x%02x", result.dataAttributes)
-        let isWritable = (result.dataAttributes & 0x40) != 0
-
-        return SMCKeySnapshot(
-            key: name,
-            exists: exists,
-            dataType: dataType,
-            dataSize: Int(result.dataSize),
-            attributesHex: attrHex,
-            valueHex: valueHex,
-            isWritable: isWritable,
-            rawBytes: rawBytes,
-            kernReturn: result.kernReturn,
-            smcResult: result.smcResult
-        )
-    }
-
-    private static func writeKey(conn: io_connect_t, name: String, bytes: [UInt8]) -> SMCWriteKeyOutcome {
-        var kr: Int32 = 0
-        var smcRes: UInt8 = 0
-        let rc = name.withCString { keyPtr in
-            bytes.withUnsafeBufferPointer { bufPtr in
-                smc_write_key(conn, keyPtr, bufPtr.baseAddress, UInt32(bytes.count), &kr, &smcRes)
-            }
-        }
-        let krHex = "0x" + String(UInt32(bitPattern: kr), radix: 16)
-        let bytesHex = bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
-
-        if rc == 0 {
-            return SMCWriteKeyOutcome(
-                key: name,
-                attemptedBytesHex: bytesHex,
-                success: true,
-                kernReturn: kr,
-                kernReturnHex: krHex,
-                smcResult: smcRes,
-                message: "OK"
-            )
-        }
-
-        let msg: String
-        if kr == kIOReturnNotPrivilegedValue {
-            msg = "Нет прав доступа (kIOReturnNotPrivileged \(krHex))"
-        } else {
-            msg = "Ошибка записи rc=\(rc), kr=\(krHex), smc=\(smcRes)"
-        }
-        return SMCWriteKeyOutcome(
-            key: name,
-            attemptedBytesHex: bytesHex,
-            success: false,
-            kernReturn: kr,
-            kernReturnHex: krHex,
-            smcResult: smcRes,
-            message: msg
-        )
     }
 }

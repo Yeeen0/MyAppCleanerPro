@@ -20,24 +20,64 @@ public enum SMCSafetyPolicy {
 }
 
 /// What the daemon must leave in the SMC before the Mac sleeps or the daemon exits.
+/// Charging, adapter, and LED states are ALWAYS set explicitly so a temporary thermal pause can never remain stuck.
 public struct PowerTransitionPlan: Equatable, Sendable {
-    /// `nil` leaves the charging flag exactly as it is.
-    public let inhibitCharging: Bool?
+    public let inhibitCharging: Bool
     /// Always true when the adapter was switched off: nobody will be there to switch it back on.
     public let restoreAdapter: Bool
-    public let led: MagSafeLEDMode?
+    public let led: MagSafeLEDMode
+    /// True only when keeping a charging pause across Dark Wakes.
+    public let holdDuringDarkWake: Bool
     public let summary: String?
+
+    public init(
+        inhibitCharging: Bool,
+        restoreAdapter: Bool,
+        led: MagSafeLEDMode,
+        holdDuringDarkWake: Bool = false,
+        summary: String?
+    ) {
+        self.inhibitCharging = inhibitCharging
+        self.restoreAdapter = restoreAdapter
+        self.led = led
+        self.holdDuringDarkWake = holdDuringDarkWake
+        self.summary = summary
+    }
 }
 
 public enum PowerTransitionPolicy {
-    public static func beforeSleep(config: BatteryLimitConfig, smcState: SMCChargingState) -> PowerTransitionPlan {
-        guard config.isLimitActive, config.keepLimitDuringSleep else {
-            return PowerTransitionPlan(inhibitCharging: nil, restoreAdapter: smcState.adapterInhibited, led: nil, summary: nil)
+    /// Computes the explicit SMC target state before macOS enters sleep.
+    /// Never leaves charging inhibited when the limit is disabled, `keepLimitDuringSleep == false`,
+    /// or Apple Native OS mode is active — even if a thermal pause was active immediately before sleep.
+    public static func beforeSleep(
+        config: BatteryLimitConfig,
+        smcState: SMCChargingState,
+        wasHeatPaused: Bool = false,
+        supportsNativeOSChargeLimit: Bool = false
+    ) -> PowerTransitionPlan {
+        let appleNative = supportsNativeOSChargeLimit && config.controlMode == .appleNative
+        guard !appleNative, config.isLimitActive, config.keepLimitDuringSleep else {
+            let reason: String?
+            if wasHeatPaused {
+                reason = "Сон: тепловая пауза снята — обычная зарядка восстановлена"
+            } else if smcState.chargingInhibited || smcState.adapterInhibited {
+                reason = "Сон: обычная зарядка восстановлена"
+            } else {
+                reason = nil
+            }
+            return PowerTransitionPlan(
+                inhibitCharging: false,
+                restoreAdapter: smcState.adapterInhibited,
+                led: .auto,
+                holdDuringDarkWake: false,
+                summary: reason
+            )
         }
         return PowerTransitionPlan(
             inhibitCharging: true,
             restoreAdapter: smcState.adapterInhibited,
-            led: config.magsafeGreenLedWhenPaused ? .green : nil,
+            led: config.magsafeGreenLedWhenPaused ? .green : .auto,
+            holdDuringDarkWake: true,
             summary: "Сон: зарядка аппаратно остановлена (лимит \(config.limitPercent)%)"
         )
     }
@@ -48,14 +88,17 @@ public enum PowerTransitionPolicy {
     public static func beforeExit(
         config: BatteryLimitConfig,
         percent: Int?,
-        smcState: SMCChargingState
+        smcState: SMCChargingState,
+        supportsNativeOSChargeLimit: Bool = false
     ) -> PowerTransitionPlan {
+        let appleNative = supportsNativeOSChargeLimit && config.controlMode == .appleNative
         let reachedLimit = percent.map { $0 > config.resumePercent } ?? false
-        if config.isLimitActive, config.keepLimitOnShutdown, reachedLimit {
+        if !appleNative, config.isLimitActive, config.keepLimitOnShutdown, reachedLimit {
             return PowerTransitionPlan(
                 inhibitCharging: true,
                 restoreAdapter: smcState.adapterInhibited,
-                led: config.magsafeGreenLedWhenPaused ? .green : nil,
+                led: config.magsafeGreenLedWhenPaused ? .green : .auto,
+                holdDuringDarkWake: false,
                 summary: "Выключение Mac: пауза на лимите сохранена в SMC"
             )
         }
@@ -63,15 +106,13 @@ public enum PowerTransitionPolicy {
             inhibitCharging: false,
             restoreAdapter: smcState.adapterInhibited,
             led: .auto,
+            holdDuringDarkWake: false,
             summary: "Сервис остановлен — обычная зарядка восстановлена"
         )
     }
 }
 
 /// Tracks sleep so that the control loop does not re-enable charging during a Dark Wake.
-///
-/// A Dark Wake lets timers run for a few seconds without a "has powered on" message. A tick at that moment
-/// used to see "below the limit", switch charging on, and the Mac fell asleep again with nobody watching.
 public struct SleepGate: Equatable, Sendable {
     /// If a wake message is lost, normal control returns after this much *awake* time.
     public static let maximumAwakeSeconds: TimeInterval = 180
@@ -91,6 +132,39 @@ public struct SleepGate: Equatable, Sendable {
             return false
         }
         return true
+    }
+}
+
+/// Detects when the user has uninstalled `/Applications/AppCleaner Pro.app` so the root battery daemon
+/// restores normal charging and unloads itself instead of staying orphaned.
+/// Requires `requiredConsecutiveMisses` consecutive checks (default 2) so an atomic app upgrade swap never triggers cleanup.
+public struct DaemonAppPresenceTracker: Equatable, Sendable {
+    public let requiredConsecutiveMisses: Int
+    public private(set) var consecutiveMisses: Int = 0
+
+    public init(requiredConsecutiveMisses: Int = 2) {
+        self.requiredConsecutiveMisses = max(1, requiredConsecutiveMisses)
+    }
+
+    /// Returns `true` when the app has been missing long enough to trigger daemon self-cleanup.
+    public mutating func recordCheck(appExists: Bool) -> Bool {
+        if appExists {
+            consecutiveMisses = 0
+            return false
+        }
+        consecutiveMisses += 1
+        return consecutiveMisses >= requiredConsecutiveMisses
+    }
+
+    public static func defaultAppInstalled(
+        userHome: String? = nil,
+        exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> Bool {
+        var candidates = ["/Applications/AppCleaner Pro.app"]
+        if let userHome, !userHome.isEmpty {
+            candidates.append("\(userHome)/Applications/AppCleaner Pro.app")
+        }
+        return candidates.contains(where: exists)
     }
 }
 
@@ -114,9 +188,11 @@ public enum DaemonPacing {
         if next.updatedAt.timeIntervalSince(previous.updatedAt) >= statusHeartbeat - 1 { return true }
         return previous.lastAction != next.lastAction
             || previous.lastError != next.lastError
+            || previous.ledError != next.ledError
             || previous.activeConfig != next.activeConfig
             || previous.smcState != next.smcState
             || previous.heatPauseActive != next.heatPauseActive
             || previous.daemonRunning != next.daemonRunning
+            || previous.daemonProtocolVersion != next.daemonProtocolVersion
     }
 }

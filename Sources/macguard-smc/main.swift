@@ -5,6 +5,7 @@ import SharedCore
 struct StatusOutput: Codable {
     let battery: BatterySnapshot?
     let smc: SMCChargingState
+    let capabilityProfile: SMCCapabilityProfile
     let fanSpeedsRPM: [Int]
     let daemonInstalled: Bool
     let daemonStatus: BatteryDaemonStatus?
@@ -51,6 +52,7 @@ case "status":
     printJSON(StatusOutput(
         battery: BatteryTelemetry.read(),
         smc: SMCController.readChargingState(),
+        capabilityProfile: SMCController.probeCapabilityProfile(),
         fanSpeedsRPM: SMCController.readFanSpeeds(),
         daemonInstalled: FileManager.default.fileExists(atPath: AppPaths.launchDaemonPlist),
         daemonStatus: loadDaemonStatus(),

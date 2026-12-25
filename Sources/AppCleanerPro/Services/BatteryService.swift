@@ -8,6 +8,7 @@ import SharedCore
 public final class BatteryService {
     public private(set) var snapshot: BatterySnapshot?
     public private(set) var smcState = SMCChargingState(keys: [], chargingInhibited: false, adapterInhibited: false, supportedMethods: [])
+    public private(set) var capabilityProfile: SMCCapabilityProfile = SMCController.probeCapabilityProfile()
     public private(set) var config: BatteryLimitConfig = .default
     public private(set) var history: [BatteryHistorySample] = []
     public private(set) var fanSpeeds: [Int] = []
@@ -18,6 +19,7 @@ public final class BatteryService {
     public private(set) var isHeatPaused: Bool = false
     public private(set) var statusMessage: String = "Загрузка телеметрии..."
     public private(set) var lastError: String?
+    public private(set) var ledError: String?
     public private(set) var isWorking: Bool = false
 
     @ObservationIgnored private var poller: AdaptivePoller?
@@ -98,18 +100,28 @@ public final class BatteryService {
         let status = reading.status
         let isFresh = status.map { $0.daemonRunning && Date().timeIntervalSince($0.updatedAt) < 25 } ?? false
         update(\.daemonRunning, reading.installed && isFresh)
-        update(\.daemonNeedsUpdate, reading.installed && isFresh && status?.daemonVersion != BatteryDaemonStatus.currentDaemonVersion)
+        // Compare daemonProtocolVersion so UI-only patches never prompt for daemon reinstall.
+        let needsProtoUpdate = status?.daemonProtocolVersion != BatteryDaemonStatus.currentProtocolVersion
+        update(\.daemonNeedsUpdate, reading.installed && isFresh && needsProtoUpdate)
         update(\.daemonPID, status?.daemonPID ?? 0)
         update(\.isHeatPaused, daemonRunning && status?.heatPauseActive == true)
 
         if daemonRunning, let status {
             update(\.statusMessage, status.lastAction)
             update(\.lastError, status.lastError)
+            update(\.ledError, status.ledError)
         } else if let snapshot {
+            update(\.ledError, nil)
             update(\.statusMessage, daemonInstalled
                 ? "Фоновый сервис установлен, но не отвечает."
-                : BatteryLimiterEngine.evaluate(config: config, snapshot: snapshot, smcState: smcState).statusSummary)
+                : BatteryLimiterEngine.evaluate(
+                    config: config,
+                    snapshot: snapshot,
+                    smcState: smcState,
+                    supportsNativeOSChargeLimit: capabilityProfile.supportsNativeOSChargeLimit
+                ).statusSummary)
         } else {
+            update(\.ledError, nil)
             update(\.statusMessage, "На этом Mac нет батареи")
         }
         updateHistoryIfNeeded()

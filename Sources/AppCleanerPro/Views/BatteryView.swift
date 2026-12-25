@@ -60,9 +60,9 @@ struct BatteryView: View {
                     .font(.title2)
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Обновите фоновый сервис до v\(BatteryDaemonStatus.currentDaemonVersion)")
+                    Text("Обновите фоновый сервис (протокол v\(BatteryDaemonStatus.currentProtocolVersion))")
                         .font(.headline)
-                    Text("Новая версия возвращает питание от адаптера перед сном и выключением, не даёт батарее разрядиться ниже 25% и умеет ставить зарядку на паузу при перегреве. Нажмите кнопку и один раз введите пароль.")
+                    Text("Новая версия закрывает права конфига (0600 вместо 0666), проверяет чтение ключей AppleSMC после записи, снимает тепловую паузу перед сном и самоочищается при удалении приложения.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -250,6 +250,29 @@ struct BatteryView: View {
 
         return CardSurface {
             VStack(alignment: .leading, spacing: 16) {
+                if battery.capabilityProfile.supportsNativeOSChargeLimit {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Режим управления на macOS 26.4+")
+                            .font(.subheadline.weight(.semibold))
+                        Picker("", selection: Binding(
+                            get: { battery.config.controlMode },
+                            set: { mode in battery.updateConfig { $0.controlMode = mode } }
+                        )) {
+                            ForEach(BatteryControlMode.allCases, id: \.self) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text(battery.config.controlMode == .appleNative
+                             ? "Рекомендуется, если вам хватает встроенного лимита 80–100% в Системных настройках → Аккумулятор (без вмешательства в AppleSMC)."
+                             : "Осознанный расширенный режим: 50–100%, защита от перегрева, MagSafe LED и Auto-Discharge. Отключите встроенный лимит macOS, чтобы избежать конфликтов.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Divider()
+                }
+
                 HStack {
                     Toggle(isOn: enabledBinding) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -480,6 +503,16 @@ struct BatteryView: View {
                     .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                 }
 
+                if let ledErr = battery.ledError, !ledErr.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lightbulb.slash.fill").foregroundStyle(.orange)
+                        Text("MagSafe LED: \(ledErr)").font(.caption).foregroundStyle(.orange)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                }
+
                 HStack(spacing: 10) {
                     if !battery.daemonInstalled {
                         Button {
@@ -552,6 +585,9 @@ struct BatteryView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        Text("Модель: \(battery.capabilityProfile.hardwareModel) · macOS \(battery.capabilityProfile.osVersion) (\(battery.capabilityProfile.osBuild))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Text("Доступные методы: \(battery.smcState.supportedMethods.joined(separator: ", "))")
                             .font(.caption)
                             .foregroundStyle(.secondary)

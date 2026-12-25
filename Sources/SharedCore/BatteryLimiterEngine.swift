@@ -39,9 +39,20 @@ public enum BatteryLimiterEngine {
         config rawConfig: BatteryLimitConfig,
         snapshot: BatterySnapshot,
         smcState: SMCChargingState,
-        wasHeatPaused: Bool = false
+        wasHeatPaused: Bool = false,
+        supportsNativeOSChargeLimit: Bool = false
     ) -> BatteryControlAction {
         let config = rawConfig.clamped()
+        if supportsNativeOSChargeLimit && config.controlMode == .appleNative {
+            return BatteryControlAction(
+                shouldInhibitCharging: false,
+                shouldInhibitAdapter: false,
+                shouldClearTopUp: config.topUpOnce,
+                desiredMagSafeLED: .auto,
+                shouldPreventIdleSleep: false,
+                statusSummary: "Режим Apple Native (macOS 26.4+): управление лимитом делегировано системе"
+            )
+        }
         // While charging is paused by heat, the SMC flag says nothing about the limit's own hysteresis.
         let limitWasHolding = smcState.chargingInhibited && !wasHeatPaused
         let base = evaluateLimit(config: config, snapshot: snapshot, limitWasHolding: limitWasHolding, adapterInhibited: smcState.adapterInhibited)

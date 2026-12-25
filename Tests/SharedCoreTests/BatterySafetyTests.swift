@@ -61,8 +61,9 @@ struct BatterySafetyTests {
 
         let limitOff = PowerTransitionPolicy.beforeSleep(config: BatteryLimitConfig(enabled: false), smcState: smc(adapter: true))
         #expect(limitOff.restoreAdapter)
-        #expect(limitOff.inhibitCharging == nil)
-        #expect(limitOff.summary == nil)
+        #expect(limitOff.inhibitCharging == false)
+        #expect(limitOff.led == .auto)
+        #expect(!limitOff.holdDuringDarkWake)
     }
 
     @Test("Shutdown keeps only a pause that the limit has reached")
