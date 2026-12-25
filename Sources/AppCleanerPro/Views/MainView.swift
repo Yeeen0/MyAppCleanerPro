@@ -9,16 +9,26 @@ struct MainView: View {
     let services: OnDemandServices
 
     @State private var isWindowDropTarget: Bool = false
+    @State private var motionPolicy = MotionPolicy()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
 
     // Progress, toasts and the sidebar are separate views on purpose: each redraws alone, while the open
     // screen stays untouched.
     var body: some View {
         NavigationSplitView {
             SidebarView(store: store, battery: battery, memory: memory)
-                .navigationSplitViewColumnWidth(min: 235, ideal: 265, max: 310)
+                .navigationSplitViewColumnWidth(
+                    min: DesignMetrics.sidebarMin,
+                    ideal: DesignMetrics.sidebarCompactIdeal,
+                    max: DesignMetrics.sidebarMax
+                )
         } detail: {
             detailContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CanvasBackground())
         }
+        .environment(motionPolicy)
         .toolbar { MainToolbar(store: store) }
         .overlay(alignment: .bottom) { StatusOverlay(store: store) }
         .overlay { if isWindowDropTarget { dropHint } }
@@ -68,17 +78,24 @@ struct MainView: View {
     }
 
     private var dropHint: some View {
-        RoundedRectangle(cornerRadius: 16)
-            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
-            .background(Color.accentColor.opacity(0.08).clipShape(RoundedRectangle(cornerRadius: 16)))
+        let palette = AppPalette.resolve(scheme: scheme)
+        return RoundedRectangle(cornerRadius: DesignMetrics.radiusPanel, style: .continuous)
+            .strokeBorder(palette.actionFill, style: StrokeStyle(lineWidth: 2.5, dash: [10, 6]))
+            .background(palette.selection.opacity(0.55).clipShape(RoundedRectangle(cornerRadius: DesignMetrics.radiusPanel, style: .continuous)))
             .overlay {
-                VStack(spacing: 8) {
-                    Image(systemName: "arrow.down.app.fill").font(.system(size: 52)).foregroundStyle(Color.accentColor)
+                VStack(spacing: 12) {
+                    AppArtworkView(id: "07-DropGuide", fallbackSymbol: "arrow.down.app.fill", size: 84, enableHoverTilt: false)
                     Text("Отпустите .app для полного разбора файлов")
-                        .font(.title2.weight(.bold))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                    Text("Удаление не начнётся автоматически — сначала откроется таблица связей и последствий.")
+                        .font(.caption)
+                        .foregroundStyle(palette.muted)
                 }
+                .padding(24)
             }
-            .padding(14)
+            .padding(isWindowDropTarget ? 8 : 14)
+            .animation(motionPolicy.spring(duration: 0.21, bounce: 0.06, reduceMotion: reduceMotion), value: isWindowDropTarget)
             .allowsHitTesting(false)
     }
 

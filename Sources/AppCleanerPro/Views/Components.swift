@@ -176,17 +176,19 @@ struct CardSurface<Content: View>: View {
     var highlightColor: Color? = nil
     @ViewBuilder let content: () -> Content
 
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     var body: some View {
+        let palette = AppPalette.resolve(scheme: scheme, contrast: contrast)
+        let shape = RoundedRectangle(cornerRadius: DesignMetrics.radiusPanel, style: .continuous)
+        let strokeColor: Color = highlightColor?.opacity(0.45) ?? palette.hairline
+        let strokeWidth: CGFloat = highlightColor != nil ? 1.2 : (contrast == .increased ? 1.1 : 0.75)
+
         content()
             .padding(padding)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        (highlightColor ?? Color.primary).opacity(highlightColor != nil ? 0.35 : 0.08),
-                        lineWidth: highlightColor != nil ? 1.1 : 0.8
-                    )
-            )
+            .background(palette.panel, in: shape)
+            .overlay(shape.strokeBorder(strokeColor, lineWidth: strokeWidth))
     }
 }
 

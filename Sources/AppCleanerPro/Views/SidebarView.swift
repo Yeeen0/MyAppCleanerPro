@@ -48,32 +48,28 @@ struct SidebarView: View {
                         row(
                             .dashboard,
                             isSelected: store.selectedDestination == .dashboard,
-                            icon: "gauge.with.dots.needle.67percent",
-                            color: .blue,
+                            icon: "square.grid.2x2",
                             title: "Обзор",
-                            badge: store.hasCompletedScan ? RUFormat.bytes(store.diskOverview.totalReclaimableBytes) : nil
+                            badge: nil
                         )
                         row(
                             .apps,
                             isSelected: store.selectedDestination == .apps,
-                            icon: "square.grid.2x2.fill",
-                            color: .indigo,
+                            icon: "app.dashed",
                             title: "Приложения",
                             badge: store.apps.isEmpty ? nil : "\(store.apps.count)"
                         )
                         row(
                             .deepFiles(.installers),
                             isSelected: isDeepFilesSelected,
-                            icon: "sparkles.rectangle.stack.fill",
-                            color: .orange,
+                            icon: "doc.on.doc",
                             title: "Файлы и мусор",
                             badge: count(deepFilesTotalCount)
                         )
                         row(
                             .hiddenAndSteam,
                             isSelected: store.selectedDestination == .hiddenAndSteam,
-                            icon: "eye.slash.circle.fill",
-                            color: .purple,
+                            icon: "gamecontroller",
                             title: "Игры и скрытое",
                             badge: hiddenBadge
                         )
@@ -82,33 +78,29 @@ struct SidebarView: View {
                         row(
                             .diskExplorer,
                             isSelected: store.selectedDestination == .diskExplorer,
-                            icon: "square.grid.3x3.topleft.filled",
-                            color: .teal,
+                            icon: "square.split.2x2",
                             title: "Карта диска",
                             badge: store.basket.isEmpty ? nil : "\(store.basket.count)"
                         )
                         row(
                             .devStorage,
                             isSelected: store.selectedDestination == .devStorage,
-                            icon: "hammer.fill",
-                            color: .brown,
+                            icon: "hammer",
                             title: "Dev и ИИ-модели",
                             badge: nil
                         )
                         row(
                             .freeSpace,
                             isSelected: store.selectedDestination == .freeSpace,
-                            icon: "clock.arrow.circlepath",
-                            color: .cyan,
+                            icon: "icloud",
                             title: "Снимки и iCloud",
                             badge: nil
                         )
                         row(
                             .absoluteDeleter,
                             isSelected: store.selectedDestination == .absoluteDeleter,
-                            icon: "flame.circle.fill",
-                            color: .red,
-                            title: "Абсолютный удалильщик",
+                            icon: "lock.shield",
+                            title: "Принудительное удаление",
                             badge: store.absoluteQueue.isEmpty ? nil : "\(store.absoluteQueue.count)"
                         )
 
@@ -132,18 +124,16 @@ struct SidebarView: View {
                         row(
                             .startupAudit,
                             isSelected: store.selectedDestination == .startupAudit,
-                            icon: "shield.lefthalf.filled",
-                            color: .mint,
+                            icon: "power",
                             title: "Автозапуск",
                             badge: nil
                         )
                         row(
                             .settings,
                             isSelected: store.selectedDestination == .settings,
-                            icon: "gearshape.fill",
-                            color: .gray,
+                            icon: "gearshape",
                             title: "Настройки и защита",
-                            badge: store.smartDeleteActive ? "SD" : nil
+                            badge: nil
                         )
                     }
                     .padding(.horizontal, 10)
@@ -196,13 +186,11 @@ struct SidebarView: View {
         _ dest: SidebarDestination,
         isSelected: Bool,
         icon: String,
-        color: Color,
         title: String,
         badge: String?
     ) -> some View {
         SidebarNavButton(
             icon: icon,
-            color: color,
             title: title,
             badge: badge,
             isSelected: isSelected,
@@ -215,10 +203,9 @@ struct SidebarView: View {
     }
 }
 
-/// Shared sidebar button presentation.
+/// Shared v4.0 monochrome sidebar button matching calm native macOS navigation.
 private struct SidebarNavButton: View {
     let icon: String
-    let color: Color
     let title: String
     let badge: String?
     let isSelected: Bool
@@ -227,38 +214,40 @@ private struct SidebarNavButton: View {
     let onSelect: () -> Void
     let onHover: (Bool) -> Void
 
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     var body: some View {
-        let useLightForeground = isSelected && isWindowActive
+        let palette = AppPalette.resolve(scheme: scheme, contrast: contrast)
         let rowFill: Color = isSelected
-            ? (isWindowActive ? Color.accentColor : Color.primary.opacity(0.11))
-            : (isHovered ? Color.primary.opacity(0.055) : Color.clear)
+            ? (isWindowActive ? palette.selection : Color.primary.opacity(0.09))
+            : (isHovered ? Color.primary.opacity(0.05) : Color.clear)
+        let iconColor: Color = isSelected ? palette.actionInk : palette.muted
+        let textColor: Color = isSelected ? palette.ink : palette.ink.opacity(0.88)
 
         Button(action: onSelect) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 Image(systemName: icon)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
                     .frame(width: 18, alignment: .center)
-                    .foregroundStyle(useLightForeground ? .white : color)
+                    .foregroundStyle(iconColor)
                 Text(title)
-                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .foregroundStyle(useLightForeground ? .white : .primary)
+                    .foregroundStyle(textColor)
                 Spacer(minLength: 4)
                 if let badge {
                     Text(badge)
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .foregroundStyle(useLightForeground ? .white : .secondary)
-                        .background(useLightForeground ? Color.white.opacity(0.24) : Color.secondary.opacity(0.14), in: Capsule())
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(isSelected ? palette.actionInk : palette.muted)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(rowFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(rowFill, in: RoundedRectangle(cornerRadius: DesignMetrics.radiusRow, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: DesignMetrics.radiusRow, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover(perform: onHover)
@@ -277,13 +266,10 @@ private struct SidebarBatteryRow: View {
 
     var body: some View {
         if let snap = battery.snapshot {
-            let badge = battery.config.enabled
-                ? "\(snap.currentCapacity)%/\(battery.config.limitPercent)%"
-                : "\(snap.currentCapacity)%"
+            let badge = "\(snap.currentCapacity) %"
             SidebarNavButton(
-                icon: battery.config.enabled ? "battery.100percent.bolt" : "battery.75",
-                color: .green,
-                title: "Батарея и лимит",
+                icon: battery.config.enabled ? "battery.75percent" : "battery.50percent",
+                title: "Батарея",
                 badge: badge,
                 isSelected: isSelected,
                 isHovered: isHovered,
@@ -307,10 +293,9 @@ private struct SidebarMemoryRow: View {
 
     var body: some View {
         SidebarNavButton(
-            icon: "memorychip.fill",
-            color: .orange,
-            title: "Память и обслуживание",
-            badge: "\(memory.snapshot.usedPercent)%",
+            icon: "memorychip",
+            title: "Память",
+            badge: "\(memory.snapshot.usedPercent) %",
             isSelected: isSelected,
             isHovered: isHovered,
             isWindowActive: isWindowActive,
@@ -324,22 +309,32 @@ private struct SidebarMemoryRow: View {
 /// Isolated footer subview over unified vibrancy background (no opaque white strip).
 private struct SidebarDiskFooter: View {
     var store: ScannerStore
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
+        let palette = AppPalette.resolve(scheme: scheme, contrast: contrast)
+        let usedFraction = min(1.0, max(0.0, Double(store.diskOverview.usedBytes) / max(1.0, Double(store.diskOverview.totalBytes))))
+
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Image(systemName: "internaldrive").font(.caption2).foregroundStyle(.secondary)
-                Text("Свободно \(RUFormat.systemBytes(store.diskOverview.freeBytes))")
-                    .font(.caption2.weight(.medium))
-                Spacer()
+            Text(store.diskOverview.volumeName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.ink)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.hairline)
+                    Capsule()
+                        .fill(palette.actionFill)
+                        .frame(width: max(4, geo.size.width * usedFraction))
+                }
             }
-            ProgressView(
-                value: Double(store.diskOverview.usedBytes),
-                total: max(1, Double(store.diskOverview.totalBytes))
-            )
-            .tint(.blue)
+            .frame(height: 4)
+            Text("Свободно \(RUFormat.bytes(store.diskOverview.freeBytes)) из \(RUFormat.bytes(store.diskOverview.totalBytes))")
+                .font(.system(size: 11, weight: .regular).monospacedDigit())
+                .foregroundStyle(palette.muted)
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background(Color.clear)
         .accessibilityElement(children: .combine)
     }

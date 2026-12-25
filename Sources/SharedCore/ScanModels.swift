@@ -481,9 +481,13 @@ public struct ClutterItem: Identifiable, Codable, Sendable {
 }
 
 public struct DiskOverview: Sendable {
+    public let volumeName: String
     public let totalBytes: Int64
     public let usedBytes: Int64
+    /// Honest immediately free capacity (`volumeAvailableCapacityKey`).
     public let freeBytes: Int64
+    /// macOS purgeable-inclusive capacity (`volumeAvailableCapacityForImportantUsageKey`), reported separately.
+    public let importantAvailableBytes: Int64?
     public let reclaimableMustDeleteBytes: Int64
     public let reclaimableRecommendedBytes: Int64
     public let reclaimableReviewBytes: Int64
@@ -493,16 +497,20 @@ public struct DiskOverview: Sendable {
     }
 
     public init(
+        volumeName: String = "Macintosh HD",
         totalBytes: Int64,
         usedBytes: Int64,
         freeBytes: Int64,
+        importantAvailableBytes: Int64? = nil,
         reclaimableMustDeleteBytes: Int64 = 0,
         reclaimableRecommendedBytes: Int64 = 0,
         reclaimableReviewBytes: Int64 = 0
     ) {
+        self.volumeName = volumeName
         self.totalBytes = totalBytes
         self.usedBytes = usedBytes
         self.freeBytes = freeBytes
+        self.importantAvailableBytes = importantAvailableBytes
         self.reclaimableMustDeleteBytes = reclaimableMustDeleteBytes
         self.reclaimableRecommendedBytes = reclaimableRecommendedBytes
         self.reclaimableReviewBytes = reclaimableReviewBytes
@@ -513,20 +521,26 @@ public struct DiskOverview: Sendable {
         recommendedBytes: Int64 = 0,
         reviewBytes: Int64 = 0
     ) -> DiskOverview {
+        // Fresh URL without cached resource values so post-deletion reads stay exact.
         let rootURL = URL(fileURLWithPath: "/")
         let values = try? rootURL.resourceValues(forKeys: [
+            .volumeNameKey,
             .volumeTotalCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey
+            .volumeAvailableCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey
         ])
+        let name = values?.volumeName ?? "Macintosh HD"
         let total = Int64(values?.volumeTotalCapacity ?? 0)
-        let available = values?.volumeAvailableCapacityForImportantUsage
-            ?? Int64(values?.volumeAvailableCapacity ?? 0)
-        let used = max(0, total - available)
+        let directFree: Int64? = values?.volumeAvailableCapacity.map { Int64($0) }
+        let importantFree: Int64? = values?.volumeAvailableCapacityForImportantUsage
+        let free = directFree ?? importantFree ?? 0
+        let used = max(0, total - free)
         return DiskOverview(
+            volumeName: name,
             totalBytes: total,
             usedBytes: used,
-            freeBytes: available,
+            freeBytes: free,
+            importantAvailableBytes: importantFree,
             reclaimableMustDeleteBytes: mustDeleteBytes,
             reclaimableRecommendedBytes: recommendedBytes,
             reclaimableReviewBytes: reviewBytes
