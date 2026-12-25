@@ -11,6 +11,7 @@ public struct UndoEntry: Identifiable, Sendable {
     let hidden: [HiddenDataItem]
     let audits: [AppInternalAuditGroup]
     let steam: SteamAuditResult
+    let localGames: [LocalGameItem]
 }
 
 extension ScannerStore {
@@ -95,7 +96,7 @@ extension ScannerStore {
         if !report.trashed.isEmpty {
             undoStack.append(UndoEntry(
                 batch: TrashBatch(summary: job.summary, records: report.trashed), generation: scanGeneration,
-                apps: apps, clutter: clutter, hidden: hiddenHeavyItems, audits: appInternalAudits, steam: steamAudit
+                apps: apps, clutter: clutter, hidden: hiddenHeavyItems, audits: appInternalAudits, steam: steamAudit, localGames: localGames
             ))
             if undoStack.count > 20 { undoStack.removeFirst() }
         }
@@ -141,6 +142,7 @@ extension ScannerStore {
         basket.removeAll { removed.contains($0.url) }
         growth.removeAll { removed.contains(URL(fileURLWithPath: $0.path)) }
         hiddenHeavyItems.removeAll { removed.contains($0.url) }
+        localGames.removeAll { removed.contains($0.url) }
         appInternalAudits = appInternalAudits.compactMap { group in
             let items = group.items.filter { !removed.contains($0.url) }
             guard !items.isEmpty else { return nil }
@@ -185,6 +187,7 @@ extension ScannerStore {
             hiddenHeavyItems = entry.hidden
             appInternalAudits = entry.audits
             steamAudit = entry.steam
+            localGames = entry.localGames
             let missing = Set(outcome.failed.map { $0.url.standardizedFileURL.path }.filter { !MetadataHelper.entryExists(atPath: $0) })
             refreshTotals()
             refreshTrashSize()

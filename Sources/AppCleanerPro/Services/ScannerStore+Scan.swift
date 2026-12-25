@@ -30,6 +30,7 @@ extension ScannerStore {
         apps = snapshot.apps
         clutter = DuplicateGroupReconciler.normalized(snapshot.clutter)
         steamAudit = snapshot.steamAudit
+        localGames = snapshot.localGames
         hiddenHeavyItems = snapshot.hiddenHeavyItems
         appInternalAudits = snapshot.appInternalAudits
         trashBytes = snapshot.trashBytes
@@ -48,6 +49,7 @@ extension ScannerStore {
 
     nonisolated static func missingPaths(in snapshot: SavedScanSnapshot) -> Set<String> {
         let urls = snapshot.apps.map(\.url) + snapshot.clutter.map(\.url)
+            + snapshot.localGames.map(\.url)
             + snapshot.hiddenHeavyItems.map(\.url) + snapshot.appInternalAudits.flatMap(\.items).map(\.url)
         return Set(urls.map(\.standardizedFileURL.path).filter { !MetadataHelper.entryExists(atPath: $0) })
     }
@@ -66,6 +68,7 @@ extension ScannerStore {
             apps: apps,
             clutter: clutter,
             steamAudit: steamAudit,
+            localGames: localGames,
             hiddenHeavyItems: hiddenHeavyItems,
             appInternalAudits: appInternalAudits,
             trashBytes: trashBytes
@@ -77,6 +80,7 @@ extension ScannerStore {
         SnapshotWriter.shared.clear()
         apps.removeAll()
         clutter.removeAll()
+        localGames.removeAll()
         hiddenHeavyItems.removeAll()
         appInternalAudits.removeAll()
         growth.removeAll()
@@ -150,6 +154,7 @@ extension ScannerStore {
         apps = snapshot.apps
         clutter = snapshot.clutter
         steamAudit = snapshot.steamAudit
+        localGames = snapshot.localGames
         appInternalAudits = snapshot.appInternalAudits
         hiddenHeavyItems = snapshot.hiddenHeavyItems
         trashBytes = snapshot.trashBytes
@@ -191,8 +196,9 @@ extension ScannerStore {
         )
         if flag.isCancelled { return nil }
 
-        report("Анализ скрытых данных всех приложений и Steam...", foundApps.count + foundClutter.count, 0.90)
+        report("Анализ скрытых данных всех приложений, игр и Steam...", foundApps.count + foundClutter.count, 0.90)
         let steam = HiddenDataScanner.scanSteam()
+        let games = HiddenDataScanner.scanLocalGames(installedApps: foundApps, isCancelled: isCancelled)
         let audits = HiddenDataScanner.scanAllAppsInternalData(installedApps: foundApps, isCancelled: isCancelled)
         let heavy = HiddenDataScanner.scanHiddenHeavyItems(isCancelled: isCancelled)
         let trash = measureTrash()
@@ -204,6 +210,7 @@ extension ScannerStore {
             apps: foundApps,
             clutter: foundClutter,
             steamAudit: steam,
+            localGames: games,
             hiddenHeavyItems: heavy,
             appInternalAudits: audits,
             trashBytes: trash
@@ -236,15 +243,17 @@ extension ScannerStore {
             DirectorySizeCache.shared.beginSession()
             defer { DirectorySizeCache.shared.endSession() }
             let steam = HiddenDataScanner.scanSteam()
+            let games = HiddenDataScanner.scanLocalGames(installedApps: currentApps)
             let audits = HiddenDataScanner.scanAllAppsInternalData(installedApps: currentApps)
             let heavy = HiddenDataScanner.scanHiddenHeavyItems()
-            await self?.applyHidden(steam: steam, audits: audits, heavy: heavy, trash: Self.measureTrash())
+            await self?.applyHidden(steam: steam, localGames: games, audits: audits, heavy: heavy, trash: Self.measureTrash())
         }
     }
 
-    private func applyHidden(steam: SteamAuditResult, audits: [AppInternalAuditGroup], heavy: [HiddenDataItem], trash: Int64) {
+    private func applyHidden(steam: SteamAuditResult, localGames games: [LocalGameItem], audits: [AppInternalAuditGroup], heavy: [HiddenDataItem], trash: Int64) {
         isRefreshingHidden = false
         steamAudit = steam
+        localGames = games
         appInternalAudits = audits
         hiddenHeavyItems = heavy
         trashBytes = trash

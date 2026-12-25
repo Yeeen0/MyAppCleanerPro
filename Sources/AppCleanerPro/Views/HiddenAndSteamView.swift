@@ -14,6 +14,7 @@ struct HiddenAndSteamView: View {
     @State private var expandedAppKeys: Set<String> = []
     @State private var folders = FolderChildrenModel()
     @State private var pendingPermanentGame: SteamGameItem?
+    @State private var pendingPermanentLocalGame: LocalGameItem?
     @State private var showConfirmCleanAllSafe: Bool = false
     @State private var filter: InternalDataFilter = .all
     @State private var searchText: String = ""
@@ -55,6 +56,10 @@ struct HiddenAndSteamView: View {
 
                 allAppsInternalSection
 
+                if !store.localGames.isEmpty {
+                    localGamesSection
+                }
+
                 if !store.steamAudit.games.isEmpty || !store.steamAudit.accounts.isEmpty || !store.steamAudit.internalCleanableFolders.isEmpty {
                     steamSection
                 }
@@ -64,7 +69,7 @@ struct HiddenAndSteamView: View {
             .padding(20)
         }
         .onAppear {
-            if !store.isLoadingSavedScan && store.appInternalAudits.isEmpty && store.hiddenHeavyItems.isEmpty && store.steamAudit.steamRootURL == nil {
+            if !store.isLoadingSavedScan && store.appInternalAudits.isEmpty && store.hiddenHeavyItems.isEmpty && store.localGames.isEmpty && store.steamAudit.steamRootURL == nil {
                 store.refreshHiddenAndSteam()
             }
             applyAutoExpandIfNeeded()
@@ -87,6 +92,22 @@ struct HiddenAndSteamView: View {
         } message: {
             let cnt = store.safeInternalCount
             Text("В Корзину macOS (можно вернуть через ⌘Z) будут перемещены только безопасные кэши, логи, временные файлы и офлайн ИИ-модели (\(RUFormat.items(cnt))). Закладки, пароли, настройки, сохранения, почта и активные входы НЕ затрагиваются.")
+        }
+        .alert("Удалить игру навсегда?", isPresented: Binding(
+            get: { pendingPermanentLocalGame != nil },
+            set: { if !$0 { pendingPermanentLocalGame = nil } }
+        )) {
+            Button("Отмена", role: .cancel) { pendingPermanentLocalGame = nil }
+            if let g = pendingPermanentLocalGame {
+                Button("Уничтожить (\(RUFormat.bytes(g.sizeBytes)))", role: .destructive) {
+                    store.deleteSubpaths([(g.url, g.sizeBytes)], summary: "Удаление игры: \(g.name)", permanent: true)
+                    pendingPermanentLocalGame = nil
+                }
+            }
+        } message: {
+            if let g = pendingPermanentLocalGame {
+                Text("Будет удалён объект «\(g.url.lastPathComponent)» (\(g.source)). Действие необратимо.")
+            }
         }
         .alert("Удалить игру навсегда?", isPresented: Binding(
             get: { pendingPermanentGame != nil },
@@ -126,7 +147,7 @@ struct HiddenAndSteamView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Скрытые данные приложений")
                     .font(.system(size: 28, weight: .bold))
-                Text("Проверяет скрытые хранилища всех программ (Application Support, Containers, Group Containers) и отделяет безопасный мусор от нужных файлов.")
+                Text("Проверяет скрытые хранилища всех программ (Игры, Steam, Application Support, Containers, Group Containers) и отделяет безопасный мусор от нужных файлов.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -449,6 +470,110 @@ struct HiddenAndSteamView: View {
             store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "\(parentLabel): \(child.name)")
         }
         .padding(.top, 4)
+    }
+
+    private var localGamesSection: some View {
+        let totalBytes = store.localGames.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        return CardSurface {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Image(systemName: "gamecontroller.fill")
+                        .font(.title2)
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Игры и игровые библиотеки на Mac")
+                            .font(.headline)
+                        Text("Найдено: \(RUFormat.items(store.localGames.count)) · Всего: \(RUFormat.bytes(totalBytes))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                ForEach(store.localGames) { game in
+                    let isExpanded = folders.isExpanded(game.url)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 12) {
+                            if !game.isAppBundle {
+                                Button {
+                                    folders.toggle(game.url)
+                                } label: {
+                                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 16)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Spacer().frame(width: 16)
+                            }
+
+                            FileIconView(path: game.url.path, size: 34)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(game.name)
+                                        .font(.subheadline.weight(.bold))
+                                        .lineLimit(1)
+                                    safetyPill(color: .green, icon: "gamecontroller.fill", text: game.source)
+                                }
+                                HStack(spacing: 8) {
+                                    if let related = game.relatedAppName, related != game.name {
+                                        Text("Связано с «\(related)»")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let age = game.ageDays {
+                                        Text(RUFormat.ageTag(age))
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                Text(game.url.path)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer()
+
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Text(RUFormat.bytes(game.sizeBytes))
+                                    .font(.system(size: 15, weight: .bold, design: .rounded).monospacedDigit())
+                                HStack(spacing: 6) {
+                                    Button { revealInFinder(game.url) } label: {
+                                        Image(systemName: "folder")
+                                    }
+                                    .controlSize(.small)
+                                    .help("Показать в Finder")
+
+                                    Button("В Корзину") {
+                                        store.deleteSubpaths([(game.url, game.sizeBytes)], summary: "Игра: \(game.name)", permanent: false)
+                                    }
+                                    .controlSize(.small)
+
+                                    Button(role: .destructive) {
+                                        pendingPermanentLocalGame = game
+                                    } label: {
+                                        Image(systemName: "flame.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                                    .controlSize(.small)
+                                    .help("Удалить навсегда")
+                                }
+                            }
+                        }
+
+                        if isExpanded && !game.isAppBundle {
+                            childrenView(for: game.url, parentLabel: game.name)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color.green.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
     }
 
     private var steamSection: some View {

@@ -271,6 +271,16 @@ struct ParserTests {
         #expect(max(rects[0].width / rects[0].height, rects[0].height / rects[0].width) < 2)
     }
 
+    @Test("DiskPathBreadcrumbs terminates cleanly at root and preserves ancestors")
+    func diskBreadcrumbs() {
+        let root = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/"))
+        #expect(root.map(\.path) == ["/"])
+        let home = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/Users/enu"))
+        #expect(home.map(\.path) == ["/", "/Users", "/Users/enu"])
+        let deep = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/Users/enu/Games/Generals"))
+        #expect(deep.map(\.path) == ["/", "/Users", "/Users/enu", "/Users/enu/Games", "/Users/enu/Games/Generals"])
+    }
+
     @Test("Treemap survives degenerate input")
     func treemapEdges() {
         let bounds = TreemapLayout.Rect(x: 0, y: 0, width: 100, height: 100)

@@ -33,10 +33,10 @@ public struct SteamGameItem: Identifiable, Equatable, Codable, Sendable {
     public let isFromOtherAccount: Bool
 
     public var removalURLs: [(url: URL, sizeBytes: Int64)] {
-        [
-            (gameURL, sizeBytes),
-            (manifestURL, 4096)
-        ]
+        if manifestURL.standardizedFileURL.path != gameURL.standardizedFileURL.path {
+            return [(gameURL, sizeBytes), (manifestURL, 4096)]
+        }
+        return [(gameURL, sizeBytes)]
     }
 
     public init(
@@ -241,6 +241,35 @@ public struct AppInternalAuditGroup: Identifiable, Codable, Sendable {
         self.appBundlePath = appBundlePath
         self.rootPaths = rootPaths
         self.items = items
+    }
+}
+
+public struct LocalGameItem: Identifiable, Equatable, Codable, Sendable {
+    public var id: String { url.standardizedFileURL.path }
+    public let name: String
+    public let source: String
+    public let url: URL
+    public let sizeBytes: Int64
+    public let ageDays: Int?
+    public let isAppBundle: Bool
+    public let relatedAppName: String?
+
+    public init(
+        name: String,
+        source: String,
+        url: URL,
+        sizeBytes: Int64,
+        ageDays: Int?,
+        isAppBundle: Bool = false,
+        relatedAppName: String? = nil
+    ) {
+        self.name = name
+        self.source = source
+        self.url = url
+        self.sizeBytes = sizeBytes
+        self.ageDays = ageDays
+        self.isAppBundle = isAppBundle
+        self.relatedAppName = relatedAppName
     }
 }
 

@@ -108,7 +108,7 @@ struct CommandPaletteView: View {
     private var matches: [Entry] {
         let fixed = sections + actions
         guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return fixed }
-        let found = (fixed + applications + hiddenData).compactMap { entry -> (Entry, Int)? in
+        let found = (fixed + applications + games + hiddenData).compactMap { entry -> (Entry, Int)? in
             guard let score = FuzzyMatcher.score(query: query, in: entry.title + " " + entry.keywords) else { return nil }
             return (entry, score)
         }
@@ -125,7 +125,7 @@ struct CommandPaletteView: View {
         [
             section(.dashboard, "Обзор", "gauge.with.dots.needle.67percent", "главная dashboard"),
             section(.apps, "Приложения", "square.grid.2x2.fill", "программы apps удалить"),
-            section(.hiddenAndSteam, "Скрытые данные", "eye.slash.circle.fill", "steam кэш hidden"),
+            section(.hiddenAndSteam, "Скрытые данные", "eye.slash.circle.fill", "steam игры games кэш hidden"),
             section(.diskExplorer, "Карта диска", "square.grid.3x3.topleft.filled", "disk treemap место"),
             section(.devStorage, "Dev и ИИ-модели", "hammer.fill", "xcode docker npm ollama huggingface"),
             section(.freeSpace, "Снимки и iCloud", "clock.arrow.circlepath", "time machine облако icloud"),
@@ -169,6 +169,18 @@ struct CommandPaletteView: View {
         store.apps.map { app in
             Entry(id: "app:" + app.id, title: app.name, detail: "Приложение · \(RUFormat.bytes(app.totalBytes))", icon: "app.fill", keywords: app.bundleID) {
                 store.inspectedApp = app
+            }
+        }
+    }
+
+    private var games: [Entry] {
+        store.localGames.map { game in
+            Entry(
+                id: "game:" + game.id, title: game.name,
+                detail: "\(game.source) · \(RUFormat.bytes(game.sizeBytes))",
+                icon: "gamecontroller.fill", keywords: "игры game \(game.source) \(game.relatedAppName ?? "")"
+            ) {
+                store.selectedDestination = .hiddenAndSteam
             }
         }
     }

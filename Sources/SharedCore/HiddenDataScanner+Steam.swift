@@ -179,6 +179,7 @@ extension HiddenDataScanner {
 
         var games: [SteamGameItem] = []
         var seenIDs = Set<String>()
+        var knownDirs = Set<String>()
         for lib in libraryRoots {
             let appsDir = lib.appendingPathComponent("steamapps")
             guard let files = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: nil) else { continue }
@@ -187,7 +188,42 @@ extension HiddenDataScanner {
                       let game = parseSteamGameManifest(text, manifestURL: file, steamAppsDir: appsDir, accounts: accounts),
                       !seenIDs.contains(game.appID) else { continue }
                 seenIDs.insert(game.appID)
+                knownDirs.insert(game.installDirName.lowercased())
                 games.append(game)
+            }
+
+            // Detect leftover/unregistered game folders inside steamapps/common without an .acf manifest.
+            let commonDir = appsDir.appendingPathComponent("common")
+            if let folders = try? fm.contentsOfDirectory(
+                at: commonDir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for folder in folders {
+                    guard !MetadataHelper.isSymbolicLink(at: folder),
+                          (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                    let folderName = folder.lastPathComponent
+                    guard !knownDirs.contains(folderName.lowercased()) else { continue }
+                    let sz = MetadataHelper.fastDirectorySizeIncludingHidden(at: folder)
+                    guard sz >= 50_000_000 else { continue }
+                    let meta = MetadataHelper.readMetadata(url: folder)
+                    let orphanID = "orphan-\(folderName)"
+                    guard seenIDs.insert(orphanID).inserted else { continue }
+                    games.append(SteamGameItem(
+                        appID: orphanID,
+                        name: folderName,
+                        installDirName: folderName,
+                        gameURL: folder,
+                        manifestURL: folder,
+                        sizeBytes: sz,
+                        lastPlayedDate: nil,
+                        daysSincePlayed: meta.ageDays,
+                        lastOwnerID: nil,
+                        ownerAccountName: nil,
+                        ownerPersonaName: nil,
+                        isFromOtherAccount: false
+                    ))
+                }
             }
         }
         games.sort { $0.sizeBytes > $1.sizeBytes }

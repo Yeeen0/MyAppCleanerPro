@@ -5,6 +5,7 @@ import SharedCore
 
 enum AppSortOption: String, CaseIterable, Identifiable {
     case sizeDesc = "По размеру"
+    case newest = "Сначала новые"
     case unusedDesc = "Дольше не использовались"
     case category = "По категории"
     case name = "По имени"
@@ -65,6 +66,13 @@ struct AppsListView: View {
         switch sortOption {
         case .sizeDesc:
             return list.sorted { $0.totalBytes > $1.totalBytes }
+        case .newest:
+            return list.sorted {
+                let l = $0.dateAdded ?? .distantPast
+                let r = $1.dateAdded ?? .distantPast
+                if l != r { return l > r }
+                return $0.totalBytes > $1.totalBytes
+            }
         case .unusedDesc:
             return list.sorted { ($0.unusedDays ?? $0.ageDays ?? -1) > ($1.unusedDays ?? $1.ageDays ?? -1) }
         case .category:

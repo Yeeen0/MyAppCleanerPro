@@ -26,6 +26,7 @@ public final class ScannerStore {
     public var basket: [AbsoluteTargetItem] = []
 
     public var steamAudit: SteamAuditResult = .empty
+    public var localGames: [LocalGameItem] = []
     public var hiddenHeavyItems: [HiddenDataItem] = []
     public var appInternalAudits: [AppInternalAuditGroup] = []
     public var isRefreshingHidden: Bool = false

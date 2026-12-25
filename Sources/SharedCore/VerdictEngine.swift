@@ -33,7 +33,7 @@ public enum VerdictEngine {
         "Library/Mail", "Library/Messages", "Library/Application Support/com.apple.TCC",
         // Deleting these would delete the same files from iCloud and from every other device.
         "Library/Mobile Documents", "Library/Mobile Documents/com~apple~CloudDocs", "Library/CloudStorage",
-        ".ssh", ".gnupg"
+        ".ssh", ".gnupg", ".Trash"
     ]
 
     private static let criticalExactDirectories: Set<String> = {

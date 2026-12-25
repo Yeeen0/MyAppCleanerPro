@@ -535,6 +535,39 @@ public final class AppScanner: @unchecked Sendable {
             }
         }
 
+        // Also check a non-standard top-level folder in Home (e.g. ~/GeneralsX) matching the exact app name.
+        if !isAppleUserApp && lowName.count >= 5 {
+            let homeURL = URL(fileURLWithPath: Self.home)
+            if let homeEntries = try? fm.contentsOfDirectory(
+                at: homeURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for entry in homeEntries {
+                    let lowEntry = entry.lastPathComponent.lowercased()
+                    guard !HiddenDataScanner.standardHomeFolders.contains(lowEntry),
+                          !MetadataHelper.isSymbolicLink(at: entry),
+                          (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                    let compactEntry = lowEntry.replacingOccurrences(of: " ", with: "")
+                        .replacingOccurrences(of: "-", with: "")
+                        .replacingOccurrences(of: "_", with: "")
+                    guard lowEntry == lowName || compactEntry == compactName else { continue }
+                    let std = entry.standardizedFileURL.path
+                    guard !foundPaths.contains(std), !VerdictEngine.isProtectedPath(std) else { continue }
+                    foundPaths.insert(std)
+                    let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: entry)
+                    let itemProtected = isProtected || VerdictEngine.isProtectedPath(std)
+                    results.append(RelatedFileItem(
+                        url: entry,
+                        kind: .appSupport,
+                        sizeBytes: size,
+                        isSelected: !itemProtected,
+                        isProtected: itemProtected
+                    ))
+                }
+            }
+        }
+
         return results.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 

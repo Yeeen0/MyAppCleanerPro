@@ -568,8 +568,87 @@ struct SharedCoreTests {
         dec.dateDecodingStrategy = .iso8601
         let snap = try dec.decode(SavedScanSnapshot.self, from: Data(legacyJSON.utf8))
         #expect(snap.appInternalAudits.isEmpty)
+        #expect(snap.localGames.isEmpty)
         #expect(snap.trashBytes == 1234)
         #expect(snap.durationSeconds == 4.2)
+    }
+
+    @Test("HiddenDataScanner.scanLocalGames finds ~/Games and app-matched home folders")
+    func localGamesScannerFindsGamesAndSkipsStandardFolders() throws {
+        let fm = FileManager.default
+        let fakeHome = fm.temporaryDirectory.appendingPathComponent("acp-games-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: fakeHome) }
+
+        func writeMB(_ url: URL, mb: Int) throws {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let chunk = Data(repeating: 0x5A, count: 1_048_576)
+            fm.createFile(atPath: url.path, contents: nil)
+            let fh = try FileHandle(forWritingTo: url)
+            defer { try? fh.close() }
+            for _ in 0..<mb { try fh.write(contentsOf: chunk) }
+        }
+
+        let myGame = fakeHome.appendingPathComponent("Games/MyGame/data.bin")
+        let generalsData = fakeHome.appendingPathComponent("GeneralsX/data.big")
+        let ignoredDoc = fakeHome.appendingPathComponent("Documents/IgnoreMe/notes.bin")
+        try writeMB(myGame, mb: 21)
+        try writeMB(generalsData, mb: 51)
+        try writeMB(ignoredDoc, mb: 51)
+
+        let fakeApp = InstalledAppItem(
+            name: "GeneralsX",
+            bundleID: "com.generalsx.generalsx",
+            version: "1.0",
+            url: fakeHome.appendingPathComponent("Applications/GeneralsX.app"),
+            architecture: .appleSilicon,
+            isSystemApp: false,
+            isRunning: false,
+            isProtected: false,
+            isInDownloads: false,
+            appBundleBytes: 10_000_000,
+            supportDataBytes: 0,
+            cacheBytes: 0,
+            totalBytes: 10_000_000,
+            lastUsedDate: nil,
+            dateAdded: nil,
+            useCount: nil,
+            unusedDays: nil,
+            ageDays: nil,
+            category: .keep,
+            verdictReason: "",
+            tags: [],
+            relatedFiles: []
+        )
+
+        let found = HiddenDataScanner.scanLocalGames(installedApps: [fakeApp], homeDirectory: fakeHome.path)
+        let names = Set(found.map(\.name))
+        #expect(names.contains("MyGame"))
+        #expect(names.contains("GeneralsX"))
+        #expect(!names.contains("IgnoreMe"))
+        #expect(!names.contains("Documents"))
+    }
+
+    @Test("HiddenDataScanner.scanSteam detects orphan game folders without .acf manifest")
+    func steamScannerDetectsOrphanCommonFolder() throws {
+        let fm = FileManager.default
+        let fakeSteam = fm.temporaryDirectory.appendingPathComponent("acp-steam-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: fakeSteam) }
+
+        let orphanDir = fakeSteam.appendingPathComponent("steamapps/common/OrphanGame")
+        try fm.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        let chunk = Data(repeating: 0x33, count: 1_048_576)
+        let dataFile = orphanDir.appendingPathComponent("pak.bin")
+        fm.createFile(atPath: dataFile.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: dataFile)
+        for _ in 0..<51 { try fh.write(contentsOf: chunk) }
+        try fh.close()
+
+        let audit = HiddenDataScanner.scanSteam(customRoot: fakeSteam)
+        #expect(audit.games.count == 1)
+        let game = try #require(audit.games.first)
+        #expect(game.name == "OrphanGame")
+        #expect(game.appID == "orphan-OrphanGame")
+        #expect(game.removalURLs.count == 1)
     }
 
     @Test("MagSafe LED key ACLC is readable", .enabled(if: Hardware.hasMagSafeLED))

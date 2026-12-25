@@ -316,10 +316,11 @@ struct ScannerSafetyTests {
     @Test("Personal roots are protected, their contents are not")
     func personalRoots() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        for name in ["Library/Mobile Documents", "Library/CloudStorage", "Library/Mail", "Library/Keychains", ".ssh", "Documents"] {
+        for name in ["Library/Mobile Documents", "Library/CloudStorage", "Library/Mail", "Library/Keychains", ".ssh", ".Trash", "Documents"] {
             #expect(VerdictEngine.isHardCriticalPath("\(home)/\(name)"))
         }
         #expect(!VerdictEngine.isHardCriticalPath("\(home)/Library/Caches/com.example.app"))
+        #expect(!VerdictEngine.isHardCriticalPath("\(home)/.Trash/old-game.iso"))
         #expect(!VerdictEngine.isHardCriticalPath("/Volumes/Backup/old.dmg"))
     }
 

@@ -6,6 +6,7 @@ public struct SavedScanSnapshot: Codable, Sendable {
     public let apps: [InstalledAppItem]
     public let clutter: [ClutterItem]
     public let steamAudit: SteamAuditResult
+    public let localGames: [LocalGameItem]
     public let hiddenHeavyItems: [HiddenDataItem]
     public let appInternalAudits: [AppInternalAuditGroup]
     public let trashBytes: Int64
@@ -16,6 +17,7 @@ public struct SavedScanSnapshot: Codable, Sendable {
         apps: [InstalledAppItem],
         clutter: [ClutterItem],
         steamAudit: SteamAuditResult,
+        localGames: [LocalGameItem] = [],
         hiddenHeavyItems: [HiddenDataItem],
         appInternalAudits: [AppInternalAuditGroup] = [],
         trashBytes: Int64
@@ -25,13 +27,14 @@ public struct SavedScanSnapshot: Codable, Sendable {
         self.apps = apps
         self.clutter = clutter
         self.steamAudit = steamAudit
+        self.localGames = localGames
         self.hiddenHeavyItems = hiddenHeavyItems
         self.appInternalAudits = appInternalAudits
         self.trashBytes = trashBytes
     }
 
     private enum CodingKeys: String, CodingKey {
-        case savedAt, durationSeconds, apps, clutter, steamAudit, hiddenHeavyItems, appInternalAudits, trashBytes
+        case savedAt, durationSeconds, apps, clutter, steamAudit, localGames, hiddenHeavyItems, appInternalAudits, trashBytes
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,6 +44,7 @@ public struct SavedScanSnapshot: Codable, Sendable {
         apps = try c.decode([InstalledAppItem].self, forKey: .apps)
         clutter = try c.decode([ClutterItem].self, forKey: .clutter)
         steamAudit = try c.decode(SteamAuditResult.self, forKey: .steamAudit)
+        localGames = try c.decodeIfPresent([LocalGameItem].self, forKey: .localGames) ?? []
         hiddenHeavyItems = try c.decode([HiddenDataItem].self, forKey: .hiddenHeavyItems)
         appInternalAudits = try c.decodeIfPresent([AppInternalAuditGroup].self, forKey: .appInternalAudits) ?? []
         trashBytes = try c.decode(Int64.self, forKey: .trashBytes)

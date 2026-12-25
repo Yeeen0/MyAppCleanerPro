@@ -3,11 +3,12 @@ import SharedCore
 
 /// Kind of content, used only for colour.
 enum DiskItemKind: CaseIterable {
-    case application, cache, media, developer, archive, hidden, folder, file
+    case application, games, cache, media, developer, archive, hidden, folder, file
 
     var title: String {
         switch self {
         case .application: return "Приложения"
+        case .games: return "Игры"
         case .cache: return "Кэши"
         case .media: return "Медиа"
         case .developer: return "Dev и ИИ"
@@ -21,6 +22,7 @@ enum DiskItemKind: CaseIterable {
     var color: Color {
         switch self {
         case .application: return .blue
+        case .games: return .green
         case .cache: return .orange
         case .media: return .pink
         case .developer: return .purple
@@ -31,6 +33,11 @@ enum DiskItemKind: CaseIterable {
         }
     }
 
+    private static let gameNames: Set<String> = [
+        "games", "generals", "generalsx", "generalszh", "steam", "steamapps", "minecraft", "tlauncher",
+        "wineskin", "crossover", "whisky", "heroic", "epic games", "battle.net", "riot games", "gog.com",
+        "prismlauncher"
+    ]
     private static let mediaNames: Set<String> = [
         "mov", "mp4", "mkv", "avi", "m4v", "mp3", "m4a", "wav", "flac", "aiff", "jpg", "jpeg", "png", "heic", "raw",
         "photoslibrary", "imovielibrary", "tvlibrary", "musiclibrary", "fcpbundle", "movies", "music", "pictures"
@@ -48,6 +55,8 @@ enum DiskItemKind: CaseIterable {
             self = .developer
         } else if ext == "app" || name == "applications" {
             self = .application
+        } else if Self.gameNames.contains(name) {
+            self = .games
         } else if name.contains("cache") || name == "logs" {
             self = .cache
         } else if Self.mediaNames.contains(ext) || Self.mediaNames.contains(name) {
@@ -119,7 +128,7 @@ struct TreemapView: View {
 
     private func draw(_ tile: Tile, in context: inout GraphicsContext) {
         let frame = tile.frame
-        let shape = Path(roundedRect: frame, cornerRadius: min(5, frame.width / 4))
+        let shape = Path(roundedRect: frame, cornerRadius: min(5, min(frame.width, frame.height) / 2))
         let color = DiskItemKind(tile.item).color
         context.fill(shape, with: .color(color.opacity(tile.isHovered ? 0.95 : 0.72)))
         if tile.isPicked {
@@ -128,12 +137,14 @@ struct TreemapView: View {
             context.stroke(shape, with: .color(.white.opacity(0.9)), lineWidth: 2)
         }
 
-        guard frame.width >= 58, frame.height >= 30 else { return }
+        guard frame.width >= 58, frame.height >= 22 else { return }
         var inner = context
         inner.clip(to: Path(frame.insetBy(dx: 6, dy: 4)))
         let title = Text(tile.item.name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
         inner.draw(title, at: CGPoint(x: frame.minX + 7, y: frame.minY + 5), anchor: .topLeading)
-        let size = Text(RUFormat.bytes(tile.item.sizeBytes)).font(.system(size: 10)).foregroundStyle(.white.opacity(0.85))
-        inner.draw(size, at: CGPoint(x: frame.minX + 7, y: frame.minY + 19), anchor: .topLeading)
+        if frame.height >= 36 {
+            let size = Text(RUFormat.bytes(tile.item.sizeBytes)).font(.system(size: 10)).foregroundStyle(.white.opacity(0.85))
+            inner.draw(size, at: CGPoint(x: frame.minX + 7, y: frame.minY + 19), anchor: .topLeading)
+        }
     }
 }

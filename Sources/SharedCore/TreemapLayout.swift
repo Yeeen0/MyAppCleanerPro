@@ -76,3 +76,20 @@ public enum TreemapLayout {
         return result
     }
 }
+
+/// Safe ancestor path builder for disk explorer breadcrumbs.
+/// Avoids macOS `URL(fileURLWithPath: "/").deletingLastPathComponent()` returning `/..` forever.
+public enum DiskPathBreadcrumbs {
+    public static func urls(for url: URL) -> [URL] {
+        let components = url.standardizedFileURL.pathComponents
+        guard !components.isEmpty else { return [URL(fileURLWithPath: "/")] }
+        var result: [URL] = []
+        var current = URL(fileURLWithPath: "/")
+        result.append(current)
+        for component in components where component != "/" && !component.isEmpty {
+            current = current.appendingPathComponent(component)
+            result.append(current)
+        }
+        return result
+    }
+}

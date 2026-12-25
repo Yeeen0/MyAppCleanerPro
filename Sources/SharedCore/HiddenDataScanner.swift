@@ -25,9 +25,12 @@ public enum HiddenDataScanner {
             return []
         }
 
+        let isRootDir = dirURL.standardizedFileURL.path == "/"
+        let rootVirtualEntries: Set<String> = [".vol", ".file", ".nofollow", ".resolve", "dev", "net", "home"]
         let raw = children.concurrentMap { child -> (URL, String, DirectoryMeasure, Bool, Bool)? in
             let name = child.lastPathComponent
             guard isCancelled?() != true, name != ".DS_Store", name != ".localized",
+                  !(isRootDir && rootVirtualEntries.contains(name)),
                   !MetadataHelper.isSymbolicLink(at: child) else { return nil }
             let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey])
             return (
