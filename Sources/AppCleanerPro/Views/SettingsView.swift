@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var isEnablingExtension: Bool = false
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var loginNeedsApproval: Bool = (SMAppService.mainApp.status == .requiresApproval)
+    @State private var showPrivacyCenter: Bool = false
 
     var body: some View {
         ScrollView {
@@ -26,9 +27,13 @@ struct SettingsView: View {
                 loginAndWatcherCard
                 smartDeleteCard
                 protectionCard
+                privacyCenterCard
                 userProtectedListCard
             }
             .padding(20)
+        }
+        .sheet(isPresented: $showPrivacyCenter) {
+            PrivacyCenterSheet(store: store, finderExtEnabled: finderExtEnabled)
         }
         .onAppear {
             store.hasFullDiskAccess = CleanupService.hasFullDiskAccess()
@@ -336,6 +341,52 @@ struct SettingsView: View {
                     Text("AppCleaner Pro \(AppVersion.current) работает на вашем Mac: без телеметрии, аналитики и рекламы. В интернет обращается только проверка обновлений программ, и только когда вы её запускаете.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var privacyCenterCard: some View {
+        CardSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    Image(systemName: "hand.raised.shield.fill")
+                        .font(.title)
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Privacy Center и диагностика для GitHub")
+                                .font(.headline)
+                            Text("0 ТЕЛЕМЕТРИИ")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .foregroundStyle(.green)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                        Text("Сформируйте обезличенный отчёт (только белый список технических полей, без путей, имён файлов и логов) с локальным предпросмотром перед публикацией на GitHub Issues.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        showPrivacyCenter = true
+                    } label: {
+                        Label("Предпросмотр отчёта…", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button {
+                        if let url = DiagnosticReport.gitHubIssueURL(template: .smcHardwareReport) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Label("Форма совместимости AppleSMC", systemImage: "arrow.up.right.square")
+                    }
+                    .controlSize(.small)
+                    Spacer()
                 }
             }
         }

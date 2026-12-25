@@ -1,0 +1,77 @@
+name: macOS CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build, Test & Verify Bundle (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Swift & macOS toolchain versions
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+
+      - name: Run Swift Testing suite (read-only)
+        run: swift test --enable-swift-testing --disable-xctest
+
+      - name: Build release binaries
+        run: swift build -c release
+
+      - name: Build & sign app bundle (inside-out + Hardened Runtime)
+        run: ./Scripts/bundle_app.sh
+
+      - name: Verify Info.plist files, Hardened Runtime & FinderSync entitlements
+        run: |
+          set -euo pipefail
+          APP="build/AppCleaner Pro.app"
+          plutil -lint "$APP/Contents/Info.plist"
+          plutil -lint "$APP/Contents/PlugIns/AppCleanerFinderSync.appex/Contents/Info.plist"
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          for target in \
+            "$APP/Contents/Helpers/macguard-smc" \
+            "$APP/Contents/PlugIns/AppCleanerFinderSync.appex" \
+            "$APP"; do
+            echo "Checking Hardened Runtime on $target"
+            cs_info="$(codesign -dv --verbose=4 "$target" 2>&1)"
+            echo "$cs_info" | grep -E "Identifier=|flags=|Runtime" || true
+            [[ "$cs_info" == *"flags="*"runtime"* ]]
+          done
+
+          echo "Checking FinderSync sandbox entitlements"
+          appex_ent="$(codesign -d --entitlements :- "$APP/Contents/PlugIns/AppCleanerFinderSync.appex" 2>/dev/null)"
+          [[ "$appex_ent" == *"com.apple.security.app-sandbox"* ]]
+
+      - name: Package release DMG, ZIP & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          ./Scripts/package_release.sh
+          (cd build/release && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Run read-only --smoke-scan --json
+        run: |
+          set -euo pipefail
+          .build/release/AppCleanerPro --smoke-scan --json > /tmp/smoke-scan.json
+          python3 -c '
+          import json
+          data = json.load(open("/tmp/smoke-scan.json"))
+          assert data["unsafeSystemApps"] == [], f"Unsafe SIP apps: {data[\"unsafeSystemApps\"]}"
+          assert data["apps"] > 0, "Expected at least 1 app in smoke scan"
+          print(f"Smoke scan OK: apps={data[\"apps\"]}, elapsed={data[\"elapsedSeconds\"]:.2f}s")
+          '

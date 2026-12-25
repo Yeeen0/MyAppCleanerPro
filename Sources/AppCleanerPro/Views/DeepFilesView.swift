@@ -18,19 +18,12 @@ struct DeepFilesView: View {
     @State private var pendingTrashPlan: DeletionPlan?
     @State private var folders = FolderChildrenModel()
 
-    /// Bound directly to `store.selectedDestination` so sidebar and segmented picker NEVER desync!
+    /// Bound directly to `store.selectedDestination` so sidebar and pill tabs never desync.
     private var activeSection: ClutterSection {
         if case .deepFiles(let sec) = store.selectedDestination {
             return sec
         }
         return .installers
-    }
-
-    private var sectionBinding: Binding<ClutterSection> {
-        Binding(
-            get: { activeSection },
-            set: { store.selectedDestination = .deepFiles($0) }
-        )
     }
 
     private var visibleItems: [ClutterItem] {

@@ -1,0 +1,159 @@
+import SwiftUI
+import AppKit
+import ServiceManagement
+import SharedCore
+
+/// Local-only Privacy Center diagnostic preview for voluntary GitHub Issues.
+/// Zero hidden telemetry, zero automatic uploads.
+struct PrivacyCenterSheet: View {
+    var store: ScannerStore
+    let finderExtEnabled: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var includeHardwareModel: Bool = true
+    @State private var showJSON: Bool = false
+    @State private var report: DiagnosticReport?
+    @State private var copied: Bool = false
+
+    private var previewText: String {
+        guard let report else { return "Формирование локального отчёта..." }
+        return showJSON ? report.toJSONString() : report.toMarkdown()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "hand.raised.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Privacy Center · Локальная диагностика")
+                        .font(.title3.weight(.bold))
+                    Text("AppCleaner Pro не отправляет телеметрию и ничего не загружает автоматически. Вы сами видите и копируете отчёт.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("GitHub Issues — публичный трекер: всё, что вы вставите в форму, будет видно всем в интернете. В этот отчёт включён только строгий белый список технических полей — без имени пользователя, путей, серийного номера, UUID, списка приложений и сырых логов.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack {
+                Toggle("Включить модель Mac (hw.model, например MacBookPro18,1)", isOn: $includeHardwareModel)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .onChange(of: includeHardwareModel) { _, _ in regenerate() }
+                Spacer()
+                Picker("", selection: $showJSON) {
+                    Text("Markdown").tag(false)
+                    Text("JSON").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 150)
+            }
+
+            ScrollView {
+                Text(previewText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .frame(minHeight: 240, maxHeight: 340)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
+
+            HStack(spacing: 10) {
+                Button {
+                    copyToClipboard(previewText)
+                    copied = true
+                    store.showToast("Диагностический отчёт скопирован в буфер")
+                } label: {
+                    Label(copied ? "Скопировано" : "Скопировать отчёт", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    copyToClipboard(previewText)
+                    if let url = DiagnosticReport.gitHubIssueURL(template: .bugReport) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Label("Открыть Bug Report", systemImage: "ladybug")
+                }
+
+                Button {
+                    copyToClipboard(previewText)
+                    if let url = DiagnosticReport.gitHubIssueURL(template: .smcHardwareReport) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Label("Отчёт совместимости AppleSMC", systemImage: "battery.100percent.bolt")
+                }
+
+                Spacer()
+                Button("Закрыть") { dismiss() }
+            }
+        }
+        .padding(20)
+        .frame(width: 720)
+        .onAppear { regenerate() }
+    }
+
+    private func regenerate() {
+        copied = false
+        let includeModel = includeHardwareModel
+        let fda = store.hasFullDiskAccess
+        let finderStatus: DiagnosticFeatureStatus = finderExtEnabled ? .enabled : .disabled
+        let loginStatus: DiagnosticLoginItemStatus = switch SMAppService.mainApp.status {
+        case .enabled: .enabled
+        case .requiresApproval: .requiresApproval
+        case .notRegistered: .notRegistered
+        default: .unknown
+        }
+        let scanDur = store.lastScanDuration
+        let rawErrs = [store.lastTrashError].compactMap { $0 }
+
+        Task.detached(priority: .userInitiated) {
+            let daemonInstalled = FileManager.default.fileExists(atPath: AppPaths.launchDaemonPlist)
+            var daemonRunning = false
+            var daemonProto: String?
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: AppPaths.statusPath)),
+               let status = try? decoder.decode(BatteryDaemonStatus.self, from: data) {
+                let fresh = abs(status.updatedAt.timeIntervalSinceNow) < 120
+                let alive = status.daemonPID > 1 && (kill(pid_t(status.daemonPID), 0) == 0 || errno == EPERM)
+                daemonRunning = status.daemonRunning && (fresh || alive)
+                daemonProto = status.daemonProtocolVersion
+            }
+            let built = DiagnosticReport.collectLocal(
+                includeHardwareModel: includeModel,
+                fullDiskAccess: fda,
+                finderExtensionStatus: finderStatus,
+                loginItemStatus: loginStatus,
+                daemonInstalled: daemonInstalled,
+                daemonRunning: daemonRunning,
+                daemonProtocolVersion: daemonProto,
+                scanDurationSeconds: scanDur,
+                rawErrors: rawErrs
+            )
+            await MainActor.run {
+                report = built
+            }
+        }
+    }
+}

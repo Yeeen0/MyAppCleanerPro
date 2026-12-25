@@ -1,0 +1,51 @@
+name: AppleSMC Hardware Compatibility Report
+description: Share read-only AppleSMC key support on your MacBook (M1/M2/M3/M4) to help build the open compatibility table
+title: "[AppleSMC]: "
+labels: ["applesmc", "hardware-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help expand the open-source AppleSMC compatibility matrix for Apple Silicon MacBooks!
+        Open **Settings → Privacy Center → Отчёт совместимости AppleSMC** in AppCleaner Pro to copy the strictly allowlisted, read-only SMC key table (contains **only** `present / readable / typeValid` booleans — no serial numbers, UUIDs, or raw sensor bytes).
+  - type: input
+    id: mac_model
+    attributes:
+      label: Mac model (`hw.model` / chip)
+      placeholder: "e.g. MacBookPro18,1 (M1 Pro) or Mac15,6 (M3 Pro)"
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS version & build
+      placeholder: "e.g. 15.6 (24G84)"
+    validations:
+      required: true
+  - type: dropdown
+    id: behavior
+    attributes:
+      label: Battery limiter behavior
+      options:
+        - Works cleanly (charging limit + sleep/wake + LED)
+        - Charging limit works, MagSafe LED not supported / differs
+        - Partial key support or read-back warning
+        - Does not inhibit charging on this model
+        - Read-only probe only (did not test writing)
+    validations:
+      required: true
+  - type: textarea
+    id: smc_matrix
+    attributes:
+      label: Privacy Center Diagnostic Report (SMC Key Matrix)
+      description: Paste the Markdown output from Settings → Privacy Center.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional observations (optional)
+      description: Sleep/wake behavior, adapter inhibit behavior, or macOS 26.4+ Native Charge Limit notes.
+    validations:
+      required: false

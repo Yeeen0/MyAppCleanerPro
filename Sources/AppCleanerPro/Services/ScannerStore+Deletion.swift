@@ -256,49 +256,41 @@ extension ScannerStore {
             diskExplorerCache.invalidate(path: path)
         }
         let removed = RemovedPathSet(deletedPaths)
+        var parentsToRemeasure = Set<URL>()
 
         apps = apps.compactMap { app in
-            app.updatingAfterDeletion(removed: removed)
+            if removed.contains(app.url) { return nil }
+            let remaining = app.relatedFiles.filter { !removed.contains($0.url) }
+            for file in remaining where removed.containsDescendant(of: file.url) {
+                parentsToRemeasure.insert(file.url.standardizedFileURL)
+            }
+            return remaining.count == app.relatedFiles.count ? app : app.replacingFiles(remaining)
         }
         clutter = DuplicateGroupReconciler.normalized(clutter.filter { !removed.contains($0.url) })
         absoluteQueue.removeAll { removed.contains($0.url) }
         basket.removeAll { removed.contains($0.url) }
         growth.removeAll { removed.contains(URL(fileURLWithPath: $0.path)) }
-        hiddenHeavyItems = hiddenHeavyItems.compactMap { item in
-            if removed.contains(item.url) { return nil }
+        hiddenHeavyItems = hiddenHeavyItems.filter { item in
+            if removed.contains(item.url) { return false }
             if removed.containsDescendant(of: item.url) {
-                let fresh = MetadataHelper.measure(at: item.url, cache: nil).allocatedBytes
-                return HiddenDataItem(
-                    title: item.title, subtitle: item.subtitle, url: item.url, sizeBytes: fresh,
-                    ageDays: item.ageDays, isDirectory: item.isDirectory, isHiddenDotfile: item.isHiddenDotfile,
-                    category: item.category, verdictReason: item.verdictReason, tags: item.tags
-                )
+                parentsToRemeasure.insert(item.url.standardizedFileURL)
             }
-            return item
+            return true
         }
-        localGames = localGames.compactMap { game in
-            if removed.contains(game.url) { return nil }
+        localGames = localGames.filter { game in
+            if removed.contains(game.url) { return false }
             if removed.containsDescendant(of: game.url) {
-                let fresh = MetadataHelper.measure(at: game.url, cache: nil).allocatedBytes
-                return LocalGameItem(
-                    name: game.name, source: game.source, url: game.url, sizeBytes: fresh,
-                    ageDays: game.ageDays, isAppBundle: game.isAppBundle, relatedAppName: game.relatedAppName
-                )
+                parentsToRemeasure.insert(game.url.standardizedFileURL)
             }
-            return game
+            return true
         }
         appInternalAudits = appInternalAudits.compactMap { group in
-            let items: [AppInternalDataItem] = group.items.compactMap { item in
-                if removed.contains(item.url) { return nil }
+            let items = group.items.filter { item in
+                if removed.contains(item.url) { return false }
                 if removed.containsDescendant(of: item.url) {
-                    let fresh = MetadataHelper.measure(at: item.url, cache: nil).allocatedBytes
-                    return AppInternalDataItem(
-                        appName: item.appName, appBundlePath: item.appBundlePath, title: item.title,
-                        relativePath: item.relativePath, url: item.url, sizeBytes: fresh, ageDays: item.ageDays,
-                        safety: item.safety, explanation: item.explanation, kindLabel: item.kindLabel
-                    )
+                    parentsToRemeasure.insert(item.url.standardizedFileURL)
                 }
-                return item
+                return true
             }
             guard !items.isEmpty else { return nil }
             return AppInternalAuditGroup(appName: group.appName, appBundlePath: group.appBundlePath, rootPaths: group.rootPaths, items: items)
@@ -312,6 +304,67 @@ extension ScannerStore {
         diskMutationVersion += 1
         refreshTotals()
         refreshTrashSize()
+        persistCurrentScanSnapshot()
+
+        // Re-measure parent folders whose subfolders were deleted OFF the main thread to avoid UI stalls.
+        if !parentsToRemeasure.isEmpty {
+            let urls = Array(parentsToRemeasure)
+            let gen = scanGeneration
+            Task.detached(priority: .userInitiated) { [weak self] in
+                var freshSizes: [String: Int64] = [:]
+                for url in urls {
+                    freshSizes[url.standardizedFileURL.path] = MetadataHelper.measure(at: url, cache: nil).allocatedBytes
+                }
+                await self?.applyRecalculatedParentSizes(freshSizes, expectedGeneration: gen)
+            }
+        }
+    }
+
+    private func applyRecalculatedParentSizes(_ sizesByPath: [String: Int64], expectedGeneration: Int) {
+        guard expectedGeneration == scanGeneration, !sizesByPath.isEmpty else { return }
+
+        apps = apps.map { app in
+            var changed = false
+            let updatedFiles = app.relatedFiles.map { file -> RelatedFileItem in
+                guard let fresh = sizesByPath[file.url.standardizedFileURL.path], fresh != file.sizeBytes else {
+                    return file
+                }
+                changed = true
+                return RelatedFileItem(
+                    url: file.url, kind: file.kind, sizeBytes: fresh,
+                    isSelected: file.isSelected, isProtected: file.isProtected,
+                    provenance: file.provenance, riskCategory: file.riskCategory
+                )
+            }
+            return changed ? app.replacingFiles(updatedFiles) : app
+        }
+        hiddenHeavyItems = hiddenHeavyItems.map { item in
+            guard let fresh = sizesByPath[item.url.standardizedFileURL.path], fresh != item.sizeBytes else { return item }
+            return HiddenDataItem(
+                title: item.title, subtitle: item.subtitle, url: item.url, sizeBytes: fresh,
+                ageDays: item.ageDays, isDirectory: item.isDirectory, isHiddenDotfile: item.isHiddenDotfile,
+                category: item.category, verdictReason: item.verdictReason, tags: item.tags
+            )
+        }
+        localGames = localGames.map { game in
+            guard let fresh = sizesByPath[game.url.standardizedFileURL.path], fresh != game.sizeBytes else { return game }
+            return LocalGameItem(
+                name: game.name, source: game.source, url: game.url, sizeBytes: fresh,
+                ageDays: game.ageDays, isAppBundle: game.isAppBundle, relatedAppName: game.relatedAppName
+            )
+        }
+        appInternalAudits = appInternalAudits.map { group in
+            let updatedItems = group.items.map { item -> AppInternalDataItem in
+                guard let fresh = sizesByPath[item.url.standardizedFileURL.path], fresh != item.sizeBytes else { return item }
+                return AppInternalDataItem(
+                    appName: item.appName, appBundlePath: item.appBundlePath, title: item.title,
+                    relativePath: item.relativePath, url: item.url, sizeBytes: fresh, ageDays: item.ageDays,
+                    safety: item.safety, explanation: item.explanation, kindLabel: item.kindLabel
+                )
+            }
+            return AppInternalAuditGroup(appName: group.appName, appBundlePath: group.appBundlePath, rootPaths: group.rootPaths, items: updatedItems)
+        }
+        refreshTotals()
         persistCurrentScanSnapshot()
     }
 

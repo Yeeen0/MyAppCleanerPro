@@ -335,7 +335,7 @@ public enum TreemapAggregator {
 }
 
 /// Memoizes squarified treemap geometry by `(treeVersion, filterKey, width, height)`
-/// so 120Hz `onContinuousHover` never re-runs `squarify`.
+/// so 120Hz `onContinuousHover` never re-runs `squarify`. Thread-safe via `NSLock`.
 public final class TreemapLayoutMemo: @unchecked Sendable {
     public struct Key: Hashable, Sendable {
         public let version: Int
@@ -351,9 +351,16 @@ public final class TreemapLayoutMemo: @unchecked Sendable {
         }
     }
 
+    private let lock = NSLock()
     private var lastKey: Key?
     private var lastTiles: [MemoizedTreemapTile] = []
-    public private(set) var computeCount: Int = 0
+    private var _computeCount: Int = 0
+
+    public var computeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _computeCount
+    }
 
     public init() {}
 
@@ -365,16 +372,63 @@ public final class TreemapLayoutMemo: @unchecked Sendable {
         nodes: [DiskTreeNode]
     ) -> [MemoizedTreemapTile] {
         let key = Key(version: version, filterKey: filterKey, width: width, height: height)
+        lock.lock()
         if key == lastKey {
-            return lastTiles
+            let cached = lastTiles
+            lock.unlock()
+            return cached
         }
-        computeCount += 1
+        lock.unlock()
+
         let computed = TreemapAggregator.computeTiles(
             nodes: nodes,
             bounds: TreemapLayout.Rect(x: 0, y: 0, width: width, height: height)
         )
+        lock.lock()
+        _computeCount += 1
         lastKey = key
         lastTiles = computed
+        lock.unlock()
+        return computed
+    }
+}
+
+/// Thread-safe memoization for Sunburst segments by `(version, filterKey)` so hover never rebuilds rings.
+public final class SunburstLayoutMemo: @unchecked Sendable {
+    public struct Key: Hashable, Sendable {
+        public let version: Int
+        public let filterKey: String
+    }
+
+    private let lock = NSLock()
+    private var lastKey: Key?
+    private var lastSegments: [SunburstSegment] = []
+    private var _computeCount: Int = 0
+
+    public var computeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _computeCount
+    }
+
+    public init() {}
+
+    public func segments(version: Int, filterKey: String, nodes: [DiskTreeNode]) -> [SunburstSegment] {
+        let key = Key(version: version, filterKey: filterKey)
+        lock.lock()
+        if key == lastKey {
+            let cached = lastSegments
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let computed = SunburstLayout.buildSegments(nodes: nodes)
+        lock.lock()
+        _computeCount += 1
+        lastKey = key
+        lastSegments = computed
+        lock.unlock()
         return computed
     }
 }

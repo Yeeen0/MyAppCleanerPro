@@ -275,10 +275,10 @@ struct ParserTests {
     func diskBreadcrumbs() {
         let root = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/"))
         #expect(root.map(\.path) == ["/"])
-        let home = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/Users/enu"))
-        #expect(home.map(\.path) == ["/", "/Users", "/Users/enu"])
-        let deep = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/Users/enu/Games/Generals"))
-        #expect(deep.map(\.path) == ["/", "/Users", "/Users/enu", "/Users/enu/Games", "/Users/enu/Games/Generals"])
+        let home = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/Users/alice"))
+        #expect(home.map(\.path) == ["/", "/Users", "/Users/alice"])
+        let deep = DiskPathBreadcrumbs.urls(for: URL(fileURLWithPath: "/Users/alice/Games/Generals"))
+        #expect(deep.map(\.path) == ["/", "/Users", "/Users/alice", "/Users/alice/Games", "/Users/alice/Games/Generals"])
     }
 
     @Test("Treemap survives degenerate input")

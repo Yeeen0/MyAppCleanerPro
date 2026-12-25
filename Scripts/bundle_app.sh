@@ -348,14 +348,27 @@ for plist in "$CONTENTS/Info.plist" "$APPEX_CONTENTS/Info.plist"; do
     plutil -lint -s "$plist"
 done
 
-echo "▶ Подпись (строго изнутри наружу, БЕЗ --deep на внешнем бандле)..."
-codesign --force --sign - "$HELPERS_DIR/macguard-smc"
-codesign --force --sign - --entitlements "$ROOT_DIR/Sources/FinderSyncExt/FinderSync.entitlements" "$APPEX_BUNDLE"
-codesign --force --sign - "$APP_BUNDLE"
+SIGN_ID="${CODESIGN_IDENTITY:--}"
+echo "▶ Подпись (${SIGN_ID}, --options runtime, строго изнутри наружу, БЕЗ --deep на внешнем бандле)..."
+codesign --force --options runtime --sign "$SIGN_ID" "$HELPERS_DIR/macguard-smc"
+codesign --force --options runtime --sign "$SIGN_ID" --entitlements "$ROOT_DIR/Sources/FinderSyncExt/FinderSync.entitlements" "$APPEX_BUNDLE"
+codesign --force --options runtime --sign "$SIGN_ID" "$APP_BUNDLE"
 
 echo "✅ Готово: $APP_BUNDLE"
 
 codesign --verify --deep --strict "$APP_BUNDLE"
+for bin in "$HELPERS_DIR/macguard-smc" "$APPEX_BUNDLE" "$APP_BUNDLE"; do
+    cs_info="$(codesign -dv --verbose=4 "$bin" 2>&1)"
+    if [[ "$cs_info" != *"flags="*"runtime"* ]]; then
+        echo "❌ Hardened Runtime (--options runtime) не подтверждён для: $bin" >&2
+        exit 1
+    fi
+done
+appex_ent="$(codesign -d --entitlements :- "$APPEX_BUNDLE" 2>/dev/null || true)"
+if [[ "$appex_ent" != *"com.apple.security.app-sandbox"* ]]; then
+    echo "❌ Sandbox entitlements утеряны у AppCleanerFinderSync.appex" >&2
+    exit 1
+fi
 
 if [[ "${1:-}" == "--install" ]]; then
     TARGET="/Applications/AppCleaner Pro.app"
@@ -372,26 +385,34 @@ if [[ "${1:-}" == "--install" ]]; then
     sleep 1
     rm -rf "$TARGET"
     mv "$STAGED" "$TARGET"
-    "$LSREGISTER" -u "$APP_BUNDLE" 2>/dev/null || true
+    if ! "$LSREGISTER" -u "$APP_BUNDLE" >/dev/null 2>&1; then
+        echo "ℹ️  Предупреждение: lsregister -u для временного бандла вернул ненулевой код (некритично)." >&2
+    fi
     rm -rf "$APP_BUNDLE"
 
     echo "▶ Регистрация расширения Finder..."
-    # LaunchServices замечает замену приложения не сразу, поэтому pluginkit приходится повторять.
-    "$LSREGISTER" -f "$TARGET" || true
+    if ! ls_out="$("$LSREGISTER" -f "$TARGET" 2>&1)"; then
+        echo "⚠️  lsregister -f вернул ошибку: ${ls_out}" >&2
+    fi
     REGISTERED=0
+    LAST_PK_ERR=""
     for _ in 1 2 3 4 5 6; do
-        pluginkit -a "$TARGET/Contents/PlugIns/AppCleanerFinderSync.appex" 2>/dev/null || true
-        pluginkit -e use -i "$APPEX_ID" 2>/dev/null || true
-        if pluginkit -m -i "$APPEX_ID" 2>/dev/null | grep -q "$APPEX_ID"; then
+        if ! pk_add="$(pluginkit -a "$TARGET/Contents/PlugIns/AppCleanerFinderSync.appex" 2>&1)"; then
+            LAST_PK_ERR="$pk_add"
+        fi
+        if ! pk_use="$(pluginkit -e use -i "$APPEX_ID" 2>&1)"; then
+            LAST_PK_ERR="$pk_use"
+        fi
+        if pluginkit -m -p com.apple.FinderSync -i "$APPEX_ID" 2>/dev/null | grep -q "$APPEX_ID"; then
             REGISTERED=1
             break
         fi
         sleep 1
     done
     if [[ "$REGISTERED" == 1 ]]; then
-        echo "✅ Расширение Finder зарегистрировано"
+        echo "✅ Расширение Finder зарегистрировано и подтверждено pluginkit"
     else
-        echo "⚠️  macOS пока не видит расширение. Включите его в приложении: Настройки → «Включить кнопку в Finder»."
+        echo "⚠️  macOS пока не подтвердила расширение Finder (${LAST_PK_ERR:-нет записи в pluginkit}). Включите его в приложении: Настройки → «Включить кнопку в Finder»." >&2
     fi
     echo "✅ Установлено в ${TARGET}"
 fi

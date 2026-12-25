@@ -9,6 +9,8 @@ struct SunburstView: View {
     let totalBytes: Int64
     let canGoUp: Bool
     let nodes: [DiskTreeNode]
+    let treeVersion: Int
+    let filterKey: String
     let isInBasket: (DiskTreeNode) -> Bool
     let onGoUp: () -> Void
     let onOpen: (DiskTreeNode) -> Void
@@ -17,9 +19,10 @@ struct SunburstView: View {
     @Binding var hoveredID: String?
 
     @State private var isHoveringCenter: Bool = false
+    @State private var memo = SunburstLayoutMemo()
 
     private var segments: [SunburstSegment] {
-        SunburstLayout.buildSegments(nodes: nodes)
+        memo.segments(version: treeVersion, filterKey: filterKey, nodes: nodes)
     }
 
     private var hoveredSegment: SunburstSegment? {

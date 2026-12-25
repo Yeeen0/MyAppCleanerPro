@@ -80,11 +80,11 @@ struct AppCleanerProApp: App {
                     .keyboardShortcut("1", modifiers: .command)
                 Button("Приложения") { store.selectedDestination = .apps }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("Скрытые данные") { store.selectedDestination = .hiddenAndSteam }
+                Button("Файлы и мусор") { store.selectedDestination = .deepFiles(.installers) }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("Карта диска") { store.selectedDestination = .diskExplorer }
+                Button("Игры и скрытое") { store.selectedDestination = .hiddenAndSteam }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("Память (RAM)") { store.selectedDestination = .memory }
+                Button("Карта диска") { store.selectedDestination = .diskExplorer }
                     .keyboardShortcut("5", modifiers: .command)
                 Button("Абсолютный удалильщик") { store.selectedDestination = .absoluteDeleter }
                     .keyboardShortcut("6", modifiers: .command)
@@ -92,8 +92,9 @@ struct AppCleanerProApp: App {
                     .keyboardShortcut("7", modifiers: .command)
                 Button("Снимки и iCloud") { store.selectedDestination = .freeSpace }
                     .keyboardShortcut("8", modifiers: .command)
-                Button("Кто запускается сам") { store.selectedDestination = .startupAudit }
+                Button("Память и обслуживание") { store.selectedDestination = .memory }
                     .keyboardShortcut("9", modifiers: .command)
+                Button("Автозапуск") { store.selectedDestination = .startupAudit }
                 Button("Батарея и лимит") { store.selectedDestination = .battery }
                     .keyboardShortcut("0", modifiers: .command)
             }

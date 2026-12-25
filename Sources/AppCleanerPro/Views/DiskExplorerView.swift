@@ -173,6 +173,8 @@ struct DiskExplorerView: View {
                                 totalBytes: visibleTotalBytes,
                                 canGoUp: !isAtRoot,
                                 nodes: visible,
+                                treeVersion: treeVersion,
+                                filterKey: trimmedSearch,
                                 isInBasket: { store.isInBasket($0.url) },
                                 onGoUp: { goUp() },
                                 onOpen: { openNode($0) },

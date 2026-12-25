@@ -9,6 +9,7 @@ struct AbsoluteDeleterView: View {
     @State private var isDropTargeted: Bool = false
     @State private var appSearch: String = ""
     @State private var pendingPermanentPlan: DeletionPlan?
+    @State private var pendingPurgeBatch: QuarantineBatchRecord?
 
     private var totalBytes: Int64 {
         store.absoluteQueue.reduce(0) { $0 + $1.sizeBytes }
@@ -40,6 +41,9 @@ struct AbsoluteDeleterView: View {
                     }
 
                     queueCard
+                    if !store.quarantineBatches.isEmpty {
+                        quarantineCard
+                    }
                     quickAddAppsCard
                 }
                 .padding(20)
@@ -61,6 +65,23 @@ struct AbsoluteDeleterView: View {
         } message: {
             if let plan = pendingPermanentPlan {
                 Text("Выбрано \(RUFormat.items(plan.items.count)) (\(RUFormat.bytes(plan.totalBytes))). Запущенные программы будут закрыты, а файлы удалены навсегда минуя Корзину. Восстановить их через ⌘Z будет невозможно.")
+            }
+        }
+        .alert("Очистить пакет из системного карантина навсегда?", isPresented: Binding(
+            get: { pendingPurgeBatch != nil },
+            set: { if !$0 { pendingPurgeBatch = nil } }
+        )) {
+            Button("Отмена", role: .cancel) { pendingPurgeBatch = nil }
+            if let batch = pendingPurgeBatch {
+                Button("Удалить навсегда (\(RUFormat.bytes(batch.totalActiveBytes)))", role: .destructive) {
+                    let id = batch.id
+                    pendingPurgeBatch = nil
+                    store.purgeQuarantineBatch(id)
+                }
+            }
+        } message: {
+            if let batch = pendingPurgeBatch {
+                Text("Пакет «\(batch.summary)» (\(RUFormat.items(batch.activeItems.count)), \(RUFormat.bytes(batch.totalActiveBytes))) будет безвозвратно удалён из приватного root-карантина. Восстановить его через ⌘Z будет нельзя.")
             }
         }
     }
@@ -169,6 +190,51 @@ struct AbsoluteDeleterView: View {
                 }
             }
         }
+    }
+
+    private var quarantineCard: some View {
+        CardSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Системный карантин root (\(store.quarantineBatches.count))", systemImage: "lock.rectangle.stack.fill")
+                        .font(.headline)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Text("Автоочистка выключена")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Привилегированные файлы хранятся в приватном root-карантине с исходными правами. Вы можете вернуть их через ⌘Z или очистить навсегда вручную.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                ForEach(store.quarantineBatches) { batch in
+                    quarantineRow(batch)
+                }
+            }
+        }
+    }
+
+    private func quarantineRow(_ batch: QuarantineBatchRecord) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "archivebox.fill").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(batch.summary).font(.subheadline.weight(.medium)).lineLimit(1)
+                Text("\(RUFormat.shortDate(batch.createdAt)) · \(RUFormat.items(batch.activeItems.count)) · \(RUFormat.bytes(batch.totalActiveBytes))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(role: .destructive) {
+                pendingPurgeBatch = batch
+            } label: {
+                Label("Очистить навсегда", systemImage: "flame.fill")
+            }
+            .controlSize(.small)
+            .disabled(store.isDeleting)
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var quickAddAppsCard: some View {

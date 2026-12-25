@@ -1,0 +1,33 @@
+name: Feature Request
+description: Suggest an improvement or new capability for AppCleaner Pro
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the workflow or frustration this feature addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working safely on macOS.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - App Uninstaller & SmartDelete
+        - Disk Map (Treemap / Sunburst)
+        - Hidden Data & Games
+        - AppleSMC Battery Limiter
+        - Privacy & Security
+        - UI / UX
+        - Other
+    validations:
+      required: true

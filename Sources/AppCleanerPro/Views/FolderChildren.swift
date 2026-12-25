@@ -43,8 +43,7 @@ final class FolderChildrenModel {
     }
 
     func pruneMissing(in url: URL) {
-        let fm = FileManager.default
-        cache[url.path]?.removeAll { !fm.fileExists(atPath: $0.url.path) }
+        cache[url.path]?.removeAll { !MetadataHelper.entryExists(atPath: $0.url.path) }
     }
 
     func reset() {

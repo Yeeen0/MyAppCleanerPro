@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug in AppCleaner Pro (with optional privacy-safe diagnostic report)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug!
+        **Privacy reminder:** GitHub Issues are public. Use **Settings → Privacy Center → Предпросмотр отчёта** inside AppCleaner Pro to generate an allowlist-only diagnostic report (zero usernames, file paths, serial numbers, or app lists).
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open section ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Privacy-Safe Diagnostic Report (optional)
+      description: Paste the Markdown output from Settings → Privacy Center (contains NO paths, usernames, serials, or installed apps).
+      render: markdown
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: Privacy check
+      options:
+        - label: I verified that my report does not include personal file paths, usernames, or private data.
+          required: true
