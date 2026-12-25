@@ -2,8 +2,21 @@ import Foundation
 import SharedCore
 
 extension ScannerStore {
+    public var historyTotals: CleanupHistoryTotals {
+        CleanupHistoryTotals.summarize(history)
+    }
+
+    /// Reclaimed permanently (plus legacy pre-v3.2 records). Never double-counts Trash + Empty Trash.
     public var totalFreedAllTime: Int64 {
-        history.reduce(0) { $0 + $1.freedBytes }
+        historyTotals.permanentlyFreedBytes + historyTotals.legacyBytes
+    }
+
+    public var totalMovedToTrashAllTime: Int64 {
+        historyTotals.movedToTrashBytes
+    }
+
+    public var totalMeasuredVolumeFreedAllTime: Int64 {
+        historyTotals.measuredVolumeDeltaBytes
     }
 
     public func categoryCount(_ category: SafetyCategory) -> Int { summary.categories[category]?.count ?? 0 }

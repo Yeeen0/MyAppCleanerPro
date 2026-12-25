@@ -7,8 +7,8 @@ struct AppDetailSheet: View {
     let services: OnDemandServices
     @Environment(\.dismiss) private var dismiss
 
-    @State private var showConfirmShred: Bool = false
-    @State private var showConfirmReset: Bool = false
+    @State private var pendingPermanentPlan: DeletionPlan?
+    @State private var pendingResetPlan: DeletionPlan?
     @State private var folders = FolderChildrenModel()
     @State private var intelBytes: Int64 = 0
 
@@ -18,6 +18,14 @@ struct AppDetailSheet: View {
 
     private var selectedBytes: Int64 {
         selectedFiles.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    private var selectedProjectFiles: [RelatedFileItem] {
+        selectedFiles.filter { $0.riskCategory.isUserProjectOrLibrary }
+    }
+
+    private var selectedResetFiles: [RelatedFileItem] {
+        selectedFiles.filter { $0.kind != .appBundle }
     }
 
     private var selectedUserDataFiles: [RelatedFileItem] {
@@ -125,6 +133,33 @@ struct AppDetailSheet: View {
                 .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             }
 
+            if app.hasLiveSiblingCopy {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.on.doc.fill").foregroundStyle(.orange)
+                    Text("На Mac найдена ещё одна копия этого приложения с тем же bundle ID. Общие файлы и настройки сняты с автовыбора, чтобы не повредить установленную копию.")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if !selectedProjectFiles.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Внимание: отмечены пользовательские проекты / медиатеки (\(RUFormat.items(selectedProjectFiles.count)))")
+                            .font(.caption.weight(.bold))
+                        Text(selectedProjectFiles.map { $0.url.lastPathComponent }.joined(separator: ", "))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if app.isAlreadyInTrash {
                 HStack(spacing: 8) {
                     Image(systemName: "trash.slash.circle.fill").foregroundStyle(.red)
@@ -213,9 +248,28 @@ struct AppDetailSheet: View {
                                     FileIconView(path: file.url.path, size: 22)
 
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text(file.url.lastPathComponent)
-                                            .font(.subheadline.weight(.medium))
-                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(file.url.lastPathComponent)
+                                                .font(.subheadline.weight(.medium))
+                                                .lineLimit(1)
+                                            if file.provenance.isHeuristic {
+                                                Text("Догадка по имени")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1.5)
+                                                    .foregroundStyle(.orange)
+                                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                                                    .help(file.provenance.detail)
+                                            }
+                                            if file.riskCategory.isUserProjectOrLibrary {
+                                                Text("Проекты / медиатека")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1.5)
+                                                    .foregroundStyle(.purple)
+                                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                            }
+                                        }
                                         Text("\(file.kind.rawValue) · \(file.url.path)")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
@@ -271,15 +325,17 @@ struct AppDetailSheet: View {
                         dismiss()
                     }
                 }
-                if !app.isHardProtected && !app.isAlreadyInTrash && app.relatedFiles.count > 1 {
+                if !app.isHardProtected && !app.isAlreadyInTrash && !selectedResetFiles.isEmpty {
                     Button("Сбросить") {
-                        showConfirmReset = true
+                        let plan = DeletionPlan.forAppReset(app)
+                        if !plan.isEmpty { pendingResetPlan = plan }
                     }
-                    .help("Оставить само приложение, но удалить его данные, настройки и кэш (сброс до заводского состояния)")
+                    .help("Оставить само приложение, но переместить отмеченные данные, настройки и кэш в Корзину (неотмеченные медиатеки не затрагиваются)")
                 }
                 if !app.isHardProtected {
                     Button {
-                        showConfirmShred = true
+                        let plan = DeletionPlan.forAppSelectedFiles(app, mode: .permanentDelete)
+                        if !plan.isEmpty { pendingPermanentPlan = plan }
                     } label: {
                         Label("Навсегда", systemImage: "flame.fill")
                     }
@@ -289,7 +345,11 @@ struct AppDetailSheet: View {
                 Button("Закрыть") { dismiss() }
                 if !app.isHardProtected {
                     Button(role: .destructive) {
-                        store.deleteSelectedFilesOfApp(app, permanent: false)
+                        let plan = DeletionPlan.forAppSelectedFiles(app, mode: .trash)
+                        guard !plan.isEmpty else { return }
+                        store.inspectedApp = nil
+                        store.smartDeleteApp = nil
+                        store.execute(plan)
                         dismiss()
                     } label: {
                         Label(
@@ -331,23 +391,43 @@ struct AppDetailSheet: View {
             }
             app = next
         }
-        .alert("Сбросить «\(app.name)» до заводских?", isPresented: $showConfirmReset) {
-            Button("Отмена", role: .cancel) {}
-            Button("Сбросить данные", role: .destructive) {
-                store.resetApp(app)
-                dismiss()
+        .alert("Сбросить «\(app.name)» до заводских?", isPresented: Binding(
+            get: { pendingResetPlan != nil },
+            set: { if !$0 { pendingResetPlan = nil } }
+        )) {
+            Button("Отмена", role: .cancel) { pendingResetPlan = nil }
+            if let plan = pendingResetPlan {
+                Button("Сбросить (\(RUFormat.bytes(plan.totalBytes)))", role: .destructive) {
+                    pendingResetPlan = nil
+                    store.inspectedApp = nil
+                    store.execute(plan)
+                    dismiss()
+                }
             }
         } message: {
-            Text("Само приложение \(app.url.lastPathComponent) останется на месте, а все его данные, настройки и кэши будут перемещены в Корзину (можно отменить через ⌘Z).")
+            if let plan = pendingResetPlan {
+                let extraWarning = plan.hasUserProjects ? " Внимание: в выбор попали пользовательские проекты/медиатеки!" : ""
+                Text("Само приложение \(app.url.lastPathComponent) останется на месте, а отмеченные данные (\(RUFormat.items(plan.items.count)), \(RUFormat.bytes(plan.totalBytes))) будут перемещены в Корзину (можно отменить через ⌘Z).\(extraWarning)")
+            }
         }
-        .alert("Уничтожить «\(app.name)» навсегда?", isPresented: $showConfirmShred) {
-            Button("Отмена", role: .cancel) {}
-            Button("Уничтожить (\(RUFormat.bytes(selectedBytes)))", role: .destructive) {
-                store.deleteSelectedFilesOfApp(app, permanent: true)
-                dismiss()
+        .alert("Удалить «\(app.name)» навсегда (минуя Корзину)?", isPresented: Binding(
+            get: { pendingPermanentPlan != nil },
+            set: { if !$0 { pendingPermanentPlan = nil } }
+        )) {
+            Button("Отмена", role: .cancel) { pendingPermanentPlan = nil }
+            if let plan = pendingPermanentPlan {
+                Button("Удалить навсегда (\(RUFormat.bytes(plan.totalBytes)))", role: .destructive) {
+                    pendingPermanentPlan = nil
+                    store.inspectedApp = nil
+                    store.smartDeleteApp = nil
+                    store.execute(plan)
+                    dismiss()
+                }
             }
         } message: {
-            Text("Приложение будет закрыто, все замки сняты, и \(RUFormat.items(selectedFiles.count)) (\(RUFormat.bytes(selectedBytes))) будут удалены без Корзины с правами администратора.")
+            if let plan = pendingPermanentPlan {
+                Text("Приложение будет закрыто, а \(RUFormat.items(plan.items.count)) (\(RUFormat.bytes(plan.totalBytes))) будут удалены навсегда минуя Корзину (отменить через ⌘Z нельзя).")
+            }
         }
     }
 

@@ -109,14 +109,23 @@ extension ScannerStore {
             )
             let updatedFiles = old.relatedFiles.map { f in
                 let fp = verdict.isHardProtected || VerdictEngine.isHardCriticalPath(f.url.path)
-                return RelatedFileItem(url: f.url, kind: f.kind, sizeBytes: f.sizeBytes, isSelected: fp ? false : f.isSelected, isProtected: fp)
+                return RelatedFileItem(
+                    url: f.url,
+                    kind: f.kind,
+                    sizeBytes: f.sizeBytes,
+                    isSelected: fp ? false : f.isSelected,
+                    isProtected: fp,
+                    provenance: f.provenance,
+                    riskCategory: f.riskCategory
+                )
             }
             apps[idx] = InstalledAppItem(
                 name: old.name, bundleID: old.bundleID, version: old.version, url: old.url,
                 architecture: old.architecture, isSystemApp: old.isSystemApp, isRunning: old.isRunning,
                 isProtected: verdict.isProtected, isHardProtected: verdict.isHardProtected,
                 isInDownloads: old.isInDownloads, isUserLocked: userLocked,
-                isAlreadyInTrash: old.isAlreadyInTrash, appBundleBytes: old.appBundleBytes,
+                isAlreadyInTrash: old.isAlreadyInTrash, hasLiveSiblingCopy: old.hasLiveSiblingCopy,
+                appBundleBytes: old.appBundleBytes,
                 supportDataBytes: old.supportDataBytes, cacheBytes: old.cacheBytes,
                 totalBytes: old.totalBytes, lastUsedDate: old.lastUsedDate, dateAdded: old.dateAdded,
                 useCount: old.useCount, unusedDays: old.unusedDays, ageDays: old.ageDays,

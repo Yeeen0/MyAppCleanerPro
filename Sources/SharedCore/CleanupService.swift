@@ -251,6 +251,30 @@ public enum CleanupService {
         let message: String
     }
 
+    /// Read-only diagnosis for a protected sandbox container during Trash mode:
+    /// NEVER calls `removeItem` on any child.
+    private static func diagnoseProtectedSandboxContainer(at url: URL, originalSize: Int64) -> SandboxFallbackResult {
+        let measured = MetadataHelper.fastDirectorySizeIncludingHidden(at: url)
+        let remaining = measured > 0 ? measured : originalSize
+
+        if !hasFullDiskAccess() {
+            return SandboxFallbackResult(
+                freedBytes: 0,
+                remainingBytes: remaining,
+                needsFDA: true,
+                isBenignStub: false,
+                message: "Защита песочницы macOS (Containers) — выдайте AppCleaner Pro «Доступ к диску» (Full Disk Access) в Настройках macOS."
+            )
+        }
+        return SandboxFallbackResult(
+            freedBytes: 0,
+            remainingBytes: remaining,
+            needsFDA: false,
+            isBenignStub: false,
+            message: "Контейнер защищён TCC / containermanagerd и пропущен в режиме Корзины (безвозвратное удаление запрещено в режиме Корзины)."
+        )
+    }
+
     private static func handleProtectedSandboxContainer(at url: URL, originalSize: Int64) -> SandboxFallbackResult {
         let fm = FileManager.default
         var freed: Int64 = 0
@@ -321,7 +345,7 @@ public enum CleanupService {
         isCancelled: (() -> Bool)? = nil
     ) -> TrashOutcome {
         var records: [TrashedFileRecord] = []
-        let outcome = removeItems(items, quitRunning: quitRunning, isCancelled: isCancelled) { item in
+        let outcome = removeItems(items, isPermanent: false, quitRunning: quitRunning, isCancelled: isCancelled) { item in
             var resulting: NSURL?
             try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
             if let trashedURL = resulting as URL? {
@@ -333,7 +357,9 @@ public enum CleanupService {
             appendHistory(CleanupHistoryEntry(
                 itemCount: outcome.movedURLs.count,
                 freedBytes: outcome.freedBytes,
-                summary: summaryTitle
+                summary: summaryTitle,
+                actionKind: .movedToTrash,
+                volumeDeltaBytes: nil
             ))
         }
         if playSound && !outcome.movedURLs.isEmpty && outcome.needsElevation.isEmpty {
@@ -349,7 +375,7 @@ public enum CleanupService {
         quitRunning: Bool = true,
         isCancelled: (() -> Bool)? = nil
     ) -> TrashOutcome {
-        removeItems(items, quitRunning: quitRunning, isCancelled: isCancelled) { item in
+        removeItems(items, isPermanent: true, quitRunning: quitRunning, isCancelled: isCancelled) { item in
             try FileManager.default.removeItem(at: item.url)
         }
     }
@@ -357,6 +383,7 @@ public enum CleanupService {
     /// Shared pipeline of both deletion modes: safety checks first, then `remove`, then the TCC and root fallbacks.
     private static func removeItems(
         _ rawItems: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
+        isPermanent: Bool,
         quitRunning: Bool,
         isCancelled: (() -> Bool)?,
         remove: ((url: URL, sizeBytes: Int64, isProtected: Bool)) throws -> Void
@@ -392,12 +419,12 @@ public enum CleanupService {
             guard MetadataHelper.entryExists(atPath: stdPath) else { continue }
 
             let isContainer = isManagedSandboxContainer(item.url)
-            if isContainer {
-                releaseExtensionHoldIfNeeded(for: item.url)
-            }
 
             do {
                 try remove(item)
+                if isContainer {
+                    releaseExtensionHoldIfNeeded(for: item.url)
+                }
                 removed.append(item.url)
                 freed += item.sizeBytes
                 DirectorySizeCache.shared.invalidate(path: stdPath)
@@ -410,7 +437,10 @@ public enum CleanupService {
                     needsElevation.append((item.url, item.sizeBytes))
                     continue
                 }
-                let fallback = handleProtectedSandboxContainer(at: item.url, originalSize: item.sizeBytes)
+                // Trash mode NEVER calls permanent removeItem; only permanent mode may clear inner cache/tmp.
+                let fallback = isPermanent
+                    ? handleProtectedSandboxContainer(at: item.url, originalSize: item.sizeBytes)
+                    : diagnoseProtectedSandboxContainer(at: item.url, originalSize: item.sizeBytes)
                 freed += fallback.freedBytes
                 if fallback.needsFDA {
                     needsFDA = true

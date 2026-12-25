@@ -15,7 +15,7 @@ struct DeepFilesView: View {
 
     @State private var searchText: String = ""
     @State private var sortOption: ClutterSortOption = .sizeDesc
-    @State private var showConfirmDelete: Bool = false
+    @State private var pendingTrashPlan: DeletionPlan?
     @State private var folders = FolderChildrenModel()
 
     /// Bound directly to `store.selectedDestination` so sidebar and segmented picker NEVER desync!
@@ -141,14 +141,21 @@ struct DeepFilesView: View {
                 bottomActionBar(items: items, selected: selected, bytes: selectedBytes)
             }
         }
-        .alert("Переместить выбранное в Корзину?", isPresented: $showConfirmDelete) {
-            Button("Отмена", role: .cancel) {}
-            Button("В Корзину (\(RUFormat.bytes(selectedBytes)))", role: .destructive) {
-                let title = fixedCategory?.title ?? activeSection.fullTitle
-                store.trashClutterItems(selected, title: "Очистка: \(title)")
+        .alert("Переместить выбранное в Корзину?", isPresented: Binding(
+            get: { pendingTrashPlan != nil },
+            set: { if !$0 { pendingTrashPlan = nil } }
+        )) {
+            Button("Отмена", role: .cancel) { pendingTrashPlan = nil }
+            if let plan = pendingTrashPlan {
+                Button("В Корзину (\(RUFormat.bytes(plan.totalBytes)))", role: .destructive) {
+                    pendingTrashPlan = nil
+                    store.execute(plan)
+                }
             }
         } message: {
-            Text("Выбрано \(RUFormat.items(selected.count)) общим объёмом \(RUFormat.bytes(selectedBytes)). Файлы попадут в Корзину macOS — их можно восстановить через ⌘Z.")
+            if let plan = pendingTrashPlan {
+                Text("Выбрано \(RUFormat.items(plan.items.count)) общим объёмом \(RUFormat.bytes(plan.totalBytes)). Файлы попадут в Корзину macOS — их можно восстановить через ⌘Z.")
+            }
         }
     }
 
@@ -240,7 +247,16 @@ struct DeepFilesView: View {
                     .font(.subheadline.weight(.semibold))
 
                 Button(role: .destructive) {
-                    showConfirmDelete = true
+                    let check = DuplicateGroupReconciler.splitBySurvivingCopy(
+                        deleting: selected,
+                        all: store.clutter
+                    )
+                    if !check.refused.isEmpty {
+                        store.lastTrashError = "Оставлено \(RUFormat.files(check.refused.count)): вторая копия с тех пор удалена или изменилась, и на диске больше нет такого же файла. Запустите новое сканирование."
+                    }
+                    let title = fixedCategory?.title ?? activeSection.fullTitle
+                    let plan = DeletionPlan.forClutterItems(check.allowed, summary: "Очистка: \(title)", mode: .trash)
+                    if !plan.isEmpty { pendingTrashPlan = plan }
                 } label: {
                     Label("Переместить в Корзину", systemImage: "trash.fill")
                 }

@@ -15,7 +15,20 @@ struct DiskExplorerView: View {
     @State private var folderCache: [String: [FolderChildItem]] = [:]
     /// Identifies the newest request: a slow answer for a folder the user has already left is ignored.
     @State private var activeLoad: CancelFlag?
-    @State private var showBasketConfirm: Bool = false
+    @State private var pendingBasketSnapshot: BasketSnapshot?
+
+    private struct BasketSnapshot: Identifiable {
+        let id = UUID()
+        let trashPlan: DeletionPlan?
+        let permanentTrashItemsPlan: DeletionPlan?
+
+        var allPlans: [DeletionPlan] {
+            [trashPlan, permanentTrashItemsPlan].compactMap { $0 }
+        }
+        var totalBytes: Int64 {
+            (trashPlan?.totalBytes ?? 0) + (permanentTrashItemsPlan?.totalBytes ?? 0)
+        }
+    }
 
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private var trashPrefix: String {
@@ -28,6 +41,10 @@ struct DiskExplorerView: View {
 
     private var basketContainsTrashItems: Bool {
         store.basket.contains { isInsideTrash($0.url) }
+    }
+
+    private var basketContainsNormalItems: Bool {
+        store.basket.contains { !isInsideTrash($0.url) }
     }
 
     private var displayedChildren: [FolderChildItem] {
@@ -101,30 +118,14 @@ struct DiskExplorerView: View {
                 load(currentURL, pushHistory: false, forceRefresh: true, quietly: true)
             }
         }
-        .alert(
-            basketContainsTrashItems ? "Удалить собранное навсегда?" : "Переместить собранное в Корзину?",
-            isPresented: $showBasketConfirm
-        ) {
-            Button("Отмена", role: .cancel) {}
-            if basketContainsTrashItems {
-                Button("Удалить навсегда (\(RUFormat.bytes(store.basketBytes)))", role: .destructive) {
-                    store.deleteSubpaths(
-                        store.basket.map { ($0.url, $0.sizeBytes) },
-                        summary: "Корзина сбора: удаление навсегда",
-                        permanent: true
-                    )
-                }
-            } else {
-                Button("В Корзину (\(RUFormat.bytes(store.basketBytes)))", role: .destructive) {
-                    store.trashBasket()
-                }
+        .sheet(item: $pendingBasketSnapshot) { snapshot in
+            BasketConfirmSheet(
+                trashPlan: snapshot.trashPlan,
+                permanentPlan: snapshot.permanentTrashItemsPlan
+            ) {
+                pendingBasketSnapshot = nil
+                store.executePlans(snapshot.allPlans)
             }
-        } message: {
-            Text(
-                basketContainsTrashItems
-                    ? "\(RUFormat.items(store.basket.count)) общим объёмом \(RUFormat.bytes(store.basketBytes)). В списке есть файлы из ~/.Trash — они будут удалены безвозвратно."
-                    : "\(RUFormat.items(store.basket.count)) общим объёмом \(RUFormat.bytes(store.basketBytes)). Отменить можно через ⌘Z."
-            )
         }
     }
 
@@ -326,7 +327,12 @@ struct DiskExplorerView: View {
     // MARK: - Basket
 
     private var basketBar: some View {
-        let permanent = basketContainsTrashItems
+        let onlyTrash = basketContainsTrashItems && !basketContainsNormalItems
+        let isMixed = basketContainsTrashItems && basketContainsNormalItems
+        let actionLabel = onlyTrash
+            ? "Удалить навсегда"
+            : (isMixed ? "Выполнить раздельно" : "В Корзину")
+        let actionIcon = onlyTrash ? "flame.fill" : "trash.fill"
         return VStack(spacing: 0) {
             Divider()
             HStack(spacing: 12) {
@@ -350,9 +356,18 @@ struct DiskExplorerView: View {
                 .frame(width: 100)
                 Button("Очистить") { store.basket.removeAll() }
                 Button(role: .destructive) {
-                    showBasketConfirm = true
+                    let split = DeletionPlan.splitBasketByTrash(
+                        store.basket.map { (url: $0.url, title: $0.title, kindLabel: $0.kindLabel, sizeBytes: $0.sizeBytes) },
+                        trashDirectory: home.appendingPathComponent(".Trash")
+                    )
+                    if split.trashPlan != nil || split.permanentTrashItemsPlan != nil {
+                        pendingBasketSnapshot = BasketSnapshot(
+                            trashPlan: split.trashPlan,
+                            permanentTrashItemsPlan: split.permanentTrashItemsPlan
+                        )
+                    }
                 } label: {
-                    Label(permanent ? "Удалить навсегда" : "В Корзину", systemImage: permanent ? "flame.fill" : "trash.fill")
+                    Label(actionLabel, systemImage: actionIcon)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -570,5 +585,85 @@ private struct DiskRow: View {
                 }
             }
         }
+    }
+}
+
+private struct BasketConfirmSheet: View {
+    let trashPlan: DeletionPlan?
+    let permanentPlan: DeletionPlan?
+    let onConfirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: permanentPlan != nil ? "exclamationmark.triangle.fill" : "trash.fill")
+                    .font(.title2)
+                    .foregroundStyle(permanentPlan != nil ? .orange : .red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(permanentPlan != nil && trashPlan != nil
+                         ? "Раздельное удаление корзины сбора"
+                         : (permanentPlan != nil ? "Удалить объекты из ~/.Trash навсегда?" : "Переместить собранное в Корзину?"))
+                        .font(.title3.weight(.bold))
+                    Text("Обычные файлы и объекты внутри ~/.Trash никогда не объединяются в одно безвозвратное удаление.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            List {
+                if let trashPlan {
+                    Section("В Корзину macOS — можно вернуть через ⌘Z (\(RUFormat.items(trashPlan.items.count)), \(RUFormat.bytes(trashPlan.totalBytes)))") {
+                        ForEach(trashPlan.items) { item in
+                            HStack(spacing: 10) {
+                                FileIconView(path: item.url.path, size: 22)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                                    Text(item.url.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Text(RUFormat.bytes(item.sizeBytes)).font(.caption.weight(.semibold).monospacedDigit())
+                            }
+                        }
+                    }
+                }
+                if let permanentPlan {
+                    Section("Удалить навсегда из ~/.Trash — необратимо (\(RUFormat.items(permanentPlan.items.count)), \(RUFormat.bytes(permanentPlan.totalBytes)))") {
+                        ForEach(permanentPlan.items) { item in
+                            HStack(spacing: 10) {
+                                FileIconView(path: item.url.path, size: 22)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                                    Text(item.url.path).font(.caption2).foregroundStyle(.red.opacity(0.8)).lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Text(RUFormat.bytes(item.sizeBytes)).font(.caption.weight(.semibold).monospacedDigit())
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(minHeight: 200, maxHeight: 360)
+
+            HStack {
+                Button("Отмена") { dismiss() }
+                Spacer()
+                Button(role: .destructive) {
+                    onConfirm()
+                    dismiss()
+                } label: {
+                    let total = (trashPlan?.totalBytes ?? 0) + (permanentPlan?.totalBytes ?? 0)
+                    let label = permanentPlan != nil && trashPlan != nil
+                        ? "Выполнить оба действия (\(RUFormat.bytes(total)))"
+                        : (permanentPlan != nil ? "Удалить навсегда (\(RUFormat.bytes(total)))" : "В Корзину (\(RUFormat.bytes(total)))")
+                    Label(label, systemImage: permanentPlan != nil && trashPlan == nil ? "flame.fill" : "trash.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+        }
+        .padding(20)
+        .frame(width: 620)
     }
 }

@@ -28,13 +28,22 @@ public struct DeletionJob: Sendable {
     public let quitRunning: Bool
     public let summary: String
     public let helperPath: String?
+    public let plan: DeletionPlan?
 
-    public init(targets: [Target], permanent: Bool, quitRunning: Bool, summary: String, helperPath: String?) {
+    public init(
+        targets: [Target],
+        permanent: Bool,
+        quitRunning: Bool,
+        summary: String,
+        helperPath: String?,
+        plan: DeletionPlan? = nil
+    ) {
         self.targets = targets
         self.permanent = permanent
         self.quitRunning = quitRunning
         self.summary = summary
         self.helperPath = helperPath
+        self.plan = plan
     }
 }
 
@@ -45,6 +54,8 @@ public struct DeletionReport: Sendable {
     public fileprivate(set) var stubCount = 0
     public fileprivate(set) var stubBytes: Int64 = 0
     public fileprivate(set) var freedBytes: Int64 = 0
+    /// Measured increase in available volume space for permanent deletions.
+    public fileprivate(set) var volumeDeltaBytes: Int64? = nil
     public fileprivate(set) var needsFDA = false
     public fileprivate(set) var wasCancelled = false
 }
@@ -59,6 +70,7 @@ public enum DeletionRunner {
         onProgress: @escaping @Sendable (PrivilegedDeleteProgress) -> Void
     ) -> DeletionReport {
         var report = DeletionReport()
+        let freeBefore: Int64 = job.permanent ? DiskOverview.readCurrentVolume().freeBytes : 0
         let local = job.permanent
             ? CleanupService.shredLocally(items: job.targets, quitRunning: job.quitRunning, isCancelled: isCancelled)
             : CleanupService.moveToTrash(
@@ -85,8 +97,14 @@ public enum DeletionRunner {
         report.wasCancelled = isCancelled()
 
         if !report.removedPaths.isEmpty {
+            let delta: Int64? = job.permanent ? max(0, DiskOverview.readCurrentVolume().freeBytes - freeBefore) : nil
+            report.volumeDeltaBytes = delta
             CleanupService.appendHistory(CleanupHistoryEntry(
-                itemCount: report.removedPaths.count, freedBytes: report.freedBytes, summary: job.summary
+                itemCount: report.removedPaths.count,
+                freedBytes: report.freedBytes,
+                summary: job.summary,
+                actionKind: job.permanent ? .permanentlyDeleted : .movedToTrash,
+                volumeDeltaBytes: delta
             ))
         }
         return report

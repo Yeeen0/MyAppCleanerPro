@@ -8,7 +8,7 @@ struct AbsoluteDeleterView: View {
 
     @State private var isDropTargeted: Bool = false
     @State private var appSearch: String = ""
-    @State private var showConfirmShred: Bool = false
+    @State private var pendingPermanentPlan: DeletionPlan?
 
     private var totalBytes: Int64 {
         store.absoluteQueue.reduce(0) { $0 + $1.sizeBytes }
@@ -47,13 +47,21 @@ struct AbsoluteDeleterView: View {
 
             bottomBar
         }
-        .alert("Уничтожить файлы навсегда?", isPresented: $showConfirmShred) {
-            Button("Отмена", role: .cancel) {}
-            Button("Уничтожить навсегда (\(RUFormat.bytes(totalBytes)))", role: .destructive) {
-                store.executeAbsoluteQueue(permanent: true)
+        .alert("Удалить файлы навсегда (минуя Корзину)?", isPresented: Binding(
+            get: { pendingPermanentPlan != nil },
+            set: { if !$0 { pendingPermanentPlan = nil } }
+        )) {
+            Button("Отмена", role: .cancel) { pendingPermanentPlan = nil }
+            if let plan = pendingPermanentPlan {
+                Button("Удалить навсегда (\(RUFormat.bytes(plan.totalBytes)))", role: .destructive) {
+                    pendingPermanentPlan = nil
+                    store.execute(plan)
+                }
             }
         } message: {
-            Text("Выбрано \(RUFormat.items(store.absoluteQueue.count)) (\(RUFormat.bytes(totalBytes))). Запущенные программы будут закрыты, замки сняты, а файлы удалены БЕЗ Корзины с правами администратора. Восстановить их будет невозможно.")
+            if let plan = pendingPermanentPlan {
+                Text("Выбрано \(RUFormat.items(plan.items.count)) (\(RUFormat.bytes(plan.totalBytes))). Запущенные программы будут закрыты, а файлы удалены навсегда минуя Корзину. Восстановить их через ⌘Z будет невозможно.")
+            }
         }
     }
 
@@ -81,7 +89,7 @@ struct AbsoluteDeleterView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Перетащите сюда любые файлы, папки или .app")
                     .font(.headline)
-                Text("Если это приложение — мы автоматически подтянем ВСЕ его хвосты, кэши, настройки и чеки .bom.")
+                Text("Если это приложение — мы автоматически подтянем подтверждённые хвосты, кэши, настройки и чеки .bom (личные проекты и медиатеки не добавляются автоматически).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -254,9 +262,10 @@ struct AbsoluteDeleterView: View {
                 .disabled(store.absoluteQueue.isEmpty || store.isDeleting)
 
                 Button(role: .destructive) {
-                    showConfirmShred = true
+                    let plan = store.buildAbsoluteQueuePlan(permanent: true)
+                    if !plan.isEmpty { pendingPermanentPlan = plan }
                 } label: {
-                    Label("Уничтожить навсегда", systemImage: "flame.fill")
+                    Label("Удалить навсегда (минуя Корзину)", systemImage: "flame.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)

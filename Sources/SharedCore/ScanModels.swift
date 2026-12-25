@@ -146,19 +146,40 @@ public struct RelatedFileItem: Identifiable, Hashable, Codable, Sendable {
     public let sizeBytes: Int64
     public var isSelected: Bool
     public let isProtected: Bool
+    public let provenance: DeletionProvenance
+    public let riskCategory: DeletionRiskCategory
 
     public init(
         url: URL,
         kind: RelatedFileKind,
         sizeBytes: Int64,
         isSelected: Bool,
-        isProtected: Bool
+        isProtected: Bool,
+        provenance: DeletionProvenance = .proven("Связанный файл"),
+        riskCategory: DeletionRiskCategory? = nil
     ) {
         self.url = url
         self.kind = kind
         self.sizeBytes = sizeBytes
         self.isSelected = isSelected
         self.isProtected = isProtected
+        self.provenance = provenance
+        self.riskCategory = riskCategory ?? DeletionRiskCategory.defaultFor(kind: kind)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case url, kind, sizeBytes, isSelected, isProtected, provenance, riskCategory
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decode(URL.self, forKey: .url)
+        kind = try c.decode(RelatedFileKind.self, forKey: .kind)
+        sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        isSelected = try c.decode(Bool.self, forKey: .isSelected)
+        isProtected = try c.decode(Bool.self, forKey: .isProtected)
+        provenance = try c.decodeIfPresent(DeletionProvenance.self, forKey: .provenance) ?? .proven("Связанный файл")
+        riskCategory = try c.decodeIfPresent(DeletionRiskCategory.self, forKey: .riskCategory) ?? DeletionRiskCategory.defaultFor(kind: kind)
     }
 }
 
@@ -176,6 +197,7 @@ public struct InstalledAppItem: Identifiable, Codable, Sendable {
     public let isInDownloads: Bool
     public let isUserLocked: Bool
     public let isAlreadyInTrash: Bool
+    public let hasLiveSiblingCopy: Bool
 
     public var canForceDelete: Bool { !isHardProtected }
 
@@ -218,6 +240,7 @@ public struct InstalledAppItem: Identifiable, Codable, Sendable {
         isInDownloads: Bool,
         isUserLocked: Bool = false,
         isAlreadyInTrash: Bool = false,
+        hasLiveSiblingCopy: Bool = false,
         appBundleBytes: Int64,
         supportDataBytes: Int64,
         cacheBytes: Int64,
@@ -244,6 +267,7 @@ public struct InstalledAppItem: Identifiable, Codable, Sendable {
         self.isInDownloads = isInDownloads
         self.isUserLocked = isUserLocked
         self.isAlreadyInTrash = isAlreadyInTrash
+        self.hasLiveSiblingCopy = hasLiveSiblingCopy
         self.appBundleBytes = appBundleBytes
         self.supportDataBytes = supportDataBytes
         self.cacheBytes = cacheBytes
@@ -258,6 +282,44 @@ public struct InstalledAppItem: Identifiable, Codable, Sendable {
         self.tags = tags
         self.relatedFiles = relatedFiles
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, bundleID, version, url, architecture, isSystemApp, isRunning, isProtected, isHardProtected
+        case isInDownloads, isUserLocked, isAlreadyInTrash, hasLiveSiblingCopy
+        case appBundleBytes, supportDataBytes, cacheBytes, totalBytes
+        case lastUsedDate, dateAdded, useCount, unusedDays, ageDays
+        case category, verdictReason, tags, relatedFiles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        bundleID = try c.decode(String.self, forKey: .bundleID)
+        version = try c.decode(String.self, forKey: .version)
+        url = try c.decode(URL.self, forKey: .url)
+        architecture = try c.decode(AppArchitecture.self, forKey: .architecture)
+        isSystemApp = try c.decode(Bool.self, forKey: .isSystemApp)
+        isRunning = try c.decode(Bool.self, forKey: .isRunning)
+        isProtected = try c.decode(Bool.self, forKey: .isProtected)
+        isHardProtected = try c.decodeIfPresent(Bool.self, forKey: .isHardProtected) ?? false
+        isInDownloads = try c.decode(Bool.self, forKey: .isInDownloads)
+        isUserLocked = try c.decodeIfPresent(Bool.self, forKey: .isUserLocked) ?? false
+        isAlreadyInTrash = try c.decodeIfPresent(Bool.self, forKey: .isAlreadyInTrash) ?? false
+        hasLiveSiblingCopy = try c.decodeIfPresent(Bool.self, forKey: .hasLiveSiblingCopy) ?? false
+        appBundleBytes = try c.decode(Int64.self, forKey: .appBundleBytes)
+        supportDataBytes = try c.decode(Int64.self, forKey: .supportDataBytes)
+        cacheBytes = try c.decode(Int64.self, forKey: .cacheBytes)
+        totalBytes = try c.decode(Int64.self, forKey: .totalBytes)
+        lastUsedDate = try c.decodeIfPresent(Date.self, forKey: .lastUsedDate)
+        dateAdded = try c.decodeIfPresent(Date.self, forKey: .dateAdded)
+        useCount = try c.decodeIfPresent(Int.self, forKey: .useCount)
+        unusedDays = try c.decodeIfPresent(Int.self, forKey: .unusedDays)
+        ageDays = try c.decodeIfPresent(Int.self, forKey: .ageDays)
+        category = try c.decode(SafetyCategory.self, forKey: .category)
+        verdictReason = try c.decode(String.self, forKey: .verdictReason)
+        tags = try c.decode([SmartTag].self, forKey: .tags)
+        relatedFiles = try c.decode([RelatedFileItem].self, forKey: .relatedFiles)
+    }
 }
 
 extension InstalledAppItem {
@@ -270,6 +332,7 @@ extension InstalledAppItem {
             name: name, bundleID: bundleID, version: version, url: url, architecture: architecture,
             isSystemApp: isSystemApp, isRunning: isRunning, isProtected: isProtected, isHardProtected: isHardProtected,
             isInDownloads: isInDownloads, isUserLocked: isUserLocked, isAlreadyInTrash: isAlreadyInTrash,
+            hasLiveSiblingCopy: hasLiveSiblingCopy,
             appBundleBytes: appBundleBytes,
             supportDataBytes: bytes { $0.kind != .appBundle && !$0.kind.isCacheLike },
             cacheBytes: bytes { $0.kind.isCacheLike },
@@ -436,19 +499,93 @@ public struct DiskOverview: Sendable {
     }
 }
 
-public struct CleanupHistoryEntry: Codable, Identifiable, Sendable {
+public enum CleanupActionKind: String, Codable, Equatable, Sendable {
+    case movedToTrash
+    case permanentlyDeleted
+    case legacy
+}
+
+public struct CleanupHistoryEntry: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public let date: Date
     public let itemCount: Int
     public let freedBytes: Int64
     public let summary: String
+    public let actionKind: CleanupActionKind
+    /// Actual measured increase in free volume capacity for permanent deletions (nil for Trash or legacy entries).
+    public let volumeDeltaBytes: Int64?
 
-    public init(id: UUID = UUID(), date: Date = Date(), itemCount: Int, freedBytes: Int64, summary: String) {
+    public init(
+        id: UUID = UUID(),
+        date: Date = Date(),
+        itemCount: Int,
+        freedBytes: Int64,
+        summary: String,
+        actionKind: CleanupActionKind = .movedToTrash,
+        volumeDeltaBytes: Int64? = nil
+    ) {
         self.id = id
         self.date = date
         self.itemCount = itemCount
         self.freedBytes = freedBytes
         self.summary = summary
+        self.actionKind = actionKind
+        self.volumeDeltaBytes = volumeDeltaBytes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, date, itemCount, freedBytes, summary, actionKind, volumeDeltaBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        date = try c.decode(Date.self, forKey: .date)
+        itemCount = try c.decode(Int.self, forKey: .itemCount)
+        freedBytes = try c.decode(Int64.self, forKey: .freedBytes)
+        summary = try c.decode(String.self, forKey: .summary)
+        actionKind = try c.decodeIfPresent(CleanupActionKind.self, forKey: .actionKind) ?? .legacy
+        volumeDeltaBytes = try c.decodeIfPresent(Int64.self, forKey: .volumeDeltaBytes)
+    }
+}
+
+/// Separates "moved to Trash" from actually reclaimed disk space so emptying Trash never double-counts.
+public struct CleanupHistoryTotals: Equatable, Sendable {
+    public let movedToTrashBytes: Int64
+    public let permanentlyFreedBytes: Int64
+    public let measuredVolumeDeltaBytes: Int64
+    public let legacyBytes: Int64
+    public let movedToTrashCount: Int
+    public let permanentCount: Int
+
+    public static func summarize(_ entries: [CleanupHistoryEntry]) -> CleanupHistoryTotals {
+        var trashed: Int64 = 0
+        var permanent: Int64 = 0
+        var measuredDelta: Int64 = 0
+        var legacy: Int64 = 0
+        var trashOps = 0
+        var permOps = 0
+        for entry in entries {
+            switch entry.actionKind {
+            case .movedToTrash:
+                trashed += entry.freedBytes
+                trashOps += 1
+            case .permanentlyDeleted:
+                permanent += entry.freedBytes
+                measuredDelta += max(0, entry.volumeDeltaBytes ?? 0)
+                permOps += 1
+            case .legacy:
+                legacy += entry.freedBytes
+            }
+        }
+        return CleanupHistoryTotals(
+            movedToTrashBytes: trashed,
+            permanentlyFreedBytes: permanent,
+            measuredVolumeDeltaBytes: measuredDelta,
+            legacyBytes: legacy,
+            movedToTrashCount: trashOps,
+            permanentCount: permOps
+        )
     }
 }
 

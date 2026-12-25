@@ -17,52 +17,91 @@ public struct UndoEntry: Identifiable, Sendable {
 extension ScannerStore {
     // MARK: - Pipeline
 
+    /// Executes an immutable `DeletionPlan` snapshot built prior to user confirmation.
+    public func execute(_ plan: DeletionPlan) {
+        executePlans([plan])
+    }
+
+    /// Executes one or more strictly separated `DeletionPlan` snapshots in sequence (e.g., Trash vs ~/.Trash permanent).
+    public func executePlans(_ rawPlans: [DeletionPlan]) {
+        guard !isDeleting else {
+            showToast("Удаление уже выполняется. Дождитесь завершения или нажмите «Остановить».")
+            return
+        }
+        let plans = rawPlans.filter { !$0.isEmpty }
+        guard !plans.isEmpty else {
+            if !rawPlans.isEmpty {
+                lastTrashError = "Все выбранные объекты защищены: это компоненты macOS, папки верхнего уровня или последняя копия файла. Удалять их нельзя."
+            }
+            return
+        }
+
+        let allNames = plans.flatMap { $0.items.map { $0.url.lastPathComponent } }
+        smartDeleteWatcher?.suppress(filenames: allNames)
+        let helper = HelperLocator.path()
+        let jobs = plans.map { $0.toJob(helperPath: helper) }
+        let totalItems = jobs.reduce(0) { $0 + $1.targets.count }
+        let firstJob = jobs[0]
+
+        let flag = CancelFlag()
+        deleteFlag = flag
+        isDeleting = true
+        isStoppingDeletion = false
+        deletion = DeletionProgress(
+            label: firstJob.permanent ? "Удаление навсегда..." : "Перемещение в Корзину...",
+            fraction: 0.02,
+            totalCount: totalItems,
+            currentItem: firstJob.targets.first?.url.lastPathComponent ?? ""
+        )
+
+        let store = WeakRef(self)
+        Task.detached(priority: .userInitiated) {
+            var completedRuns: [(DeletionReport, DeletionJob)] = []
+            for job in jobs {
+                if flag.isCancelled { break }
+                let report = DeletionRunner.run(
+                    job,
+                    isCancelled: { flag.isCancelled },
+                    onPhase: { label, total in
+                        Task { @MainActor in store.value?.showDeletionPhase(label, total: total) }
+                    },
+                    onProgress: { progress in
+                        Task { @MainActor in store.value?.showDeletionProgress(progress) }
+                    }
+                )
+                completedRuns.append((report, job))
+            }
+            await store.value?.finishDeletions(completedRuns)
+        }
+    }
+
     func delete(
         _ targets: [DeletionJob.Target],
         summary: String,
         permanent: Bool = false,
         quitRunning: Bool = true
     ) {
-        guard !isDeleting else {
-            showToast("Удаление уже выполняется. Дождитесь завершения или нажмите «Остановить».")
-            return
+        let mode: DeletionMode = permanent ? .permanentDelete : .trash
+        let items = targets.map { t in
+            DeletionPlanItem(
+                url: t.url,
+                kindLabel: "Объект",
+                provenance: .proven(summary),
+                riskCategory: .userFile,
+                mode: mode,
+                sizeBytes: t.sizeBytes,
+                isProtected: t.isProtected,
+                reason: summary
+            )
         }
-        let allowed = targets.filter { !$0.isProtected && !VerdictEngine.isHardCriticalPath($0.url.path) }
-        guard !allowed.isEmpty else {
+        let plan = DeletionPlan(summary: summary, mode: mode, quitRunning: quitRunning, items: items)
+        guard !plan.isEmpty else {
             if !targets.isEmpty {
                 lastTrashError = "Все выбранные объекты защищены: это компоненты macOS, папки верхнего уровня или последняя копия файла. Удалять их нельзя."
             }
             return
         }
-
-        smartDeleteWatcher?.suppress(filenames: allowed.map { $0.url.lastPathComponent })
-        let job = DeletionJob(
-            targets: CleanupService.deduplicateParentChildPaths(allowed),
-            permanent: permanent, quitRunning: quitRunning, summary: summary, helperPath: HelperLocator.path()
-        )
-        let flag = CancelFlag()
-        deleteFlag = flag
-        isDeleting = true
-        isStoppingDeletion = false
-        deletion = DeletionProgress(
-            label: permanent ? "Удаление навсегда..." : "Перемещение в Корзину...", fraction: 0.02,
-            totalCount: job.targets.count, currentItem: job.targets.first?.url.lastPathComponent ?? ""
-        )
-
-        let store = WeakRef(self)
-        Task.detached(priority: .userInitiated) {
-            let report = DeletionRunner.run(
-                job,
-                isCancelled: { flag.isCancelled },
-                onPhase: { label, total in
-                    Task { @MainActor in store.value?.showDeletionPhase(label, total: total) }
-                },
-                onProgress: { progress in
-                    Task { @MainActor in store.value?.showDeletionProgress(progress) }
-                }
-            )
-            await store.value?.finishDeletion(report, job: job)
-        }
+        execute(plan)
     }
 
     /// Asks the running deletion to stop after the current item. `isDeleting` stays true until it really has:
@@ -87,29 +126,52 @@ extension ScannerStore {
         )
     }
 
-    private func finishDeletion(_ report: DeletionReport, job: DeletionJob) {
+    private func finishDeletions(_ runs: [(DeletionReport, DeletionJob)]) {
         isDeleting = false
         isStoppingDeletion = false
         deleteFlag = nil
         deletion = DeletionProgress()
 
-        if !report.trashed.isEmpty {
-            undoStack.append(UndoEntry(
-                batch: TrashBatch(summary: job.summary, records: report.trashed), generation: scanGeneration,
-                apps: apps, clutter: clutter, hidden: hiddenHeavyItems, audits: appInternalAudits, steam: steamAudit, localGames: localGames
-            ))
-            if undoStack.count > 20 { undoStack.removeFirst() }
-        }
-        removeFromState(report.removedPaths)
-        history = CleanupService.loadHistory()
-        if !report.removedPaths.isEmpty, settings.playSounds { SoundPlayer.playTrashSound(enabled: true) }
+        var allRemoved = Set<String>()
+        var allErrors: [String] = []
+        var anyNeedsFDA = false
 
-        if !report.errors.isEmpty {
-            lastTrashNeedsFDA = report.needsFDA
-            lastTrashError = report.errors.prefix(12).joined(separator: "\n")
-                + (report.errors.count > 12 ? "\n…и ещё \(report.errors.count - 12)" : "")
+        for (report, job) in runs {
+            if !report.trashed.isEmpty {
+                undoStack.append(UndoEntry(
+                    batch: TrashBatch(summary: job.summary, records: report.trashed), generation: scanGeneration,
+                    apps: apps, clutter: clutter, hidden: hiddenHeavyItems, audits: appInternalAudits, steam: steamAudit, localGames: localGames
+                ))
+                if undoStack.count > 20 { undoStack.removeFirst() }
+            }
+            allRemoved.formUnion(report.removedPaths)
+            allErrors.append(contentsOf: report.errors)
+            anyNeedsFDA = anyNeedsFDA || report.needsFDA
         }
-        announce(report, permanent: job.permanent)
+
+        removeFromState(allRemoved)
+        history = CleanupService.loadHistory()
+        if !allRemoved.isEmpty, settings.playSounds { SoundPlayer.playTrashSound(enabled: true) }
+
+        if !allErrors.isEmpty {
+            lastTrashNeedsFDA = anyNeedsFDA
+            lastTrashError = allErrors.prefix(12).joined(separator: "\n")
+                + (allErrors.count > 12 ? "\n…и ещё \(allErrors.count - 12)" : "")
+        }
+
+        if runs.count == 1, let first = runs.first {
+            announce(first.0, permanent: first.1.permanent)
+        } else if runs.count > 1 {
+            let trashedCount = runs.filter { !$0.1.permanent }.reduce(0) { $0 + $1.0.removedPaths.count }
+            let permCount = runs.filter { $0.1.permanent }.reduce(0) { $0 + $1.0.removedPaths.count }
+            let canUndo = runs.contains { !$0.0.trashed.isEmpty }
+            var parts: [String] = []
+            if trashedCount > 0 { parts.append("В Корзину: \(RUFormat.items(trashedCount))") }
+            if permCount > 0 { parts.append("Удалено навсегда: \(RUFormat.items(permCount))") }
+            if !parts.isEmpty {
+                showToast(parts.joined(separator: " · "), canUndo: canUndo)
+            }
+        }
     }
 
     private func announce(_ report: DeletionReport, permanent: Bool) {
@@ -200,35 +262,30 @@ extension ScannerStore {
     // MARK: - What can be deleted
 
     public func resetApp(_ app: InstalledAppItem) {
-        let targets = app.relatedFiles.filter { $0.kind != .appBundle }.map(target)
-        guard !targets.isEmpty else {
-            showToast("У «\(app.name)» нет данных для сброса")
+        let plan = DeletionPlan.forAppReset(app)
+        guard !plan.isEmpty else {
+            showToast("У «\(app.name)» нет выбранных данных для сброса")
             return
         }
         inspectedApp = nil
-        delete(targets, summary: "Сброс приложения: \(app.name)")
+        execute(plan)
     }
 
     public func cleanAppCacheOnly(_ app: InstalledAppItem) {
-        let targets = app.relatedFiles.filter { $0.kind.isCacheLike && !$0.isProtected }.map(target)
-        guard !targets.isEmpty else {
+        let plan = DeletionPlan.forAppCacheOnly(app)
+        guard !plan.isEmpty else {
             showToast("У «\(app.name)» нет кэша для очистки")
             return
         }
-        delete(targets, summary: "Очистка кэша: \(app.name)", quitRunning: false)
+        execute(plan)
     }
 
     public func deleteSelectedFilesOfApp(_ app: InstalledAppItem, permanent: Bool = false) {
-        let targets = app.relatedFiles.filter(\.isSelected).map(target)
-        guard !targets.isEmpty else { return }
-        let prefix = permanent ? "Удаление навсегда" : (app.isAlreadyInTrash ? "SmartDelete: хвосты" : "Удаление")
+        let plan = DeletionPlan.forAppSelectedFiles(app, mode: permanent ? .permanentDelete : .trash)
+        guard !plan.isEmpty else { return }
         inspectedApp = nil
         smartDeleteApp = nil
-        delete(targets, summary: "\(prefix): \(app.name)", permanent: permanent)
-    }
-
-    private func target(_ file: RelatedFileItem) -> DeletionJob.Target {
-        (url: file.url, sizeBytes: file.sizeBytes, isProtected: file.isProtected)
+        execute(plan)
     }
 
     public func trashClutterItems(_ items: [ClutterItem], title: String) {
@@ -238,7 +295,9 @@ extension ScannerStore {
         if !check.refused.isEmpty {
             lastTrashError = "Оставлено \(RUFormat.files(check.refused.count)): вторая копия с тех пор удалена или изменилась, и на диске больше нет такого же файла. Запустите новое сканирование."
         }
-        delete(check.allowed.map { (url: $0.url, sizeBytes: $0.sizeBytes, isProtected: $0.isProtected) }, summary: title)
+        let plan = DeletionPlan.forClutterItems(check.allowed, summary: title, mode: .trash)
+        guard !plan.isEmpty else { return }
+        execute(plan)
     }
 
     public func deleteSubpaths(_ items: [(url: URL, sizeBytes: Int64)], summary: String, permanent: Bool = false) {
@@ -266,11 +325,28 @@ extension ScannerStore {
         delete(targets, summary: "Очистка Корзины", permanent: true, quitRunning: false)
     }
 
-    public func executeAbsoluteQueue(permanent: Bool) {
+    public func buildAbsoluteQueuePlan(permanent: Bool) -> DeletionPlan {
+        let mode: DeletionMode = permanent ? .permanentDelete : .trash
         let title = permanent
             ? "Удаление навсегда (\(RUFormat.items(absoluteQueue.count)))"
             : "Принудительно в Корзину (\(RUFormat.items(absoluteQueue.count)))"
-        deleteSubpaths(absoluteQueue.map { ($0.url, $0.sizeBytes) }, summary: title, permanent: permanent)
+        let items = absoluteQueue.map { entry in
+            DeletionPlanItem(
+                url: entry.url,
+                title: entry.title,
+                kindLabel: entry.kindLabel,
+                provenance: .proven("Добавлено в очередь Абсолютного удалильщика"),
+                riskCategory: .appData,
+                mode: mode,
+                sizeBytes: entry.sizeBytes,
+                reason: entry.kindLabel
+            )
+        }
+        return DeletionPlan(summary: title, mode: mode, quitRunning: true, items: items)
+    }
+
+    public func executeAbsoluteQueue(permanent: Bool) {
+        execute(buildAbsoluteQueuePlan(permanent: permanent))
     }
 
     // MARK: - Collector basket
@@ -305,19 +381,15 @@ extension ScannerStore {
     }
 
     public func addAbsoluteAppWithTails(_ app: InstalledAppItem) {
-        var rejected: [String] = []
-        for f in app.relatedFiles {
-            if VerdictEngine.isHardCriticalPath(f.url.path) {
-                rejected.append(f.url.lastPathComponent)
-                continue
-            }
+        let selection = DeletionPlan.absoluteQueueFiles(for: app)
+        for f in selection.included {
             let item = AbsoluteTargetItem(url: f.url, title: f.url.lastPathComponent, kindLabel: f.kind.rawValue, sizeBytes: f.sizeBytes)
             if !absoluteQueue.contains(where: { $0.id == item.id }) {
                 absoluteQueue.append(item)
             }
         }
-        if !rejected.isEmpty {
-            absoluteRejectedNotice = "Пропущены критические файлы macOS (SIP): \(rejected.joined(separator: ", "))"
+        if !selection.rejectedSIP.isEmpty {
+            absoluteRejectedNotice = "Пропущены критические файлы macOS (SIP): \(selection.rejectedSIP.joined(separator: ", "))"
         } else {
             absoluteRejectedNotice = nil
         }
@@ -333,12 +405,10 @@ extension ScannerStore {
                 if VerdictEngine.isHardCriticalPath(url.path) {
                     rejected.append(url.lastPathComponent)
                 } else if url.pathExtension.lowercased() == "app" {
-                    for file in scanner.inspectSingleApp(at: url).relatedFiles {
-                        if VerdictEngine.isHardCriticalPath(file.url.path) {
-                            rejected.append(file.url.lastPathComponent)
-                        } else {
-                            found.append(AbsoluteTargetItem(url: file.url, kindLabel: file.kind.rawValue, sizeBytes: file.sizeBytes))
-                        }
+                    let selection = DeletionPlan.absoluteQueueFiles(for: scanner.inspectSingleApp(at: url))
+                    rejected.append(contentsOf: selection.rejectedSIP)
+                    for file in selection.included {
+                        found.append(AbsoluteTargetItem(url: file.url, kindLabel: file.kind.rawValue, sizeBytes: file.sizeBytes))
                     }
                 } else {
                     let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true

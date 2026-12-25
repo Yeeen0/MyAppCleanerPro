@@ -83,6 +83,24 @@ public enum CodeSignatureInspector {
         return .developerID(team: teamName(from: info))
     }
 
+    /// Reads App Group identifiers from the app's code signature entitlements without spawning a subprocess.
+    public static func appGroups(ofAppAt path: String) -> Set<String> {
+        guard FileManager.default.fileExists(atPath: path) else { return [] }
+        var staticCode: SecStaticCode?
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard SecStaticCodeCreateWithPath(url, [], &staticCode) == errSecSuccess, let code = staticCode else {
+            return []
+        }
+        var rawInfo: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &rawInfo) == errSecSuccess,
+              let info = rawInfo as? [String: Any],
+              let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
+              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
+            return []
+        }
+        return Set(groups.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
+
     private static func satisfies(_ code: SecStaticCode, _ requirement: String, flags: SecCSFlags) -> Bool {
         var compiled: SecRequirement?
         guard SecRequirementCreateWithString(requirement as CFString, [], &compiled) == errSecSuccess, let compiled else { return false }

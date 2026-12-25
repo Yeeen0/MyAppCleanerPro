@@ -78,13 +78,14 @@ extension HiddenDataScanner {
                       (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                       !VerdictEngine.isHardCriticalPath(entry.standardizedFileURL.path) else { continue }
 
-                let matchedApp = userApps.first { app in
+                let matchedGameApp = userApps.first { app in
+                    guard isLikelyGameApp(app) else { return false }
                     let appName = app.name.lowercased()
                     let bundleBase = app.url.deletingPathExtension().lastPathComponent.lowercased()
-                    return appName == low || bundleBase == low || (low.count >= 5 && appName.hasPrefix(low))
+                    return appName == low || bundleBase == low
                 }
-                if let matchedApp {
-                    add(url: entry, source: "Данные игры (~)", minBytes: 50_000_000, relatedAppName: matchedApp.name)
+                if let matchedGameApp {
+                    add(url: entry, source: "Данные игры (~)", minBytes: 50_000_000, relatedAppName: matchedGameApp.name)
                 } else {
                     let sz = MetadataHelper.fastDirectorySizeIncludingHidden(at: entry)
                     if sz >= 100_000_000 && containsGameArchive(in: entry) {

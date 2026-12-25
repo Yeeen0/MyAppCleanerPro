@@ -34,6 +34,18 @@ struct MainView: View {
         .sheet(isPresented: $store.isPaletteOpen) {
             CommandPaletteView(store: store, battery: battery, memory: memory)
         }
+        .alert(
+            store.pendingURLCommand?.confirmationTitle ?? "Подтверждение действия",
+            isPresented: Binding(
+                get: { store.pendingURLCommand != nil },
+                set: { if !$0 { store.cancelPendingURLCommand() } }
+            )
+        ) {
+            Button("Отмена", role: .cancel) { store.cancelPendingURLCommand() }
+            Button("Выполнить") { store.confirmPendingURLCommand() }
+        } message: {
+            Text(store.pendingURLCommand?.confirmationMessage ?? "")
+        }
         .alert("Не всё удалось удалить", isPresented: Binding(
             get: { store.lastTrashError != nil },
             set: { if !$0 { clearError() } }
@@ -257,9 +269,16 @@ private struct HistoryPopover: View {
             HStack {
                 Text("История очисток").font(.headline)
                 Spacer()
-                Text("Всего: \(RUFormat.bytes(store.totalFreedAllTime))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("Освобождено: \(RUFormat.bytes(store.totalFreedAllTime))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                    if store.totalMovedToTrashAllTime > 0 {
+                        Text("В Корзину: \(RUFormat.bytes(store.totalMovedToTrashAllTime))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             Divider()
             if store.history.isEmpty {
@@ -271,16 +290,7 @@ private struct HistoryPopover: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(store.history.prefix(20)) { entry in
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack {
-                                    Text(entry.summary).font(.caption.weight(.semibold)).lineLimit(1)
-                                    Spacer()
-                                    Text(RUFormat.bytes(entry.freedBytes)).font(.caption.monospacedDigit()).foregroundStyle(.green)
-                                }
-                                Text("\(RUFormat.shortDate(entry.date)) · \(RUFormat.items(entry.itemCount))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
+                            historyRow(entry)
                             Divider()
                         }
                     }
@@ -290,5 +300,37 @@ private struct HistoryPopover: View {
         }
         .padding(14)
         .frame(width: 320)
+    }
+
+    private func historyRow(_ entry: CleanupHistoryEntry) -> some View {
+        let modeNote: String = {
+            switch entry.actionKind {
+            case .movedToTrash:
+                return "· Корзина"
+            case .permanentlyDeleted:
+                if let delta = entry.volumeDeltaBytes, delta > 0 {
+                    return "· на диске +\(RUFormat.bytes(delta))"
+                }
+                return "· навсегда"
+            case .legacy:
+                return ""
+            }
+        }()
+        let sizeColor: Color = entry.actionKind == .movedToTrash ? .secondary : .green
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(entry.summary)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                Text(RUFormat.bytes(entry.freedBytes))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(sizeColor)
+            }
+            Text("\(RUFormat.shortDate(entry.date)) · \(RUFormat.items(entry.itemCount)) \(modeNote)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
     }
 }

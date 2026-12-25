@@ -175,6 +175,11 @@ struct SharedCoreTests {
         )
         #expect(allowed.movedURLs.count == 1)
         #expect(!FileManager.default.fileExists(atPath: tmp.path))
+        // Restore and clean up in temp so running tests never pollutes user's real ~/.Trash.
+        if let batch = allowed.batch {
+            _ = CleanupService.undoBatch(batch, playSound: false)
+        }
+        try? FileManager.default.removeItem(at: tmp)
     }
 
     @Test("AppSettings save and load round-trip")

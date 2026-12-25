@@ -97,36 +97,36 @@ struct HiddenAndSteamView: View {
             let cnt = store.safeInternalCount
             Text("В Корзину macOS (можно вернуть через ⌘Z) будут перемещены только безопасные кэши, логи, временные файлы и офлайн ИИ-модели (\(RUFormat.items(cnt))). Закладки, пароли, настройки, сохранения, почта и активные входы НЕ затрагиваются.")
         }
-        .alert("Удалить игру навсегда?", isPresented: Binding(
+        .alert("Удалить игру навсегда (минуя Корзину)?", isPresented: Binding(
             get: { pendingPermanentLocalGame != nil },
             set: { if !$0 { pendingPermanentLocalGame = nil } }
         )) {
             Button("Отмена", role: .cancel) { pendingPermanentLocalGame = nil }
             if let g = pendingPermanentLocalGame {
-                Button("Уничтожить (\(RUFormat.bytes(g.sizeBytes)))", role: .destructive) {
+                Button("Удалить навсегда (\(RUFormat.bytes(g.sizeBytes)))", role: .destructive) {
                     store.deleteSubpaths([(g.url, g.sizeBytes)], summary: "Удаление игры: \(g.name)", permanent: true)
                     pendingPermanentLocalGame = nil
                 }
             }
         } message: {
             if let g = pendingPermanentLocalGame {
-                Text("Будет удалён объект «\(g.url.lastPathComponent)» (\(g.source)). Действие необратимо.")
+                Text("Будет удалён объект «\(g.url.lastPathComponent)» (\(g.source)) минуя Корзину. Действие необратимо.")
             }
         }
-        .alert("Удалить игру навсегда?", isPresented: Binding(
+        .alert("Удалить игру Steam навсегда (минуя Корзину)?", isPresented: Binding(
             get: { pendingPermanentGame != nil },
             set: { if !$0 { pendingPermanentGame = nil } }
         )) {
             Button("Отмена", role: .cancel) { pendingPermanentGame = nil }
             if let g = pendingPermanentGame {
-                Button("Уничтожить (\(RUFormat.bytes(g.sizeBytes)))", role: .destructive) {
+                Button("Удалить навсегда (\(RUFormat.bytes(g.sizeBytes)))", role: .destructive) {
                     store.deleteSubpaths(g.removalURLs, summary: "Удаление игры Steam: \(g.name)", permanent: true)
                     pendingPermanentGame = nil
                 }
             }
         } message: {
             if let g = pendingPermanentGame {
-                Text("Будут удалены папка игры «\(g.installDirName)» и манифест \(g.manifestURL.lastPathComponent). Сам Steam и другие игры останутся нетронутыми.")
+                Text("Будут удалены папка игры «\(g.installDirName)» и манифест \(g.manifestURL.lastPathComponent) минуя Корзину. Сам Steam и другие игры останутся нетронутыми.")
             }
         }
     }

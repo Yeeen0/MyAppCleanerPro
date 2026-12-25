@@ -263,10 +263,19 @@ struct DashboardView: View {
                 color: .blue
             ) { store.selectedDestination = .apps }
 
+            let historySubtitle: String = {
+                let permCount = store.historyTotals.permanentCount
+                let trashed = store.totalMovedToTrashAllTime
+                if trashed > 0 {
+                    return "В Корзину: \(RUFormat.bytes(trashed))"
+                }
+                return "\(permCount > 0 ? permCount : store.history.count) очисток"
+            }()
+
             kpiCard(
-                title: "Освобождено всего",
+                title: "Освобождено на диске",
                 value: RUFormat.bytes(store.totalFreedAllTime),
-                subtitle: "\(store.history.count) очисток",
+                subtitle: historySubtitle,
                 icon: "leaf.fill",
                 color: .green
             ) {}
@@ -572,10 +581,21 @@ struct DashboardView: View {
 struct SafeCleanupConfirmSheet: View {
     var store: ScannerStore
     @Environment(\.dismiss) private var dismiss
+    @State private var plan: DeletionPlan?
+
+    private var activePlan: DeletionPlan {
+        plan ?? DeletionPlan.forClutterItems(
+            DuplicateGroupReconciler.splitBySurvivingCopy(
+                deleting: store.mustDeleteClutterItems(),
+                all: store.clutter
+            ).allowed,
+            summary: "Безопасная очистка («Обязательно удалить»)",
+            mode: .trash
+        )
+    }
 
     var body: some View {
-        let items = store.mustDeleteClutterItems()
-        let totalBytes = items.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        let snapshot = activePlan
 
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -583,20 +603,20 @@ struct SafeCleanupConfirmSheet: View {
                 Text("Безопасная очистка")
                     .font(.title3.weight(.bold))
                 Spacer()
-                Text("\(RUFormat.items(items.count)) · \(RUFormat.bytes(totalBytes))")
+                Text("\(RUFormat.items(snapshot.items.count)) · \(RUFormat.bytes(snapshot.totalBytes))")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
-            Text("Эти файлы будут перемещены в **Корзину macOS** (не удалены безвозвратно). Системные и защищённые файлы исключены.")
+            Text("Эти файлы будут перемещены в **Корзину macOS** (можно вернуть через ⌘Z). Системные и защищённые файлы исключены.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            List(items) { item in
+            List(snapshot.items) { item in
                 HStack(spacing: 10) {
                     FileIconView(path: item.url.path, size: 24)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(item.title).font(.subheadline.weight(.medium))
-                        Text(item.verdictReason).font(.caption2).foregroundStyle(.secondary)
+                        Text(item.reason).font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Text(RUFormat.bytes(item.sizeBytes))
@@ -609,18 +629,31 @@ struct SafeCleanupConfirmSheet: View {
                 Button("Отмена") { dismiss() }
                 Spacer()
                 Button(role: .destructive) {
-                    store.trashClutterItems(items, title: "Безопасная очистка («Обязательно удалить»)")
+                    store.execute(snapshot)
                     dismiss()
                 } label: {
-                    Label("Переместить в Корзину (\(RUFormat.bytes(totalBytes)))", systemImage: "trash.fill")
+                    Label("Переместить в Корзину (\(RUFormat.bytes(snapshot.totalBytes)))", systemImage: "trash.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(items.isEmpty)
+                .disabled(snapshot.isEmpty)
             }
         }
         .padding(20)
         .frame(width: 620)
+        .onAppear {
+            if plan == nil {
+                let check = DuplicateGroupReconciler.splitBySurvivingCopy(
+                    deleting: store.mustDeleteClutterItems(),
+                    all: store.clutter
+                )
+                plan = DeletionPlan.forClutterItems(
+                    check.allowed,
+                    summary: "Безопасная очистка («Обязательно удалить»)",
+                    mode: .trash
+                )
+            }
+        }
     }
 }
 
