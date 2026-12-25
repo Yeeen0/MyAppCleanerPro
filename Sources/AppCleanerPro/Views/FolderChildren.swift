@@ -42,6 +42,11 @@ final class FolderChildrenModel {
         cache[url.path]?.removeAll { $0.id == child.id }
     }
 
+    func pruneMissing(in url: URL) {
+        let fm = FileManager.default
+        cache[url.path]?.removeAll { !fm.fileExists(atPath: $0.url.path) }
+    }
+
     func reset() {
         expanded.removeAll()
         cache.removeAll()
@@ -54,6 +59,7 @@ struct FolderChildrenView: View {
     var model: FolderChildrenModel
     var limit: Int = 15
     var indent: CGFloat = 28
+    var isDeleting: Bool = false
     let onTrash: (FolderChildItem) -> Void
 
     var body: some View {
@@ -75,6 +81,9 @@ struct FolderChildrenView: View {
             }
         }
         .padding(.leading, indent)
+        .onChange(of: isDeleting) { _, deleting in
+            if !deleting { model.pruneMissing(in: url) }
+        }
     }
 
     private func row(_ child: FolderChildItem) -> some View {
@@ -93,10 +102,9 @@ struct FolderChildrenView: View {
                 .frame(width: 72, alignment: .trailing)
             Button("В Корзину") {
                 onTrash(child)
-                model.drop(child, from: url)
             }
             .controlSize(.mini)
-            .disabled(child.isHardProtected)
+            .disabled(child.isHardProtected || isDeleting)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)

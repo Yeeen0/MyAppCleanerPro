@@ -10,59 +10,61 @@ struct SidebarView: View {
     @State private var hoveredDestination: SidebarDestination?
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        sectionHeader("Главное", isFirst: true)
-                        row(.dashboard, icon: "gauge.with.dots.needle.67percent", color: .blue, title: "Обзор",
-                            badge: store.hasCompletedScan ? RUFormat.bytes(store.diskOverview.totalReclaimableBytes) : nil)
-                        row(.apps, icon: "square.grid.2x2.fill", color: .indigo, title: "Приложения",
-                            badge: store.apps.isEmpty ? nil : "\(store.apps.count)")
-                        row(.hiddenAndSteam, icon: "eye.slash.circle.fill", color: .purple, title: "Скрытые данные", badge: hiddenBadge)
-                        row(.diskExplorer, icon: "square.grid.3x3.topleft.filled", color: .teal, title: "Карта диска",
-                            badge: store.basket.isEmpty ? nil : "\(store.basket.count)")
-                        row(.absoluteDeleter, icon: "flame.circle.fill", color: .red, title: "Абсолютный удалильщик",
-                            badge: store.absoluteQueue.isEmpty ? nil : "\(store.absoluteQueue.count)")
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 2) {
+                    sectionHeader("Главное", isFirst: true)
+                    row(.dashboard, icon: "gauge.with.dots.needle.67percent", color: .blue, title: "Обзор",
+                        badge: store.hasCompletedScan ? RUFormat.bytes(store.diskOverview.totalReclaimableBytes) : nil)
+                    row(.apps, icon: "square.grid.2x2.fill", color: .indigo, title: "Приложения",
+                        badge: store.apps.isEmpty ? nil : "\(store.apps.count)")
+                    row(.hiddenAndSteam, icon: "eye.slash.circle.fill", color: .purple, title: "Скрытые данные", badge: hiddenBadge)
+                    row(.diskExplorer, icon: "square.grid.3x3.topleft.filled", color: .teal, title: "Карта диска",
+                        badge: store.basket.isEmpty ? nil : "\(store.basket.count)")
+                    row(.absoluteDeleter, icon: "flame.circle.fill", color: .red, title: "Абсолютный удалильщик",
+                        badge: store.absoluteQueue.isEmpty ? nil : "\(store.absoluteQueue.count)")
 
-                        sectionHeader("Умные категории")
-                        ForEach([SafetyCategory.mustDelete, .recommended, .review, .protected]) { category in
-                            row(.category(category), icon: category.symbolName, color: category.color,
-                                title: category.shortTitle, badge: count(store.categoryCount(category)))
-                        }
-
-                        sectionHeader("Глубокий анализ")
-                        ForEach(ClutterSection.allCases) { section in
-                            row(.deepFiles(section), icon: section.symbolName, color: section.accentColor,
-                                title: section.title, badge: count(store.sectionCount(section)))
-                        }
-                        row(.devStorage, icon: "hammer.fill", color: .brown, title: "Dev и ИИ-модели", badge: nil)
-                        row(.freeSpace, icon: "clock.arrow.circlepath", color: .cyan, title: "Снимки и iCloud", badge: nil)
-
-                        sectionHeader("Система")
-                        if battery.snapshot != nil {
-                            row(.battery, icon: battery.config.enabled ? "battery.100percent.bolt" : "battery.75", color: .green,
-                                title: "Батарея и лимит", badge: batteryBadge)
-                        }
-                        row(.memory, icon: "memorychip.fill", color: .orange, title: "Память и обслуживание",
-                            badge: "\(memory.snapshot.usedPercent)%")
-                        row(.startupAudit, icon: "shield.lefthalf.filled", color: .mint, title: "Кто запускается сам", badge: nil)
-                        row(.settings, icon: "gearshape.fill", color: .gray, title: "Настройки и защита",
-                            badge: store.smartDeleteActive ? "SD" : nil)
+                    sectionHeader("Умные категории")
+                    ForEach([SafetyCategory.mustDelete, .recommended, .review, .protected]) { category in
+                        row(.category(category), icon: category.symbolName, color: category.color,
+                            title: category.shortTitle, badge: count(store.categoryCount(category)))
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 6)
-                    .padding(.bottom, 10)
+
+                    sectionHeader("Глубокий анализ")
+                    ForEach(ClutterSection.allCases) { section in
+                        row(.deepFiles(section), icon: section.symbolName, color: section.accentColor,
+                            title: section.title, badge: count(store.sectionCount(section)))
+                    }
+                    row(.devStorage, icon: "hammer.fill", color: .brown, title: "Dev и ИИ-модели", badge: nil)
+                    row(.freeSpace, icon: "clock.arrow.circlepath", color: .cyan, title: "Снимки и iCloud", badge: nil)
+
+                    sectionHeader("Система")
+                    if battery.snapshot != nil {
+                        row(.battery, icon: battery.config.enabled ? "battery.100percent.bolt" : "battery.75", color: .green,
+                            title: "Батарея и лимит", badge: batteryBadge)
+                    }
+                    row(.memory, icon: "memorychip.fill", color: .orange, title: "Память и RAM",
+                        badge: "\(memory.snapshot.usedPercent)%")
+                    row(.startupAudit, icon: "shield.lefthalf.filled", color: .mint, title: "Кто запускается сам", badge: nil)
+                    row(.settings, icon: "gearshape.fill", color: .gray, title: "Настройки и защита",
+                        badge: store.smartDeleteActive ? "SD" : nil)
                 }
-                .onChange(of: store.selectedDestination) { _, destination in
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        proxy.scrollTo(destination)
-                    }
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+            }
+            .onChange(of: store.selectedDestination) { _, destination in
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    proxy.scrollTo(destination)
                 }
             }
-
-            Divider()
-            diskFooter
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                diskFooter
+            }
+            .background(.bar)
         }
     }
 
@@ -80,7 +82,7 @@ struct SidebarView: View {
     private var hiddenBadge: String? {
         store.totalSafeInternalBytes >= 10_000_000
             ? RUFormat.bytes(store.totalSafeInternalBytes)
-            : count(store.steamAudit.games.count)
+            : count(store.steamAudit.games.count + store.localGames.count)
     }
 
     private var batteryBadge: String {

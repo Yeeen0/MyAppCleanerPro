@@ -142,7 +142,7 @@ struct BatteryView: View {
                         Text(battery.statusMessage)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        HStack(spacing: 10) {
+                        FlowLayout(spacing: 8) {
                             if battery.config.enabled {
                                 statusPill("Лимит: \(limit)%", color: .blue, icon: "shield.fill")
                             } else {
@@ -283,8 +283,8 @@ struct BatteryView: View {
                             let selected = battery.config.limitPercent == p
                             Button("\(p)%") {
                                 battery.updateConfig {
-                                    $0.enabled = (p < 100) ? true : $0.enabled
                                     $0.limitPercent = p
+                                    $0.enabled = (p < 100)
                                 }
                             }
                             .buttonStyle(.bordered)

@@ -16,7 +16,7 @@ struct MainView: View {
         ZStack(alignment: .bottom) {
             NavigationSplitView {
                 SidebarView(store: store, battery: battery, memory: memory)
-                    .navigationSplitViewColumnWidth(min: 230, ideal: 255, max: 300)
+                    .navigationSplitViewColumnWidth(min: 235, ideal: 265, max: 310)
             } detail: {
                 detailContent
             }

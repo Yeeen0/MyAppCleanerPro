@@ -98,7 +98,7 @@ public final class BatteryService {
         let status = reading.status
         let isFresh = status.map { $0.daemonRunning && Date().timeIntervalSince($0.updatedAt) < 25 } ?? false
         update(\.daemonRunning, reading.installed && isFresh)
-        update(\.daemonNeedsUpdate, reading.installed && status?.daemonVersion != BatteryDaemonStatus.currentDaemonVersion)
+        update(\.daemonNeedsUpdate, reading.installed && isFresh && status?.daemonVersion != BatteryDaemonStatus.currentDaemonVersion)
         update(\.daemonPID, status?.daemonPID ?? 0)
         update(\.isHeatPaused, daemonRunning && status?.heatPauseActive == true)
 

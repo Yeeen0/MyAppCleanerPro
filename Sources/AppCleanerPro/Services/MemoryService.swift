@@ -13,6 +13,8 @@ public final class MemoryService {
     public var lastMessage: String?
 
     @ObservationIgnored private var poller: AdaptivePoller?
+    @ObservationIgnored private var liveViewers: Int = 0
+    @ObservationIgnored private var liveProcessTick: Int = 0
 
     public init() {
         let poller = AdaptivePoller(live: 3, idle: 30) { [weak self] in self?.refreshSnapshot() }
@@ -20,8 +22,15 @@ public final class MemoryService {
         self.poller = poller
     }
 
-    public func beginLiveUpdates() { poller?.addViewer() }
-    public func endLiveUpdates() { poller?.removeViewer() }
+    public func beginLiveUpdates() {
+        liveViewers += 1
+        poller?.addViewer()
+    }
+
+    public func endLiveUpdates() {
+        liveViewers = max(0, liveViewers - 1)
+        poller?.removeViewer()
+    }
 
     private func refreshSnapshot() {
         let next = MemoryMonitor.readSnapshot()
@@ -29,6 +38,16 @@ public final class MemoryService {
             || abs(Int64(next.swapUsedBytes) - Int64(snapshot.swapUsedBytes)) >= 32_000_000
             || next.pressureLevel != snapshot.pressureLevel
         if changed { snapshot = next }
+
+        if liveViewers > 0 {
+            liveProcessTick += 1
+            if liveProcessTick % 2 == 0 {
+                Task.detached(priority: .utility) { [weak self] in
+                    let processes = MemoryMonitor.readTopProcesses(limit: 15)
+                    await self?.setProcesses(processes)
+                }
+            }
+        }
     }
 
     public func refreshAll() {

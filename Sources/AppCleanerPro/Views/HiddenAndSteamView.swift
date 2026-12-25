@@ -19,6 +19,7 @@ struct HiddenAndSteamView: View {
     @State private var filter: InternalDataFilter = .all
     @State private var searchText: String = ""
     @State private var didAutoExpand: Bool = false
+    @State private var didRefreshMissingGames: Bool = false
 
     private var filteredGroups: [AppInternalAuditGroup] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -54,8 +55,6 @@ struct HiddenAndSteamView: View {
 
                 summarySafeCleanCard
 
-                allAppsInternalSection
-
                 if !store.localGames.isEmpty {
                     localGamesSection
                 }
@@ -64,12 +63,17 @@ struct HiddenAndSteamView: View {
                     steamSection
                 }
 
+                allAppsInternalSection
+
                 hiddenHeavySection
             }
             .padding(20)
         }
         .onAppear {
             if !store.isLoadingSavedScan && store.appInternalAudits.isEmpty && store.hiddenHeavyItems.isEmpty && store.localGames.isEmpty && store.steamAudit.steamRootURL == nil {
+                store.refreshHiddenAndSteam()
+            } else if !store.isLoadingSavedScan && !didRefreshMissingGames && store.localGames.isEmpty && store.loadedFromCache {
+                didRefreshMissingGames = true
                 store.refreshHiddenAndSteam()
             }
             applyAutoExpandIfNeeded()
@@ -375,7 +379,7 @@ struct HiddenAndSteamView: View {
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 8) {
-                if item.safety == .reviewHeavy {
+                if item.safety == .reviewHeavy && isDirectoryAtPath(item.url) {
                     Button {
                         folders.toggle(item.url)
                     } label: {
@@ -466,7 +470,7 @@ struct HiddenAndSteamView: View {
     }
 
     private func childrenView(for url: URL, parentLabel: String) -> some View {
-        FolderChildrenView(url: url, model: folders) { child in
+        FolderChildrenView(url: url, model: folders, isDeleting: store.isDeleting) { child in
             store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "\(parentLabel): \(child.name)")
         }
         .padding(.top, 4)
@@ -492,9 +496,10 @@ struct HiddenAndSteamView: View {
 
                 ForEach(store.localGames) { game in
                     let isExpanded = folders.isExpanded(game.url)
+                    let canExpandGame = !game.isAppBundle && isDirectoryAtPath(game.url)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .center, spacing: 12) {
-                            if !game.isAppBundle {
+                            if canExpandGame {
                                 Button {
                                     folders.toggle(game.url)
                                 } label: {
@@ -565,7 +570,7 @@ struct HiddenAndSteamView: View {
                             }
                         }
 
-                        if isExpanded && !game.isAppBundle {
+                        if isExpanded && canExpandGame {
                             childrenView(for: game.url, parentLabel: game.name)
                         }
                     }

@@ -266,7 +266,7 @@ struct ClutterRowView: View {
     private var isLocked: Bool { item.isProtected || item.isOriginalCopy }
 
     private var canExpand: Bool {
-        item.sizeBytes >= 10_000_000 && (item.section == .cachesAndDev || item.section == .orphans)
+        item.sizeBytes >= 10_000_000 && (item.section == .cachesAndDev || item.section == .orphans) && isDirectoryAtPath(item.url)
     }
 
     var body: some View {
@@ -335,7 +335,7 @@ struct ClutterRowView: View {
                 }
 
                 if folders.isExpanded(item.url) {
-                    FolderChildrenView(url: item.url, model: folders, indent: 40) { child in
+                    FolderChildrenView(url: item.url, model: folders, indent: 40, isDeleting: store.isDeleting) { child in
                         store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Удаление: \(child.name)")
                     }
                 }

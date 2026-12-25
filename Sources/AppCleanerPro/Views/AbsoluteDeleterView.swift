@@ -198,7 +198,7 @@ struct AbsoluteDeleterView: View {
                     .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
 
                     LazyVStack(spacing: 6) {
-                        ForEach(removableApps.prefix(40)) { app in
+                        ForEach(removableApps) { app in
                             HStack(spacing: 10) {
                                 FileIconView(path: app.url.path, size: 28)
                                 VStack(alignment: .leading, spacing: 1) {

@@ -31,6 +31,7 @@ struct SettingsView: View {
             .padding(20)
         }
         .onAppear {
+            store.hasFullDiskAccess = CleanupService.hasFullDiskAccess()
             refreshFinderExtStatus()
             refreshLoginItemStatus()
         }
@@ -73,9 +74,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Открыть объекты входа") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
-                                NSWorkspace.shared.open(url)
-                            }
+                            SystemSettings.openLoginItems()
                         }
                         .controlSize(.small)
                     }
@@ -241,6 +240,23 @@ struct SettingsView: View {
                 Label("Правила защиты и удобства", systemImage: "lock.shield.fill")
                     .font(.headline)
                     .foregroundStyle(.blue)
+
+                HStack(spacing: 10) {
+                    Text("Полный доступ к диску (FDA):")
+                        .font(.subheadline)
+                    Text(store.hasFullDiskAccess ? "ВЫДАН" : "НЕ ВЫДАН")
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .foregroundStyle(store.hasFullDiskAccess ? .green : .orange)
+                        .background((store.hasFullDiskAccess ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+                    Spacer()
+                    Button("Открыть «Доступ к диску»") {
+                        SystemSettings.openFullDiskAccess()
+                    }
+                    .controlSize(.small)
+                }
+
+                Divider()
 
                 Toggle("Защищать запущенные приложения от случайного удаления", isOn: Binding(
                     get: { store.settings.protectRunningApps },

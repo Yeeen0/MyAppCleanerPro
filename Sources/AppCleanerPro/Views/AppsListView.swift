@@ -134,6 +134,7 @@ struct AppsListView: View {
                             }
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack(spacing: 6) {

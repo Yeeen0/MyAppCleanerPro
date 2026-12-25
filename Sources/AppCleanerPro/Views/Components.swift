@@ -282,6 +282,10 @@ struct SizeText: View {
     }
 }
 
+func isDirectoryAtPath(_ url: URL) -> Bool {
+    (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+}
+
 func revealInFinder(_ url: URL) {
     NSWorkspace.shared.activateFileViewerSelecting([url])
 }

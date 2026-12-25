@@ -637,13 +637,14 @@ private struct TrashInspectorSheet: View {
     private let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
 
     var body: some View {
+        let displayedBytes = isLoading ? store.trashBytes : items.reduce(Int64(0)) { $0 + $1.sizeBytes }
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Image(systemName: "trash.fill").foregroundStyle(.red).font(.title2)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Состав Корзины (~/.Trash)")
                         .font(.title3.weight(.bold))
-                    Text("\(RUFormat.items(items.count)) · \(RUFormat.bytes(store.trashBytes))")
+                    Text("\(RUFormat.items(items.count)) · \(RUFormat.bytes(displayedBytes))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -666,8 +667,16 @@ private struct TrashInspectorSheet: View {
                 LoadingRow(text: "Подсчёт размеров файлов в Корзине...")
                     .frame(maxWidth: .infinity, minHeight: 240)
             } else if items.isEmpty {
-                EmptyNote(icon: "checkmark.circle", text: "Корзина пуста или macOS запрещает её чтение.")
-                    .frame(maxWidth: .infinity, minHeight: 240)
+                VStack(spacing: 10) {
+                    EmptyNote(icon: "checkmark.circle", text: "Корзина пуста или macOS запрещает её чтение.")
+                    if !store.hasFullDiskAccess {
+                        Button("Открыть «Доступ к диску»") {
+                            SystemSettings.openFullDiskAccess()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 240)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
@@ -715,7 +724,7 @@ private struct TrashInspectorSheet: View {
                 Button(role: .destructive) {
                     showEmptyAllConfirm = true
                 } label: {
-                    Label("Очистить всю Корзину (\(RUFormat.bytes(store.trashBytes)))", systemImage: "trash.fill")
+                    Label("Очистить всю Корзину (\(RUFormat.bytes(displayedBytes)))", systemImage: "trash.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)

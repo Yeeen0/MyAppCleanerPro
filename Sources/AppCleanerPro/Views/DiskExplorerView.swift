@@ -123,6 +123,7 @@ struct DiskExplorerView: View {
                     quickChip("Весь диск", URL(fileURLWithPath: "/"))
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 breadcrumbBar
                 HStack(spacing: 5) {
@@ -144,6 +145,7 @@ struct DiskExplorerView: View {
             }
         }
         .padding(18)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var breadcrumbs: [URL] {
@@ -201,6 +203,7 @@ struct DiskExplorerView: View {
                     }
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -398,6 +401,7 @@ private struct TreemapPanel: View {
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .font(.caption)

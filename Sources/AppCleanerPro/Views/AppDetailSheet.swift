@@ -189,7 +189,7 @@ struct AppDetailSheet: View {
                     Section(groupTitle) {
                         ForEach(indices, id: \.self) { idx in
                             let file = app.relatedFiles[idx]
-                            let canExpand = file.kind != .appBundle && file.sizeBytes >= 1_000_000
+                            let canExpand = file.kind != .appBundle && file.sizeBytes >= 1_000_000 && isDirectoryAtPath(file.url)
                             let isExpanded = folders.isExpanded(file.url)
 
                             VStack(alignment: .leading, spacing: 6) {
@@ -242,7 +242,7 @@ struct AppDetailSheet: View {
                                 }
 
                                 if isExpanded {
-                                    FolderChildrenView(url: file.url, model: folders, limit: 12, indent: 42) { child in
+                                    FolderChildrenView(url: file.url, model: folders, limit: 12, indent: 42, isDeleting: store.isDeleting) { child in
                                         store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Удаление из \(app.name): \(child.name)")
                                     }
                                 }
@@ -317,6 +317,19 @@ struct AppDetailSheet: View {
             if isSteamApp && store.steamAudit.games.isEmpty {
                 store.refreshHiddenAndSteam()
             }
+        }
+        .onChange(of: store.isDeleting) { _, deleting in
+            guard !deleting, let updated = store.apps.first(where: { $0.id == app.id }) else { return }
+            let selectedPaths = Set(app.relatedFiles.filter(\.isSelected).map { $0.url.standardizedFileURL.path })
+            var next = updated
+            next.relatedFiles = next.relatedFiles.map { file in
+                var copy = file
+                if !copy.isProtected {
+                    copy.isSelected = selectedPaths.contains(copy.url.standardizedFileURL.path)
+                }
+                return copy
+            }
+            app = next
         }
         .alert("Сбросить «\(app.name)» до заводских?", isPresented: $showConfirmReset) {
             Button("Отмена", role: .cancel) {}
