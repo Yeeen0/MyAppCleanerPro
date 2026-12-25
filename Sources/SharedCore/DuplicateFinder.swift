@@ -69,9 +69,13 @@ public enum DuplicateFinder {
             if isCancelled?() == true { return result }
             for (hash, copies) in grouped(partial, by: { try fullHash(of: $0) }) where copies.count >= 2 {
                 let ordered = copies.sorted { shouldKeep($0, over: $1, rule: keepRule) }
-                let originBlock = firstPhysicalBlock(of: ordered[0].path)
+                // Use APFS ATTR_CMNEXT_PRIVATESIZE (never F_LOG2PHYS) to identify copies sharing extents
+                // with clones or local snapshots whose deletion would reclaim fewer blocks.
                 let shared = ordered.dropFirst()
-                    .filter { originBlock != nil && $0.device == ordered[0].device && firstPhysicalBlock(of: $0.path) == originBlock }
+                    .filter { copy in
+                        copy.device == ordered[0].device
+                            && APFSInspector.hasSharedBlocks(at: copy.path, allocatedBytes: copy.allocatedBytes)
+                    }
                     .map(\.path)
                 result.append(Group(
                     hash: hash,
@@ -158,20 +162,6 @@ public enum DuplicateFinder {
         let low = name.lowercased()
         return low.contains(" copy") || low.contains("копия")
             || name.range(of: #"\(\d+\)"#, options: .regularExpression) != nil
-    }
-
-    /// Device offset of the first block. Two files with the same offset are APFS clones.
-    private static func firstPhysicalBlock(of path: String) -> Int64? {
-        #if os(macOS)
-        let descriptor = open(path, O_RDONLY)
-        guard descriptor >= 0 else { return nil }
-        defer { close(descriptor) }
-        var location = log2phys()
-        guard fcntl(descriptor, F_LOG2PHYS, &location) == 0, location.l2p_devoffset > 0 else { return nil }
-        return Int64(location.l2p_devoffset)
-        #else
-        return nil
-        #endif
     }
 }
 

@@ -3,7 +3,11 @@ import AppKit
 
 public final class DeepDiskScanner: @unchecked Sendable {
     let fm = FileManager.default
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let home: String
+    let systemLibraryPath: String
+    let applicationsRoots: [String]
+    let includeSystemLocations: Bool
+    let checkLaunchServices: Bool
 
     // System, runtime, and legitimate non-.app directories that must NEVER be flagged as orphaned leftovers.
     private static let orphanWhitelist: Set<String> = [
@@ -32,7 +36,20 @@ public final class DeepDiskScanner: @unchecked Sendable {
         "cookies", "containers", "group containers", "scripts", "application scripts"
     ]
 
-    public init() {}
+    public init(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        systemLibraryPath: String = "/Library",
+        applicationsRoots: [String]? = nil,
+        includeSystemLocations: Bool = true,
+        checkLaunchServices: Bool = true
+    ) {
+        let stdHome = URL(fileURLWithPath: homeDirectory).standardizedFileURL.path
+        self.home = stdHome
+        self.systemLibraryPath = URL(fileURLWithPath: systemLibraryPath).standardizedFileURL.path
+        self.applicationsRoots = applicationsRoots ?? ["/Applications", "\(stdHome)/Applications"]
+        self.includeSystemLocations = includeSystemLocations
+        self.checkLaunchServices = checkLaunchServices
+    }
 
     public func scanAll(
         installedApps: [InstalledAppItem],
@@ -94,8 +111,9 @@ public final class DeepDiskScanner: @unchecked Sendable {
 
     func scanInstallers(appIndex: AppNameIndex) -> [ClutterItem] {
         let searchDirs = ["\(home)/Downloads", "\(home)/Desktop"]
-        let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip"]
+        let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip", "ipsw"]
         var items: [ClutterItem] = []
+        var seen = Set<String>()
 
         for dir in searchDirs {
             let dirURL = URL(fileURLWithPath: dir)
@@ -106,7 +124,8 @@ public final class DeepDiskScanner: @unchecked Sendable {
             ) else { continue }
 
             for url in children {
-                if MetadataHelper.isSymbolicLink(at: url) { continue }
+                let std = url.standardizedFileURL.path
+                guard !seen.contains(std), !MetadataHelper.isSymbolicLink(at: url) else { continue }
                 let ext = url.pathExtension.lowercased()
                 let isInstallerZip = ext == "zip" && !MetadataHelper.isDataless(path: url.path)
                     && InstallerArchive.containsApplication(at: url)
@@ -114,9 +133,31 @@ public final class DeepDiskScanner: @unchecked Sendable {
 
                 let size = MetadataHelper.fileOrDirectorySize(at: url)
                 guard size > 500_000 else { continue }
+                seen.insert(std)
 
                 let meta = MetadataHelper.readMetadata(url: url)
                 let age = meta.ageDays ?? 0
+                if ext == "ipsw" {
+                    items.append(ClutterItem(
+                        title: url.lastPathComponent,
+                        subtitle: "Прошивка iOS / iPadOS · \(abbreviatePath(url.deletingLastPathComponent().path))",
+                        url: url,
+                        section: .installers,
+                        sizeBytes: size,
+                        ageDays: age,
+                        unusedDays: meta.unusedDays,
+                        category: .recommended,
+                        verdictReason: "Файл прошивки Apple (.ipsw) — после обновления устройства обычно не нужен.",
+                        tags: [
+                            SmartTag(text: "Прошивка .ipsw", icon: "iphone.and.arrow.forward", tone: .warning),
+                            SmartTag(text: RUFormat.ageTag(age), icon: "clock.fill", tone: .info)
+                        ],
+                        isProtected: false,
+                        isSelected: false
+                    ))
+                    continue
+                }
+
                 let matchedApp = appIndex.matchInstallerName(url.deletingPathExtension().lastPathComponent)
                 let (cat, reason, tags) = VerdictEngine.evaluateInstaller(
                     name: url.lastPathComponent,
@@ -141,10 +182,97 @@ public final class DeepDiskScanner: @unchecked Sendable {
                 ))
             }
         }
+
+        // iOS / iPadOS firmware images (.ipsw) stored in iTunes / MobileSync Software Updates
+        let firmwareDirs = [
+            "\(home)/Library/iTunes/iPhone Software Updates",
+            "\(home)/Library/iTunes/iPad Software Updates",
+            "\(home)/Library/iTunes/iPod Software Updates",
+            "\(home)/Library/Application Support/MobileSync/Software Updates"
+        ]
+        for dir in firmwareDirs {
+            let dirURL = URL(fileURLWithPath: dir)
+            guard let children = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in children where url.pathExtension.lowercased() == "ipsw" {
+                let std = url.standardizedFileURL.path
+                guard !seen.contains(std), !MetadataHelper.isSymbolicLink(at: url), !VerdictEngine.isHardCriticalPath(std) else { continue }
+                let size = MetadataHelper.fileOrDirectorySize(at: url)
+                guard size >= 1_000_000 else { continue }
+                seen.insert(std)
+                let meta = MetadataHelper.readMetadata(url: url)
+                let age = meta.ageDays ?? 0
+                items.append(ClutterItem(
+                    title: url.lastPathComponent,
+                    subtitle: "Прошивка Apple · \(abbreviatePath(dir))",
+                    url: url,
+                    section: .installers,
+                    sizeBytes: size,
+                    ageDays: age,
+                    unusedDays: meta.unusedDays,
+                    category: .recommended,
+                    verdictReason: "Скачанный файл прошивки iPhone / iPad (.ipsw) — после установки обновления его можно безопасно удалить.",
+                    tags: [
+                        SmartTag(text: "Прошивка .ipsw", icon: "iphone.and.arrow.forward", tone: .warning),
+                        SmartTag(text: RUFormat.ageTag(age), icon: "clock.fill", tone: .info)
+                    ],
+                    isProtected: false,
+                    isSelected: false
+                ))
+            }
+        }
+
+        // macOS OS installers (`Install macOS *.app`) in /Applications, ~/Applications, and ~/Downloads
+        let macOSInstallerRoots = applicationsRoots + ["\(home)/Downloads"]
+        for dir in macOSInstallerRoots {
+            let dirURL = URL(fileURLWithPath: dir)
+            guard let children = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in children {
+                let name = url.lastPathComponent
+                let low = name.lowercased()
+                guard low.hasPrefix("install macos ") && low.hasSuffix(".app") else { continue }
+                let std = url.standardizedFileURL.path
+                guard !seen.contains(std), !MetadataHelper.isSymbolicLink(at: url), !VerdictEngine.isHardCriticalPath(std) else { continue }
+                let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: url)
+                guard size >= 1_000_000 else { continue }
+                seen.insert(std)
+                let meta = MetadataHelper.readMetadata(url: url)
+                let age = meta.ageDays ?? 0
+                items.append(ClutterItem(
+                    title: name,
+                    subtitle: "Установщик macOS · \(abbreviatePath(dir))",
+                    url: url,
+                    section: .installers,
+                    sizeBytes: size,
+                    ageDays: age,
+                    unusedDays: meta.unusedDays,
+                    category: .recommended,
+                    verdictReason: "Установщик macOS занимает гигабайты — если система уже обновлена, его можно удалить.",
+                    tags: [
+                        SmartTag(text: "Установщик macOS", icon: "laptopcomputer.and.arrow.down", tone: .warning),
+                        SmartTag(text: RUFormat.ageTag(age), icon: "clock.fill", tone: .info)
+                    ],
+                    isProtected: false,
+                    isSelected: false
+                ))
+            }
+        }
+
         return items.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 
     // MARK: - 2. Orphaned Leftovers
+    public func scanOrphans(installedApps: [InstalledAppItem]) -> [ClutterItem] {
+        scanOrphans(appIndex: AppNameIndex(apps: installedApps))
+    }
+
     func scanOrphans(appIndex: AppNameIndex) -> [ClutterItem] {
         let locations: [(String, String)] = [
             ("\(home)/Library/Application Support", "Application Support"),
@@ -213,30 +341,61 @@ public final class DeepDiskScanner: @unchecked Sendable {
                 ))
             }
         }
-        // Orphaned Final Cut Pro auto-backups when FCP itself is no longer installed.
-        let fcpBackupsURL = URL(fileURLWithPath: "\(home)/Movies/Final Cut Backups.localized")
-        if fm.fileExists(atPath: fcpBackupsURL.path),
-           !MetadataHelper.isSymbolicLink(at: fcpBackupsURL),
-           !appIndex.matchesAnyInstalledApp(entryName: "Final Cut Pro"),
-           !isBundleKnownToSystem("com.apple.FinalCut") {
-            let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: fcpBackupsURL)
-            if size >= 1_000_000 {
-                let meta = MetadataHelper.readMetadata(url: fcpBackupsURL)
+        // Orphaned Final Cut Pro folders when FCP itself is no longer installed (strictly .review, never auto-selected).
+        let fcpInstalled = appIndex.matchesAnyInstalledApp(entryName: "Final Cut Pro")
+            || isBundleKnownToSystem("com.apple.FinalCut")
+        if !fcpInstalled {
+            var fcpOrphanCandidates: [(url: URL, title: String, subtitle: String, reason: String, needsAdmin: Bool)] = [
+                (
+                    URL(fileURLWithPath: "\(home)/Movies/Final Cut Backups.localized"),
+                    "Final Cut Backups.localized",
+                    "Автобэкапы · ~/Movies",
+                    "Автобэкапы проектов удалённого Final Cut Pro — проверьте, нужны ли они ещё.",
+                    false
+                ),
+                (
+                    URL(fileURLWithPath: "\(home)/Movies/Motion Templates.localized"),
+                    "Motion Templates.localized",
+                    "Шаблоны и эффекты · ~/Movies",
+                    "Шаблоны Motion / Final Cut Pro остались после удаления Final Cut Pro — проверьте перед удалением.",
+                    false
+                )
+            ]
+            if includeSystemLocations {
+                fcpOrphanCandidates.append((
+                    URL(fileURLWithPath: "\(systemLibraryPath)/Application Support/Final Cut Pro"),
+                    "Final Cut Pro",
+                    "Системные ресурсы · \(systemLibraryPath)/Application Support",
+                    "Общие ресурсы и шаблоны удалённого Final Cut Pro — проверьте перед удалением.",
+                    true
+                ))
+            }
+            for candidate in fcpOrphanCandidates {
+                guard fm.fileExists(atPath: candidate.url.path),
+                      !MetadataHelper.isSymbolicLink(at: candidate.url),
+                      !VerdictEngine.isHardCriticalPath(candidate.url.path) else { continue }
+                let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: candidate.url)
+                guard size >= 1_000_000 else { continue }
+                let meta = MetadataHelper.readMetadata(url: candidate.url)
                 let age = meta.ageDays ?? 0
+                var tags = [
+                    SmartTag(text: "Приложение удалено (Final Cut Pro)", icon: "exclamationmark.triangle.fill", tone: .warning),
+                    SmartTag(text: RUFormat.ageTag(age), icon: "clock.fill", tone: .info)
+                ]
+                if candidate.needsAdmin {
+                    tags.append(SmartTag(text: "Нужен пароль админа", icon: "key.fill", tone: .info))
+                }
                 items.append(ClutterItem(
-                    title: "Final Cut Backups.localized",
-                    subtitle: "Автобэкапы · ~/Movies",
-                    url: fcpBackupsURL,
+                    title: candidate.title,
+                    subtitle: candidate.subtitle,
+                    url: candidate.url,
                     section: .orphans,
                     sizeBytes: size,
                     ageDays: age,
                     unusedDays: meta.unusedDays,
                     category: .review,
-                    verdictReason: "Автобэкапы проектов удалённого Final Cut Pro.",
-                    tags: [
-                        SmartTag(text: "Приложение удалено (Final Cut Pro)", icon: "exclamationmark.triangle.fill", tone: .warning),
-                        SmartTag(text: RUFormat.ageTag(age), icon: "clock.fill", tone: .info)
-                    ],
+                    verdictReason: candidate.reason,
+                    tags: tags,
                     isProtected: false,
                     isSelected: false
                 ))
@@ -410,6 +569,7 @@ public final class DeepDiskScanner: @unchecked Sendable {
     }
 
     private func isBundleKnownToSystem(_ name: String) -> Bool {
+        guard checkLaunchServices else { return false }
         let identifier = name.hasSuffix(".savedState") ? String(name.dropLast(".savedState".count)) : name
         guard identifier.split(separator: ".").count >= 3,
               let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return false }

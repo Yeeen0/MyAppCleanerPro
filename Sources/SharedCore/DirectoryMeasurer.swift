@@ -1,25 +1,91 @@
 import Foundation
 import Darwin
 
-/// Size of a file tree measured in one pass.
+/// Read-only APFS extent inspection using `getattrlist(2)` + `ATTR_CMNEXT_PRIVATESIZE`
+/// with explicit `ATTR_CMN_RETURNED_ATTRS` verification.
+/// Never uses `F_LOG2PHYS` to estimate reclaimable disk space.
+public enum APFSInspector {
+    #if os(macOS)
+    private struct PrivateSizeAttrBuf {
+        var length: UInt32 = 0
+        var returned: attribute_set_t = attribute_set_t()
+        var privateSize: off_t = 0
+    }
+    #endif
+
+    /// Returns bytes exclusively owned by the regular file at `path` (immediately reclaimable if unlinked),
+    /// or `nil` when the filesystem does not support `ATTR_CMNEXT_PRIVATESIZE` or the call fails.
+    public static func privateSize(of path: String) -> Int64? {
+        #if os(macOS)
+        var attrList = attrlist()
+        attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)
+        attrList.forkattr = UInt32(ATTR_CMNEXT_PRIVATESIZE)
+
+        var buf = PrivateSizeAttrBuf()
+        let rc = getattrlist(
+            path,
+            &attrList,
+            &buf,
+            MemoryLayout<PrivateSizeAttrBuf>.size,
+            UInt32(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)
+        )
+        guard rc == 0 else { return nil }
+        guard (buf.returned.forkattr & UInt32(ATTR_CMNEXT_PRIVATESIZE)) != 0 else { return nil }
+        return max(0, Int64(buf.privateSize))
+        #else
+        return nil
+        #endif
+    }
+
+    /// Honest estimate of immediately reclaimable bytes for a file.
+    /// Falls back to `allocatedBytes` (never `0`) when `ATTR_CMNEXT_PRIVATESIZE` is unavailable.
+    public static func estimatedReclaimableBytes(of path: String, allocatedBytes: Int64) -> Int64 {
+        guard allocatedBytes > 0 else { return 0 }
+        guard let priv = privateSize(of: path) else { return allocatedBytes }
+        return min(allocatedBytes, max(0, priv))
+    }
+
+    /// True when the file shares physical blocks with an APFS clone or local snapshot
+    /// (`privateSize < allocatedBytes`). Returns `false` if unsupported or unreadable.
+    public static func hasSharedBlocks(at path: String, allocatedBytes: Int64) -> Bool {
+        guard allocatedBytes > 0, let priv = privateSize(of: path) else { return false }
+        return priv < allocatedBytes
+    }
+}
+
+/// Size of a file tree measured in one pass across three honest dimensions:
+/// 1) `logicalBytes`: apparent file length sum (`st_size`),
+/// 2) `allocatedBytes`: real allocated disk blocks (`st_blocks * 512`, hard links deduplicated),
+/// 3) `estimatedReclaimableBytes`: immediate reclaim estimate via APFS `ATTR_CMNEXT_PRIVATESIZE`
+///    (honest fallback to `allocatedBytes` on non-APFS volumes; never a 100% guarantee when snapshots/clones overlap).
 public struct DirectoryMeasure: Equatable, Sendable {
-    /// Bytes really occupied on disk (`st_blocks * 512`). This is what deletion can free.
+    /// Bytes really occupied on disk (`st_blocks * 512`).
     public var allocatedBytes: Int64
     /// Sum of file lengths. Much larger than `allocatedBytes` for sparse files such as `Docker.raw`.
     public var logicalBytes: Int64
+    /// Estimated immediately reclaimable bytes (lower than `allocatedBytes` for APFS clones/snapshot-shared blocks).
+    public var estimatedReclaimableBytes: Int64
     public var fileCount: Int
 
-    public static let zero = DirectoryMeasure(allocatedBytes: 0, logicalBytes: 0, fileCount: 0)
+    public static let zero = DirectoryMeasure(allocatedBytes: 0, logicalBytes: 0, fileCount: 0, estimatedReclaimableBytes: 0)
 
-    public init(allocatedBytes: Int64, logicalBytes: Int64, fileCount: Int) {
+    public init(
+        allocatedBytes: Int64,
+        logicalBytes: Int64,
+        fileCount: Int,
+        estimatedReclaimableBytes: Int64? = nil
+    ) {
         self.allocatedBytes = allocatedBytes
         self.logicalBytes = logicalBytes
+        self.estimatedReclaimableBytes = estimatedReclaimableBytes ?? allocatedBytes
         self.fileCount = fileCount
     }
 
     public static func += (lhs: inout DirectoryMeasure, rhs: DirectoryMeasure) {
         lhs.allocatedBytes += rhs.allocatedBytes
         lhs.logicalBytes += rhs.logicalBytes
+        lhs.estimatedReclaimableBytes += rhs.estimatedReclaimableBytes
         lhs.fileCount += rhs.fileCount
     }
 
@@ -46,6 +112,7 @@ public enum DirectoryMeasurer {
     public static func measure(
         path: String,
         cache: DirectorySizeCache? = .shared,
+        measurePrivateSize: Bool = false,
         isCancelled: (() -> Bool)? = nil
     ) -> DirectoryMeasure {
         if let cached = cache?.measure(for: path) { return cached }
@@ -55,7 +122,7 @@ public enum DirectoryMeasurer {
         let kind = root.st_mode & S_IFMT
         if kind == S_IFLNK { return .zero }
         if kind != S_IFDIR {
-            let single = fileMeasure(root)
+            let single = fileMeasure(root, path: path, checkPrivateSize: true)
             cache?.store(single, for: path)
             return single
         }
@@ -115,7 +182,8 @@ public enum DirectoryMeasurer {
                     // A hard link shares blocks with a file we have already counted.
                     guard seenHardLinks.insert(key).inserted else { continue }
                 }
-                stack[stack.count - 1] += fileMeasure(st.pointee)
+                let entryPath = measurePrivateSize ? String(cString: entry.pointee.fts_path) : nil
+                stack[stack.count - 1] += fileMeasure(st.pointee, path: entryPath, checkPrivateSize: measurePrivateSize)
             default:
                 // Symlinks, unreadable folders and errors contribute nothing.
                 break
@@ -127,32 +195,54 @@ public enum DirectoryMeasurer {
         return result
     }
 
-    static func fileMeasure(_ st: stat) -> DirectoryMeasure {
-        DirectoryMeasure(
-            allocatedBytes: Int64(st.st_blocks) * 512,
-            logicalBytes: Int64(st.st_size),
-            fileCount: 1
+    static func fileMeasure(_ st: stat, path: String? = nil, checkPrivateSize: Bool = false) -> DirectoryMeasure {
+        let allocated = Int64(st.st_blocks) * 512
+        let logical = Int64(st.st_size)
+        let reclaimable: Int64
+        if checkPrivateSize, let path, allocated > 0 {
+            reclaimable = APFSInspector.estimatedReclaimableBytes(of: path, allocatedBytes: allocated)
+        } else {
+            reclaimable = allocated
+        }
+        return DirectoryMeasure(
+            allocatedBytes: allocated,
+            logicalBytes: logical,
+            fileCount: 1,
+            estimatedReclaimableBytes: reclaimable
         )
     }
 }
 
-/// Session cache of folder sizes shared by all scanners.
+/// Session or bounded-LRU cache of folder sizes.
+/// `DirectorySizeCache.shared` is strictly session-scoped for bulk scans;
+/// interactive views such as Disk Explorer must instantiate an isolated bounded LRU instance (`maxEntries` + `alwaysActive: true`).
 public final class DirectorySizeCache: @unchecked Sendable {
     public static let shared = DirectorySizeCache()
 
     private let lock = NSLock()
+    private let maxEntries: Int?
+    private let alwaysActive: Bool
     private var activeSessions = 0
     private var entries: [String: DirectoryMeasure] = [:]
+    private var lruOrder: [String] = []
     private var hits = 0
 
-    init() {}
+    public init(maxEntries: Int? = nil, alwaysActive: Bool = false) {
+        self.maxEntries = maxEntries.map { max(1, $0) }
+        self.alwaysActive = alwaysActive
+    }
+
+    private var isAccepting: Bool {
+        alwaysActive || activeSessions > 0
+    }
 
     /// Sessions nest: a refresh that starts during a full scan reuses its cache, and finishing one of them
     /// no longer wipes the entries that the other is still using.
     public func beginSession() {
         lock.lock()
-        if activeSessions == 0 {
+        if !alwaysActive && activeSessions == 0 {
             entries.removeAll(keepingCapacity: true)
+            lruOrder.removeAll(keepingCapacity: true)
             hits = 0
         }
         activeSessions += 1
@@ -162,8 +252,9 @@ public final class DirectorySizeCache: @unchecked Sendable {
     public func endSession() {
         lock.lock()
         activeSessions = max(0, activeSessions - 1)
-        if activeSessions == 0 {
+        if !alwaysActive && activeSessions == 0 {
             entries.removeAll(keepingCapacity: false)
+            lruOrder.removeAll(keepingCapacity: false)
         }
         lock.unlock()
     }
@@ -171,14 +262,26 @@ public final class DirectorySizeCache: @unchecked Sendable {
     public func measure(for path: String) -> DirectoryMeasure? {
         lock.lock()
         defer { lock.unlock() }
-        guard activeSessions > 0, let found = entries[path] else { return nil }
+        guard isAccepting, let found = entries[path] else { return nil }
         hits += 1
+        if maxEntries != nil {
+            touchLRU(path)
+        }
         return found
     }
 
     public func store(_ measure: DirectoryMeasure, for path: String) {
         lock.lock()
-        if activeSessions > 0 { entries[path] = measure }
+        if isAccepting {
+            entries[path] = measure
+            if let limit = maxEntries {
+                touchLRU(path)
+                while entries.count > limit, !lruOrder.isEmpty {
+                    let evicted = lruOrder.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+        }
         lock.unlock()
     }
 
@@ -198,6 +301,16 @@ public final class DirectorySizeCache: @unchecked Sendable {
         entries = entries.filter { key, _ in
             key != std && !key.hasPrefix(below) && !std.hasPrefix(key.hasSuffix("/") ? key : key + "/")
         }
+        if maxEntries != nil {
+            lruOrder.removeAll { entries[$0] == nil }
+        }
+        lock.unlock()
+    }
+
+    public func clearAll() {
+        lock.lock()
+        entries.removeAll(keepingCapacity: false)
+        lruOrder.removeAll(keepingCapacity: false)
         lock.unlock()
     }
 
@@ -211,5 +324,12 @@ public final class DirectorySizeCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return hits
+    }
+
+    private func touchLRU(_ key: String) {
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(key)
     }
 }

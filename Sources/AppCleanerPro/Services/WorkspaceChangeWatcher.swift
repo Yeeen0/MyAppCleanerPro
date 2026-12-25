@@ -1,22 +1,11 @@
 import Foundation
 import CoreServices
+import SharedCore
 
 /// Lightweight event-driven watcher (`FSEventStream`) for newly installed apps, games, and installers.
-/// Uses almost zero CPU/battery compared to continuous polling.
+/// Filters out noisy internal `.app` writes, pauses in Low Power Mode, and throttles `~/Games` events.
 public final class WorkspaceChangeWatcher: @unchecked Sendable {
-    public struct ChangeSet: Equatable, Sendable {
-        public var appsChanged: Bool
-        public var gamesChanged: Bool
-        public var downloadsChanged: Bool
-
-        public var isEmpty: Bool { !appsChanged && !gamesChanged && !downloadsChanged }
-
-        public init(appsChanged: Bool = false, gamesChanged: Bool = false, downloadsChanged: Bool = false) {
-            self.appsChanged = appsChanged
-            self.gamesChanged = gamesChanged
-            self.downloadsChanged = downloadsChanged
-        }
-    }
+    public typealias ChangeSet = WorkspaceChangeSet
 
     public var isRunning: Bool {
         lock.lock()
@@ -25,15 +14,19 @@ public final class WorkspaceChangeWatcher: @unchecked Sendable {
     }
 
     private let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-    private let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip", "app"]
     private let queue = DispatchQueue(label: "com.appcleanerpro.workspacewatch", qos: .utility)
     private let lock = NSLock()
     private var stream: FSEventStreamRef?
+    private var filter: WorkspaceEventFilter
     private var pending = ChangeSet()
     private var debounceWork: DispatchWorkItem?
     private let onChanges: @Sendable (ChangeSet) -> Void
 
     public init(onChanges: @escaping @Sendable (ChangeSet) -> Void) {
+        self.filter = WorkspaceEventFilter(
+            homePath: FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+            gamesCooldownSeconds: 45
+        )
         self.onChanges = onChanges
     }
 
@@ -108,34 +101,17 @@ public final class WorkspaceChangeWatcher: @unchecked Sendable {
     }
 
     private func handleEvents(_ paths: [String]) {
-        let userAppsPrefix = "\(home)/Applications"
-        let gamesPrefix = "\(home)/Games"
-        let downloadsPrefix = "\(home)/Downloads"
-        var batch = ChangeSet()
-
-        for raw in paths {
-            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
-            if std == "/Applications" || std.hasPrefix("/Applications/")
-                || std == userAppsPrefix || std.hasPrefix(userAppsPrefix + "/") {
-                // Ignore edits to AppCleaner Pro itself.
-                if std.contains("/AppCleaner Pro.app") { continue }
-                batch.appsChanged = true
-            } else if std == gamesPrefix || std.hasPrefix(gamesPrefix + "/") {
-                batch.gamesChanged = true
-            } else if std.hasPrefix(downloadsPrefix + "/") {
-                let ext = URL(fileURLWithPath: std).pathExtension.lowercased()
-                if installerExtensions.contains(ext) {
-                    batch.downloadsChanged = true
-                }
-            }
-        }
-
-        guard !batch.isEmpty else { return }
-
         lock.lock()
-        pending.appsChanged = pending.appsChanged || batch.appsChanged
-        pending.gamesChanged = pending.gamesChanged || batch.gamesChanged
-        pending.downloadsChanged = pending.downloadsChanged || batch.downloadsChanged
+        let batch = filter.process(
+            paths: paths,
+            now: Date(),
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        guard !batch.isEmpty else {
+            lock.unlock()
+            return
+        }
+        pending.merge(batch)
         debounceWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.flush()
@@ -151,7 +127,7 @@ public final class WorkspaceChangeWatcher: @unchecked Sendable {
         pending = ChangeSet()
         debounceWork = nil
         lock.unlock()
-        guard !toSend.isEmpty else { return }
+        guard !toSend.isEmpty, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         onChanges(toSend)
     }
 }

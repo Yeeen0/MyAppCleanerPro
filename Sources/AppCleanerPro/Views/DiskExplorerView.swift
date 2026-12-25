@@ -10,9 +10,9 @@ struct DiskExplorerView: View {
     @State private var isLoading: Bool = false
     @State private var includeHidden: Bool = true
     @State private var searchText: String = ""
-    @State private var hasCacheSession: Bool = false
     @State private var backStack: [URL] = []
     @State private var folderCache: [String: [FolderChildItem]] = [:]
+    @State private var folderCacheOrder: [String] = []
     /// Identifies the newest request: a slow answer for a folder the user has already left is ignored.
     @State private var activeLoad: CancelFlag?
     @State private var pendingBasketSnapshot: BasketSnapshot?
@@ -97,26 +97,17 @@ struct DiskExplorerView: View {
             if !store.basket.isEmpty { basketBar }
         }
         .onAppear {
-            if !hasCacheSession {
-                DirectorySizeCache.shared.beginSession()
-                hasCacheSession = true
-            }
             if children.isEmpty && !isLoading { load(currentURL, pushHistory: false) }
         }
         .onDisappear {
             activeLoad?.cancel()
             isLoading = false
-            if hasCacheSession {
-                DirectorySizeCache.shared.endSession()
-                hasCacheSession = false
-            }
         }
-        .onChange(of: store.isDeleting) { _, isDeleting in
-            // Refresh after a deletion, so the map shows what is really on the disk.
-            if !isDeleting {
-                folderCache.removeAll()
-                load(currentURL, pushHistory: false, forceRefresh: true, quietly: true)
-            }
+        .onChange(of: store.diskMutationVersion) { _, _ in
+            // Refresh after any deletion or Undo, so the map shows what is really on disk.
+            folderCache.removeAll()
+            folderCacheOrder.removeAll()
+            load(currentURL, pushHistory: false, forceRefresh: true, quietly: true)
         }
         .sheet(item: $pendingBasketSnapshot) { snapshot in
             BasketConfirmSheet(
@@ -250,7 +241,8 @@ struct DiskExplorerView: View {
                 Button {
                     let key = cacheKey(for: currentURL, includeHidden: includeHidden)
                     folderCache.removeValue(forKey: key)
-                    DirectorySizeCache.shared.invalidate(path: currentURL.standardizedFileURL.path)
+                    folderCacheOrder.removeAll { $0 == key }
+                    store.diskExplorerCache.invalidate(path: currentURL.standardizedFileURL.path)
                     load(currentURL, pushHistory: false, forceRefresh: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -417,15 +409,22 @@ struct DiskExplorerView: View {
         }
 
         let flag = CancelFlag()
+        let sizeCache = store.diskExplorerCache
         activeLoad = flag
         if !quietly { isLoading = true }
         Task.detached(priority: .userInitiated) {
             let items = HiddenDataScanner.scanDirectoryChildren(
-                at: stdTarget, includeHidden: showHidden, maxChildren: 120, isCancelled: { flag.isCancelled }
+                at: stdTarget, includeHidden: showHidden, maxChildren: 120, cache: sizeCache, isCancelled: { flag.isCancelled }
             )
             await MainActor.run {
                 guard !flag.isCancelled else { return }
                 folderCache[key] = items
+                folderCacheOrder.removeAll { $0 == key }
+                folderCacheOrder.append(key)
+                while folderCacheOrder.count > 40 {
+                    let evicted = folderCacheOrder.removeFirst()
+                    folderCache.removeValue(forKey: evicted)
+                }
                 children = items
                 isLoading = false
             }

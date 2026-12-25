@@ -74,8 +74,12 @@ public enum MetadataHelper {
     }
 
     /// Physical and logical size of a file or folder measured in one pass.
-    public static func measure(at url: URL, isCancelled: (() -> Bool)? = nil) -> DirectoryMeasure {
-        DirectoryMeasurer.measure(path: url.standardizedFileURL.path, isCancelled: isCancelled)
+    public static func measure(
+        at url: URL,
+        cache: DirectorySizeCache? = .shared,
+        isCancelled: (() -> Bool)? = nil
+    ) -> DirectoryMeasure {
+        DirectoryMeasurer.measure(path: url.standardizedFileURL.path, cache: cache, isCancelled: isCancelled)
     }
 
     /// True when an entry exists at `path`, including a symlink whose target is gone.

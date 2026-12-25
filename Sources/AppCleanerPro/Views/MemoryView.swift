@@ -146,9 +146,9 @@ struct MemoryView: View {
         }
         .onAppear {
             memory.refreshAll()
-            memory.beginLiveUpdates()
+            memory.beginLiveProcesses()
         }
-        .onDisappear { memory.endLiveUpdates() }
+        .onDisappear { memory.endLiveProcesses() }
     }
 
     private var maintenanceCard: some View {

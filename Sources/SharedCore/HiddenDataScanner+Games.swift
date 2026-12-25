@@ -13,6 +13,11 @@ extension HiddenDataScanner {
     private static let gameBundleKeywords: [String] = [
         ".game", "generals", "tlauncher", "minecraft", "epicgames", "heroic", "whisky", "crossover", "wineskin"
     ]
+    private static let knownDocumentsGameFolders: Set<String> = [
+        "generals zero hour", "command and conquer generals zero hour data", "command and conquer generals data",
+        "electronic arts", "paradox interactive", "rockstar games", "my games", "saved games",
+        "larian studios", "cd projekt red", "ubisoft", "blizzard", "square enix"
+    ]
 
     /// Finds games stored outside Steam manifests: `~/Games`, `~/Documents/Games`, non-standard home
     /// folders matched to installed apps or game archives, popular launchers/bottles, and standalone game `.app`s.
@@ -61,8 +66,40 @@ extension HiddenDataScanner {
         scanChildren(of: URL(fileURLWithPath: "\(homePath)/Documents/Games"), source: "~/Documents/Games", minBytes: 50_000_000)
         if isCancelled?() == true { return [] }
 
-        // 2. Non-standard top-level directories in Home (~/<AppName>) matched to installed apps or game archives
+        // 1b. Game folders stored directly under ~/Documents/<GameName> (strictly review; never flags non-games)
         let userApps = installedApps.filter { !$0.isSystemApp }
+        let docsURL = URL(fileURLWithPath: "\(homePath)/Documents")
+        if let docEntries = try? fm.contentsOfDirectory(
+            at: docsURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in docEntries {
+                if isCancelled?() == true { return [] }
+                let name = entry.lastPathComponent
+                let low = name.lowercased()
+                guard low != "games",
+                      !MetadataHelper.isSymbolicLink(at: entry),
+                      (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                      !VerdictEngine.isHardCriticalPath(entry.standardizedFileURL.path) else { continue }
+
+                let matchedGameApp = userApps.first { app in
+                    guard isLikelyGameApp(app) else { return false }
+                    let appName = app.name.lowercased()
+                    let bundleBase = app.url.deletingPathExtension().lastPathComponent.lowercased()
+                    return appName == low || bundleBase == low
+                        || (low.count >= 6 && (appName.contains(low) || low.contains(appName)))
+                }
+                if let matchedGameApp {
+                    add(url: entry, source: "Данные игры (~/Documents)", minBytes: 20_000_000, relatedAppName: matchedGameApp.name)
+                } else if Self.knownDocumentsGameFolders.contains(low) || containsGameArchive(in: entry) {
+                    add(url: entry, source: "Данные игры (~/Documents)", minBytes: 20_000_000)
+                }
+            }
+        }
+        if isCancelled?() == true { return [] }
+
+        // 2. Non-standard top-level directories in Home (~/<AppName>) matched to installed apps or game archives
         let homeURL = URL(fileURLWithPath: homePath)
         if let topLevel = try? fm.contentsOfDirectory(
             at: homeURL,

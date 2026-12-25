@@ -54,11 +54,11 @@ struct DashboardView: View {
         }
         .onAppear {
             battery.beginLiveUpdates()
-            memory.beginLiveUpdates()
+            memory.beginLiveStats()
         }
         .onDisappear {
             battery.endLiveUpdates()
-            memory.endLiveUpdates()
+            memory.endLiveStats()
         }
         .sheet(isPresented: $store.showSafeCleanupConfirm) {
             SafeCleanupConfirmSheet(store: store)

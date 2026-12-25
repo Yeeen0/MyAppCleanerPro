@@ -62,6 +62,11 @@ public final class ScannerStore {
     public var lastTrashError: String?
     public var lastTrashNeedsFDA: Bool = false
 
+    /// Incremented after every deletion and Undo so Disk Explorer invalidates and refreshes its view.
+    public var diskMutationVersion: Int = 0
+    /// Isolated bounded LRU size cache for Disk Explorer (never holds global `DirectorySizeCache.shared` open).
+    @ObservationIgnored public let diskExplorerCache = DirectorySizeCache(maxEntries: 512, alwaysActive: true)
+
     @ObservationIgnored var scanFlag: CancelFlag?
     @ObservationIgnored var deleteFlag: CancelFlag?
     @ObservationIgnored var smartDeleteWatcher: SmartDeleteWatcher?

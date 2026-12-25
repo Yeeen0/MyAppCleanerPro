@@ -70,11 +70,11 @@ struct MenuBarPopoverView: View {
         .frame(width: 290)
         .onAppear {
             battery.beginLiveUpdates()
-            memory.beginLiveUpdates()
+            memory.beginLiveStats()
         }
         .onDisappear {
             battery.endLiveUpdates()
-            memory.endLiveUpdates()
+            memory.endLiveStats()
         }
     }
 

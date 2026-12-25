@@ -71,26 +71,30 @@ extension DeepDiskScanner {
     }
 
     // MARK: - 7. Plugins, Widgets & Privileged Helpers
-    func scanPluginsAndWidgets() -> [ClutterItem] {
-        let dirs: [(String, String, Bool)] = [
+    public func scanPluginsAndWidgets() -> [ClutterItem] {
+        var dirs: [(String, String, Bool)] = [
             ("\(home)/Library/PreferencePanes", "Панель настроек", false),
-            ("/Library/PreferencePanes", "Системная панель настроек", true),
             ("\(home)/Library/QuickLook", "QuickLook плагин", false),
-            ("/Library/QuickLook", "QuickLook плагин", true),
             ("\(home)/Library/Spotlight", "Spotlight плагин", false),
-            ("/Library/Spotlight", "Spotlight плагин", true),
             ("\(home)/Library/Screen Savers", "Заставка", false),
-            ("/Library/Screen Savers", "Заставка", true),
             ("\(home)/Library/Internet Plug-Ins", "Браузерный плагин", false),
-            ("/Library/Internet Plug-Ins", "Браузерный плагин", true),
             ("\(home)/Library/Contextual Menu Items", "Пункт контекстного меню", false),
-            ("/Library/Contextual Menu Items", "Пункт контекстного меню", true),
             ("\(home)/Library/Services", "Служба macOS", false),
-            ("/Library/Services", "Служба macOS", true),
-            ("\(home)/Library/Widgets", "Виджет", false),
-            ("/Library/Widgets", "Виджет", true),
-            ("/Library/PrivilegedHelperTools", "Привилегированный хелпер", true)
+            ("\(home)/Library/Widgets", "Виджет", false)
         ]
+        if includeSystemLocations {
+            dirs.append(contentsOf: [
+                ("\(systemLibraryPath)/PreferencePanes", "Системная панель настроек", true),
+                ("\(systemLibraryPath)/QuickLook", "QuickLook плагин", true),
+                ("\(systemLibraryPath)/Spotlight", "Spotlight плагин", true),
+                ("\(systemLibraryPath)/Screen Savers", "Заставка", true),
+                ("\(systemLibraryPath)/Internet Plug-Ins", "Браузерный плагин", true),
+                ("\(systemLibraryPath)/Contextual Menu Items", "Пункт контекстного меню", true),
+                ("\(systemLibraryPath)/Services", "Служба macOS", true),
+                ("\(systemLibraryPath)/Widgets", "Виджет", true),
+                ("\(systemLibraryPath)/PrivilegedHelperTools", "Привилегированный хелпер", true)
+            ])
+        }
 
         var items: [ClutterItem] = []
         var seen = Set<String>()
@@ -141,37 +145,89 @@ extension DeepDiskScanner {
                 ))
             }
         }
-        // Extensions of Chromium browsers (strictly <browser>/<profile>/Extensions/<extId>/<version>/manifest.json)
+        // Extensions of Chromium browsers: Chrome, Arc, Brave, Edge, Yandex, Opera, Opera GX, Vivaldi
         let browsers: [(path: String, title: String)] = [
             ("Google/Chrome", "Chrome"),
-            ("BraveSoftware/Brave-Browser", "Brave"),
             ("Arc/User Data", "Arc"),
+            ("BraveSoftware/Brave-Browser", "Brave"),
             ("Microsoft Edge", "Edge"),
+            ("Yandex/YandexBrowser", "Yandex"),
+            ("com.operasoftware.Opera", "Opera"),
+            ("com.operasoftware.OperaGX", "Opera GX"),
             ("Vivaldi", "Vivaldi")
         ]
+
+        func appendChromiumExtensions(in extensionsURL: URL, browserTitle: String, profileLabel: String) {
+            guard let folders = try? fm.contentsOfDirectory(at: extensionsURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+            for folder in folders where folder.lastPathComponent != "Temp" {
+                guard seen.insert(folder.standardizedFileURL.path).inserted else { continue }
+                let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: folder)
+                let meta = MetadataHelper.readMetadata(url: folder)
+                let age = meta.ageDays ?? 0
+                items.append(ClutterItem(
+                    title: BrowserExtensionName.resolve(in: folder) ?? folder.lastPathComponent,
+                    subtitle: "Расширение \(browserTitle) · \(profileLabel)",
+                    url: folder,
+                    section: .pluginsAndWidgets,
+                    sizeBytes: size,
+                    ageDays: age,
+                    unusedDays: meta.unusedDays,
+                    category: .review,
+                    verdictReason: "Установленное расширение \(browserTitle) (\(profileLabel)). Удалять лучше в самом браузере.",
+                    tags: [
+                        SmartTag(text: "Расширение \(browserTitle)", icon: "globe", tone: .info),
+                        SmartTag(text: RUFormat.ageTag(age), icon: "clock", tone: .info)
+                    ],
+                    isProtected: false,
+                    isSelected: false
+                ))
+            }
+        }
+
         for browser in browsers {
             let root = URL(fileURLWithPath: "\(home)/Library/Application Support/\(browser.path)")
-            guard let profiles = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            // Opera stores Extensions directly under its root directory as well as profile directories.
+            appendChromiumExtensions(
+                in: root.appendingPathComponent("Extensions"),
+                browserTitle: browser.title,
+                profileLabel: "Default"
+            )
+            guard let profiles = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { continue }
+            for profile in profiles where profile.lastPathComponent != "Extensions" {
+                appendChromiumExtensions(
+                    in: profile.appendingPathComponent("Extensions"),
+                    browserTitle: browser.title,
+                    profileLabel: profile.lastPathComponent
+                )
+            }
+        }
+
+        // Firefox extensions (.xpi files inside ~/Library/Application Support/Firefox/Profiles/<profile>/extensions)
+        let firefoxProfilesRoot = URL(fileURLWithPath: "\(home)/Library/Application Support/Firefox/Profiles")
+        if let profiles = try? fm.contentsOfDirectory(at: firefoxProfilesRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
             for profile in profiles {
-                let extensionsURL = profile.appendingPathComponent("Extensions")
-                guard let folders = try? fm.contentsOfDirectory(at: extensionsURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
-                for folder in folders where folder.lastPathComponent != "Temp" {
-                    guard seen.insert(folder.standardizedFileURL.path).inserted else { continue }
-                    let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: folder)
-                    let meta = MetadataHelper.readMetadata(url: folder)
+                let namesByID = firefoxAddonNames(in: profile)
+                let extDir = profile.appendingPathComponent("extensions")
+                guard let addons = try? fm.contentsOfDirectory(at: extDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+                for addon in addons where addon.pathExtension.lowercased() == "xpi" {
+                    guard seen.insert(addon.standardizedFileURL.path).inserted else { continue }
+                    let addonID = addon.deletingPathExtension().lastPathComponent
+                    let displayTitle = namesByID[addonID] ?? addonID
+                    let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: addon)
+                    let meta = MetadataHelper.readMetadata(url: addon)
                     let age = meta.ageDays ?? 0
                     items.append(ClutterItem(
-                        title: BrowserExtensionName.resolve(in: folder) ?? folder.lastPathComponent,
-                        subtitle: "Расширение \(browser.title) · \(profile.lastPathComponent)",
-                        url: folder,
+                        title: displayTitle,
+                        subtitle: "Расширение Firefox · \(profile.lastPathComponent)",
+                        url: addon,
                         section: .pluginsAndWidgets,
                         sizeBytes: size,
                         ageDays: age,
                         unusedDays: meta.unusedDays,
                         category: .review,
-                        verdictReason: "Установленное расширение \(browser.title) (\(profile.lastPathComponent)). Удалять лучше в самом браузере.",
+                        verdictReason: "Установленное расширение Firefox (\(profile.lastPathComponent)). Удалять лучше в самом браузере.",
                         tags: [
-                            SmartTag(text: "Расширение \(browser.title)", icon: "globe", tone: .info),
+                            SmartTag(text: "Расширение Firefox", icon: "globe", tone: .info),
                             SmartTag(text: RUFormat.ageTag(age), icon: "clock", tone: .info)
                         ],
                         isProtected: false,
@@ -182,5 +238,23 @@ extension DeepDiskScanner {
         }
 
         return items.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    private func firefoxAddonNames(in profileURL: URL) -> [String: String] {
+        let jsonURL = profileURL.appendingPathComponent("extensions.json")
+        guard let data = try? Data(contentsOf: jsonURL),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let addons = root["addons"] as? [[String: Any]] else {
+            return [:]
+        }
+        var map: [String: String] = [:]
+        for addon in addons {
+            guard let id = addon["id"] as? String else { continue }
+            if let locale = addon["defaultLocale"] as? [String: Any],
+               let name = locale["name"] as? String, !name.isEmpty {
+                map[id] = name
+            }
+        }
+        return map
     }
 }

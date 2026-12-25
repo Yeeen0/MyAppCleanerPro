@@ -13,8 +13,7 @@ public final class MemoryService {
     public var lastMessage: String?
 
     @ObservationIgnored private var poller: AdaptivePoller?
-    @ObservationIgnored private var liveViewers: Int = 0
-    @ObservationIgnored private var liveProcessTick: Int = 0
+    @ObservationIgnored private var pollingPolicy = MemoryPollingPolicy()
 
     public init() {
         let poller = AdaptivePoller(live: 3, idle: 30) { [weak self] in self?.refreshSnapshot() }
@@ -22,15 +21,31 @@ public final class MemoryService {
         self.poller = poller
     }
 
-    public func beginLiveUpdates() {
-        liveViewers += 1
+    /// Lightweight RAM stats polling (`host_statistics64` only) for Dashboard and Menu Bar.
+    public func beginLiveStats() {
+        pollingPolicy.beginLiveStats()
         poller?.addViewer()
     }
 
-    public func endLiveUpdates() {
-        liveViewers = max(0, liveViewers - 1)
+    public func endLiveStats() {
+        pollingPolicy.endLiveStats()
         poller?.removeViewer()
     }
+
+    /// Live stats + top-process list polling — use ONLY while `MemoryView` is visible.
+    public func beginLiveProcesses() {
+        pollingPolicy.beginLiveProcesses()
+        poller?.addViewer()
+    }
+
+    public func endLiveProcesses() {
+        pollingPolicy.endLiveProcesses()
+        poller?.removeViewer()
+    }
+
+    /// Legacy alias forwarding to lightweight stats only (never polls top processes).
+    public func beginLiveUpdates() { beginLiveStats() }
+    public func endLiveUpdates() { endLiveStats() }
 
     private func refreshSnapshot() {
         let next = MemoryMonitor.readSnapshot()
@@ -39,13 +54,10 @@ public final class MemoryService {
             || next.pressureLevel != snapshot.pressureLevel
         if changed { snapshot = next }
 
-        if liveViewers > 0 {
-            liveProcessTick += 1
-            if liveProcessTick % 2 == 0 {
-                Task.detached(priority: .utility) { [weak self] in
-                    let processes = MemoryMonitor.readTopProcesses(limit: 15)
-                    await self?.setProcesses(processes)
-                }
+        if pollingPolicy.shouldPollProcessesOnTick() {
+            Task.detached(priority: .utility) { [weak self] in
+                let processes = MemoryMonitor.readTopProcesses(limit: 15)
+                await self?.setProcesses(processes)
             }
         }
     }

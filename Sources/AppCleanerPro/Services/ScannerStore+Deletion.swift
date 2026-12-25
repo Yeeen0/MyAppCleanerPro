@@ -1,6 +1,24 @@
 import Foundation
 import SharedCore
 
+/// Compact per-transaction delta for Undo (stores ONLY items touched by that deletion, never full scan array copies).
+struct UndoStateDelta: Sendable {
+    var removedApps: [InstalledAppItem] = []
+    var modifiedAppsBefore: [InstalledAppItem] = []
+    var removedClutter: [ClutterItem] = []
+    var removedHidden: [HiddenDataItem] = []
+    var modifiedAuditsBefore: [AppInternalAuditGroup] = []
+    var removedSteamGames: [SteamGameItem] = []
+    var removedSteamInternals: [HiddenDataItem] = []
+    var removedLocalGames: [LocalGameItem] = []
+
+    var isEmpty: Bool {
+        removedApps.isEmpty && modifiedAppsBefore.isEmpty && removedClutter.isEmpty
+            && removedHidden.isEmpty && modifiedAuditsBefore.isEmpty
+            && removedSteamGames.isEmpty && removedSteamInternals.isEmpty && removedLocalGames.isEmpty
+    }
+}
+
 /// One undoable deletion (standard ~/.Trash batch and/or private root quarantine batch).
 public struct UndoEntry: Identifiable, Sendable {
     public let id: UUID
@@ -8,12 +26,7 @@ public struct UndoEntry: Identifiable, Sendable {
     public let batch: TrashBatch?
     public let quarantineBatchID: UUID?
     let generation: Int
-    let apps: [InstalledAppItem]?
-    let clutter: [ClutterItem]?
-    let hidden: [HiddenDataItem]?
-    let audits: [AppInternalAuditGroup]?
-    let steam: SteamAuditResult?
-    let localGames: [LocalGameItem]?
+    let delta: UndoStateDelta?
 
     public var isRestorable: Bool {
         if let batch, batch.records.contains(where: {
@@ -154,14 +167,14 @@ extension ScannerStore {
         for (report, job) in runs {
             let trashBatch = report.trashed.isEmpty ? nil : TrashBatch(summary: job.summary, records: report.trashed)
             if trashBatch != nil || report.quarantineBatchID != nil {
+                let delta = captureUndoDelta(for: report.removedPaths)
                 undoStack.append(UndoEntry(
                     id: trashBatch?.id ?? report.quarantineBatchID ?? UUID(),
                     summary: job.summary,
                     batch: trashBatch,
                     quarantineBatchID: report.quarantineBatchID,
                     generation: scanGeneration,
-                    apps: apps, clutter: clutter, hidden: hiddenHeavyItems,
-                    audits: appInternalAudits, steam: steamAudit, localGames: localGames
+                    delta: delta.isEmpty ? nil : delta
                 ))
                 if undoStack.count > 20 { undoStack.removeFirst() }
             }
@@ -213,23 +226,80 @@ extension ScannerStore {
 
     // MARK: - State after deletion
 
+    private func captureUndoDelta(for deletedPaths: Set<String>) -> UndoStateDelta {
+        guard !deletedPaths.isEmpty else { return UndoStateDelta() }
+        let removed = RemovedPathSet(deletedPaths)
+        var delta = UndoStateDelta()
+
+        for app in apps {
+            if removed.contains(app.url) {
+                delta.removedApps.append(app)
+            } else if app.relatedFiles.contains(where: { removed.contains($0.url) || removed.containsDescendant(of: $0.url) }) {
+                delta.modifiedAppsBefore.append(app)
+            }
+        }
+        delta.removedClutter = clutter.filter { removed.contains($0.url) }
+        delta.removedHidden = hiddenHeavyItems.filter { removed.contains($0.url) || removed.containsDescendant(of: $0.url) }
+        delta.removedLocalGames = localGames.filter { removed.contains($0.url) || removed.containsDescendant(of: $0.url) }
+        delta.modifiedAuditsBefore = appInternalAudits.filter { group in
+            group.items.contains { removed.contains($0.url) || removed.containsDescendant(of: $0.url) }
+        }
+        delta.removedSteamGames = steamAudit.games.filter { removed.contains($0.gameURL) }
+        delta.removedSteamInternals = steamAudit.internalCleanableFolders.filter { removed.contains($0.url) }
+        return delta
+    }
+
     func removeFromState(_ deletedPaths: Set<String>) {
         guard !deletedPaths.isEmpty else { return }
+        for path in deletedPaths {
+            DirectorySizeCache.shared.invalidate(path: path)
+            diskExplorerCache.invalidate(path: path)
+        }
         let removed = RemovedPathSet(deletedPaths)
 
         apps = apps.compactMap { app in
-            if removed.contains(app.url) { return nil }
-            let files = app.relatedFiles.filter { !removed.contains($0.url) }
-            return files.count == app.relatedFiles.count ? app : app.replacingFiles(files)
+            app.updatingAfterDeletion(removed: removed)
         }
         clutter = DuplicateGroupReconciler.normalized(clutter.filter { !removed.contains($0.url) })
         absoluteQueue.removeAll { removed.contains($0.url) }
         basket.removeAll { removed.contains($0.url) }
         growth.removeAll { removed.contains(URL(fileURLWithPath: $0.path)) }
-        hiddenHeavyItems.removeAll { removed.contains($0.url) }
-        localGames.removeAll { removed.contains($0.url) }
+        hiddenHeavyItems = hiddenHeavyItems.compactMap { item in
+            if removed.contains(item.url) { return nil }
+            if removed.containsDescendant(of: item.url) {
+                let fresh = MetadataHelper.measure(at: item.url, cache: nil).allocatedBytes
+                return HiddenDataItem(
+                    title: item.title, subtitle: item.subtitle, url: item.url, sizeBytes: fresh,
+                    ageDays: item.ageDays, isDirectory: item.isDirectory, isHiddenDotfile: item.isHiddenDotfile,
+                    category: item.category, verdictReason: item.verdictReason, tags: item.tags
+                )
+            }
+            return item
+        }
+        localGames = localGames.compactMap { game in
+            if removed.contains(game.url) { return nil }
+            if removed.containsDescendant(of: game.url) {
+                let fresh = MetadataHelper.measure(at: game.url, cache: nil).allocatedBytes
+                return LocalGameItem(
+                    name: game.name, source: game.source, url: game.url, sizeBytes: fresh,
+                    ageDays: game.ageDays, isAppBundle: game.isAppBundle, relatedAppName: game.relatedAppName
+                )
+            }
+            return game
+        }
         appInternalAudits = appInternalAudits.compactMap { group in
-            let items = group.items.filter { !removed.contains($0.url) }
+            let items: [AppInternalDataItem] = group.items.compactMap { item in
+                if removed.contains(item.url) { return nil }
+                if removed.containsDescendant(of: item.url) {
+                    let fresh = MetadataHelper.measure(at: item.url, cache: nil).allocatedBytes
+                    return AppInternalDataItem(
+                        appName: item.appName, appBundlePath: item.appBundlePath, title: item.title,
+                        relativePath: item.relativePath, url: item.url, sizeBytes: fresh, ageDays: item.ageDays,
+                        safety: item.safety, explanation: item.explanation, kindLabel: item.kindLabel
+                    )
+                }
+                return item
+            }
             guard !items.isEmpty else { return nil }
             return AppInternalAuditGroup(appName: group.appName, appBundlePath: group.appBundlePath, rootPaths: group.rootPaths, items: items)
         }
@@ -239,6 +309,7 @@ extension ScannerStore {
             games: steamAudit.games.filter { !removed.contains($0.gameURL) },
             internalCleanableFolders: steamAudit.internalCleanableFolders.filter { !removed.contains($0.url) }
         )
+        diskMutationVersion += 1
         refreshTotals()
         refreshTrashSize()
         persistCurrentScanSnapshot()
@@ -273,7 +344,7 @@ extension ScannerStore {
                 batch: entry.toTrashBatch(),
                 quarantineBatchID: nil,
                 generation: -1,
-                apps: nil, clutter: nil, hidden: nil, audits: nil, steam: nil, localGames: nil
+                delta: nil
             )
         }
         for qBatch in quarantine {
@@ -283,7 +354,7 @@ extension ScannerStore {
                 batch: nil,
                 quarantineBatchID: qBatch.id,
                 generation: -1,
-                apps: nil, clutter: nil, hidden: nil, audits: nil, steam: nil, localGames: nil
+                delta: nil
             ))
         }
         undoStack = Array(restored.suffix(20))
@@ -412,22 +483,71 @@ extension ScannerStore {
             showToast("Не удалось восстановить файлы")
             return
         }
-        // Put the restored items back on screen, unless a newer scan has replaced the lists meanwhile.
-        if entry.generation == scanGeneration,
-           let savedApps = entry.apps, let savedClutter = entry.clutter,
-           let savedHidden = entry.hidden, let savedAudits = entry.audits,
-           let savedSteam = entry.steam, let savedLocalGames = entry.localGames {
-            apps = savedApps
-            clutter = savedClutter
-            hiddenHeavyItems = savedHidden
-            appInternalAudits = savedAudits
-            steamAudit = savedSteam
-            localGames = savedLocalGames
+        for url in outcome.restoredURLs {
+            let std = url.standardizedFileURL.path
+            DirectorySizeCache.shared.invalidate(path: std)
+            diskExplorerCache.invalidate(path: std)
+        }
+        diskMutationVersion += 1
+
+        // Re-apply the compact transaction delta unless a newer scan has replaced the lists meanwhile.
+        if entry.generation == scanGeneration, let delta = entry.delta {
+            var existingAppIDs = Set(apps.map(\.id))
+            for restoredApp in delta.removedApps where existingAppIDs.insert(restoredApp.id).inserted {
+                apps.append(restoredApp)
+            }
+            let modifiedByID = Dictionary(uniqueKeysWithValues: delta.modifiedAppsBefore.map { ($0.id, $0) })
+            apps = apps.map { modifiedByID[$0.id] ?? $0 }
+
+            var existingClutterIDs = Set(clutter.map(\.id))
+            for item in delta.removedClutter where existingClutterIDs.insert(item.id).inserted {
+                clutter.append(item)
+            }
+            clutter = DuplicateGroupReconciler.normalized(clutter)
+
+            var existingHiddenIDs = Set(hiddenHeavyItems.map(\.id))
+            let hiddenRestoreByID = Dictionary(uniqueKeysWithValues: delta.removedHidden.map { ($0.id, $0) })
+            hiddenHeavyItems = hiddenHeavyItems.map { hiddenRestoreByID[$0.id] ?? $0 }
+            for item in delta.removedHidden where existingHiddenIDs.insert(item.id).inserted {
+                hiddenHeavyItems.append(item)
+            }
+
+            var existingGameIDs = Set(localGames.map(\.id))
+            let gameRestoreByID = Dictionary(uniqueKeysWithValues: delta.removedLocalGames.map { ($0.id, $0) })
+            localGames = localGames.map { gameRestoreByID[$0.id] ?? $0 }
+            for game in delta.removedLocalGames where existingGameIDs.insert(game.id).inserted {
+                localGames.append(game)
+            }
+
+            let auditRestoreByID = Dictionary(uniqueKeysWithValues: delta.modifiedAuditsBefore.map { ($0.id, $0) })
+            var existingAuditIDs = Set(appInternalAudits.map(\.id))
+            appInternalAudits = appInternalAudits.map { auditRestoreByID[$0.id] ?? $0 }
+            for group in delta.modifiedAuditsBefore where existingAuditIDs.insert(group.id).inserted {
+                appInternalAudits.append(group)
+            }
+
+            var steamGames = steamAudit.games
+            var existingSteamIDs = Set(steamGames.map(\.id))
+            for g in delta.removedSteamGames where existingSteamIDs.insert(g.id).inserted {
+                steamGames.append(g)
+            }
+            var steamInternals = steamAudit.internalCleanableFolders
+            var existingSteamIntIDs = Set(steamInternals.map(\.id))
+            for i in delta.removedSteamInternals where existingSteamIntIDs.insert(i.id).inserted {
+                steamInternals.append(i)
+            }
+            steamAudit = SteamAuditResult(
+                steamRootURL: steamAudit.steamRootURL,
+                accounts: steamAudit.accounts,
+                games: steamGames,
+                internalCleanableFolders: steamInternals
+            )
+
             let missing = Set(outcome.failed.map { $0.url.standardizedFileURL.path }.filter { !MetadataHelper.entryExists(atPath: $0) })
             refreshTotals()
             refreshTrashSize()
             persistCurrentScanSnapshot()
-            removeFromState(missing)
+            if !missing.isEmpty { removeFromState(missing) }
         } else {
             refreshTrashSize()
         }

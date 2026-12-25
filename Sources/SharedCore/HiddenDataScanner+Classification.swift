@@ -6,8 +6,10 @@ extension HiddenDataScanner {
         "data", "library", "application support", "default", "partitions",
         "ebwebview", "service worker", "indexeddb", "google", "microsoft",
         "msteams", "mozilla", "profiles", "chrome", "brave-browser", "arc",
-        "microsoft edge", "yandex", "vivaldi", "opera", "containers",
-        "documents", "steamapps", "postbox", "tdata", "user_data", "message"
+        "user data", "microsoft edge", "yandex", "yandexbrowser", "vivaldi",
+        "opera", "com.operasoftware.opera", "com.operasoftware.operagx", "firefox",
+        "containers", "documents", "steamapps", "postbox", "tdata", "user_data",
+        "message", "stable", "telegram-data", "storage"
     ]
 
     public static func parseIndexedDBDomain(folderName: String) -> String {
@@ -98,7 +100,7 @@ extension HiddenDataScanner {
             return (.safeToDelete, "Кэш Service Worker (CacheStorage)", "Web-кэш", "Кэшированные ресурсы сайтов и веб-приложений — пересоздаются автоматически.")
         case "scriptcache":
             return (.safeToDelete, "Кэш скриптов Service Worker", "Web-кэш", "Скомпилированные JS-скрипты веб-приложений — безопасно очистить.")
-        case "cache", "cache_data":
+        case "cache", "cache_data", "cache2":
             return (.safeToDelete, "Кэш приложения (\(name))", "Кэш", "Временные файлы для ускорения загрузки — пересоздаются при запуске.")
         case "caches":
             if parentLow == "library" {

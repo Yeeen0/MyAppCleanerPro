@@ -18,6 +18,13 @@ public struct RemovedPathSet: Sendable {
         }
         return false
     }
+
+    /// True when at least one deleted path lives strictly inside `url` (a descendant subfolder or file).
+    public func containsDescendant(of url: URL) -> Bool {
+        let std = url.standardizedFileURL.path
+        let prefix = std.hasSuffix("/") ? std : std + "/"
+        return paths.contains { $0.hasPrefix(prefix) }
+    }
 }
 
 public struct DeletionJob: Sendable {

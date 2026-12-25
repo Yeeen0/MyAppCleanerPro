@@ -341,6 +341,41 @@ extension InstalledAppItem {
             category: category, verdictReason: verdictReason, tags: tags, relatedFiles: files
         )
     }
+
+    /// Updates this app after deletions: drops directly removed related files AND honestly recalculates
+    /// `sizeBytes` of any parent `RelatedFileItem` whose descendant subfolder was deleted (e.g. via `FolderChildrenView`).
+    /// Returns `nil` when the app bundle itself was deleted.
+    public func updatingAfterDeletion(
+        removed: RemovedPathSet,
+        measure: (URL) -> Int64 = { MetadataHelper.measure(at: $0, cache: nil).allocatedBytes }
+    ) -> InstalledAppItem? {
+        if removed.contains(url) { return nil }
+        var changed = false
+        var updatedFiles: [RelatedFileItem] = []
+        updatedFiles.reserveCapacity(relatedFiles.count)
+        for file in relatedFiles {
+            if removed.contains(file.url) {
+                changed = true
+                continue
+            }
+            if removed.containsDescendant(of: file.url) {
+                changed = true
+                let freshSize = measure(file.url)
+                updatedFiles.append(RelatedFileItem(
+                    url: file.url,
+                    kind: file.kind,
+                    sizeBytes: freshSize,
+                    isSelected: file.isSelected,
+                    isProtected: file.isProtected,
+                    provenance: file.provenance,
+                    riskCategory: file.riskCategory
+                ))
+            } else {
+                updatedFiles.append(file)
+            }
+        }
+        return changed ? replacingFiles(updatedFiles) : self
+    }
 }
 
 public enum ClutterSection: String, CaseIterable, Identifiable, Codable, Sendable {

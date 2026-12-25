@@ -229,7 +229,7 @@ extension ScannerStore {
         let growth = ScanGrowth.load().map { ScanGrowth.compare(previous: $0, current: sizes) } ?? []
         ScanGrowth.save(sizes)
 
-        let totals = ScanSummary(apps: foundApps, clutter: foundClutter, audits: [])
+        let totals = ScanSummary(apps: foundApps, clutter: foundClutter, audits: [], localGames: games)
         ScanCacheStore.appendScanHistory(ScanHistoryRecord(
             date: snapshot.savedAt,
             durationSeconds: snapshot.durationSeconds,
@@ -277,8 +277,10 @@ extension ScannerStore {
     }
 
     /// Targeted low-cost refresh triggered by `WorkspaceChangeWatcher` (FSEvents).
+    /// Inspects only the specific changed `.app` bundles instead of rescanning all 90+ apps.
     func refreshForWorkspaceChanges(_ changes: WorkspaceChangeWatcher.ChangeSet) {
         guard settings.smartWatchEnabled, !isScanning, !isDeleting else { return }
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         let currentSettings = settings
         let previousPaths = Set(apps.map { $0.url.standardizedFileURL.path })
         let currentApps = apps
@@ -291,10 +293,34 @@ extension ScannerStore {
             var updatedGames: [LocalGameItem]?
             var updatedInstallers: [ClutterItem]?
 
-            if changes.appsChanged {
+            if !changes.changedAppURLs.isEmpty {
+                let scanner = AppScanner()
+                var merged = currentApps
+                for url in changes.changedAppURLs {
+                    let std = url.standardizedFileURL.path
+                    DirectorySizeCache.shared.invalidate(path: std)
+                    merged.removeAll { $0.url.standardizedFileURL.path == std }
+                    if MetadataHelper.entryExists(atPath: std), !MetadataHelper.isSymbolicLink(at: url) {
+                        let inspected = scanner.inspectSingleApp(at: url, settings: currentSettings)
+                        merged.append(inspected)
+                    }
+                }
+                merged.sort { lhs, rhs in
+                    if lhs.category.sortRank != rhs.category.sortRank {
+                        return lhs.category.sortRank < rhs.category.sortRank
+                    }
+                    return lhs.totalBytes > rhs.totalBytes
+                }
+                updatedApps = merged
+                if changes.gamesChanged {
+                    updatedGames = HiddenDataScanner.scanLocalGames(installedApps: merged)
+                }
+            } else if changes.appsDirectoryNeedsDiscovery {
                 let foundApps = AppScanner().scanAllApps(settings: currentSettings)
                 updatedApps = foundApps
-                updatedGames = HiddenDataScanner.scanLocalGames(installedApps: foundApps)
+                if changes.gamesChanged {
+                    updatedGames = HiddenDataScanner.scanLocalGames(installedApps: foundApps)
+                }
             } else if changes.gamesChanged {
                 updatedGames = HiddenDataScanner.scanLocalGames(installedApps: currentApps)
             }
@@ -361,7 +387,7 @@ extension ScannerStore {
 
     /// Recomputes everything derived from the results. Called once after each change.
     func refreshTotals() {
-        summary = ScanSummary(apps: apps, clutter: clutter, audits: appInternalAudits)
+        summary = ScanSummary(apps: apps, clutter: clutter, audits: appInternalAudits, localGames: localGames)
         diskOverview = DiskOverview.readCurrentVolume(
             mustDeleteBytes: summary.reclaimable[.mustDelete] ?? 0,
             recommendedBytes: summary.reclaimable[.recommended] ?? 0,

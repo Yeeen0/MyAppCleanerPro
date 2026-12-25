@@ -552,20 +552,35 @@ struct HiddenAndSteamView: View {
                                     .controlSize(.small)
                                     .help("Показать в Finder")
 
-                                    Button("В Корзину") {
-                                        store.deleteSubpaths([(game.url, game.sizeBytes)], summary: "Игра: \(game.name)", permanent: false)
-                                    }
-                                    .controlSize(.small)
+                                    if game.isAppBundle {
+                                        Button("Удалить с хвостами...") {
+                                            let std = game.url.standardizedFileURL.path
+                                            if let matched = store.apps.first(where: { $0.url.standardizedFileURL.path == std }) {
+                                                store.inspectedApp = matched
+                                            } else {
+                                                store.inspectDroppedURLs([game.url])
+                                            }
+                                        }
+                                        .controlSize(.small)
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .help("Открыть детали приложения, чтобы удалить .app вместе с его файлами и настройками")
+                                    } else {
+                                        Button("В Корзину") {
+                                            store.deleteSubpaths([(game.url, game.sizeBytes)], summary: "Игра: \(game.name)", permanent: false)
+                                        }
+                                        .controlSize(.small)
 
-                                    Button(role: .destructive) {
-                                        pendingPermanentLocalGame = game
-                                    } label: {
-                                        Image(systemName: "flame.fill")
+                                        Button(role: .destructive) {
+                                            pendingPermanentLocalGame = game
+                                        } label: {
+                                            Image(systemName: "flame.fill")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.red)
+                                        .controlSize(.small)
+                                        .help("Удалить навсегда")
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.red)
-                                    .controlSize(.small)
-                                    .help("Удалить навсегда")
                                 }
                             }
                         }

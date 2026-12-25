@@ -11,6 +11,7 @@ public enum HiddenDataScanner {
         at dirURL: URL,
         includeHidden: Bool = true,
         maxChildren: Int = 80,
+        cache: DirectorySizeCache? = .shared,
         isCancelled: (@Sendable () -> Bool)? = nil
     ) -> [FolderChildItem] {
         var opts: FileManager.DirectoryEnumerationOptions = []
@@ -34,7 +35,7 @@ public enum HiddenDataScanner {
                   !MetadataHelper.isSymbolicLink(at: child) else { return nil }
             let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey])
             return (
-                child, name, MetadataHelper.measure(at: child, isCancelled: isCancelled),
+                child, name, MetadataHelper.measure(at: child, cache: cache, isCancelled: isCancelled),
                 values?.isDirectory == true, name.hasPrefix(".") || values?.isHidden == true
             )
         }.compactMap { $0 }

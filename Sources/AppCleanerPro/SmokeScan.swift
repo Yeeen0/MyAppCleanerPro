@@ -53,7 +53,7 @@ enum SmokeScan {
         let audits = measured("AppInternalData") { HiddenDataScanner.scanAllAppsInternalData(installedApps: apps) }
         let heavy = measured("HiddenHeavyItems") { HiddenDataScanner.scanHiddenHeavyItems() }
         let elapsed = Date().timeIntervalSince(started)
-        let summary = ScanSummary(apps: apps, clutter: clutter, audits: audits)
+        let summary = ScanSummary(apps: apps, clutter: clutter, audits: audits, localGames: localGames)
         let unsafe = apps.filter {
             MetadataHelper.isSIPProtected(url: $0.url) && ($0.category == .mustDelete || $0.category == .recommended)
         }

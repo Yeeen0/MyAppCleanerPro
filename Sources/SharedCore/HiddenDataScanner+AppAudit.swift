@@ -131,6 +131,18 @@ extension HiddenDataScanner {
         let explicitMap: [String: (name: String, bundleMatch: String)] = [
             "google/chrome": ("Google Chrome", "chrome"),
             "chrome": ("Google Chrome", "chrome"),
+            "arc": ("Arc", "arc"),
+            "arc/user data": ("Arc", "arc"),
+            "bravesoftware/brave-browser": ("Brave Browser", "brave"),
+            "brave-browser": ("Brave Browser", "brave"),
+            "microsoft edge": ("Microsoft Edge", "edge"),
+            "yandex/yandexbrowser": ("Yandex Browser", "yandex"),
+            "yandexbrowser": ("Yandex Browser", "yandex"),
+            "com.operasoftware.opera": ("Opera", "opera"),
+            "com.operasoftware.operagx": ("Opera GX", "operagx"),
+            "vivaldi": ("Vivaldi", "vivaldi"),
+            "firefox": ("Firefox", "firefox"),
+            "mozilla/firefox": ("Firefox", "firefox"),
             "com.microsoft.teams2": ("Microsoft Teams", "teams"),
             "ubf8t346g9.com.microsoft.teams": ("Microsoft Teams", "teams"),
             "ubf8t346g9.office": ("Microsoft Office", "microsoft word"),
@@ -191,8 +203,10 @@ extension HiddenDataScanner {
 
     public static func scanAllAppsInternalData(
         installedApps: [InstalledAppItem] = [],
+        homeDirectory: String? = nil,
         isCancelled: (() -> Bool)? = nil
     ) -> [AppInternalAuditGroup] {
+        let baseHome = homeDirectory ?? home
         var groupsByKey: [String: (name: String, bundlePath: String?, roots: [String], items: [AppInternalDataItem])] = [:]
         var seenItemPaths = Set<String>()
 
@@ -212,12 +226,12 @@ extension HiddenDataScanner {
         }
 
         // 1. ~/Library/Application Support
-        let appSupportRoot = URL(fileURLWithPath: "\(home)/Library/Application Support")
+        let appSupportRoot = URL(fileURLWithPath: "\(baseHome)/Library/Application Support")
         let skippedAppSupport: Set<String> = [
             "cloudkit", "addressbook", "knowledge", "syncservices", "dock",
             "mobilesync", "appcleanerpro", "icloud", "icdd", "animoji"
         ]
-        let vendorWrappers: Set<String> = ["google", "microsoft", "adobe"]
+        let vendorWrappers: Set<String> = ["google", "microsoft", "adobe", "bravesoftware", "yandex", "mozilla"]
 
         if let children = try? fm.contentsOfDirectory(at: appSupportRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
             for child in children {
@@ -251,7 +265,7 @@ extension HiddenDataScanner {
         }
 
         // 2. ~/Library/Containers
-        let containersRoot = URL(fileURLWithPath: "\(home)/Library/Containers")
+        let containersRoot = URL(fileURLWithPath: "\(baseHome)/Library/Containers")
         let allowedAppleContainers: Set<String> = ["com.apple.podcasts", "com.apple.ibooksx"]
         if let containers = try? fm.contentsOfDirectory(at: containersRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for container in containers {
@@ -309,7 +323,7 @@ extension HiddenDataScanner {
         }
 
         // 3. ~/Library/Group Containers
-        let groupRoot = URL(fileURLWithPath: "\(home)/Library/Group Containers")
+        let groupRoot = URL(fileURLWithPath: "\(baseHome)/Library/Group Containers")
         let allowedAppleGroups: Set<String> = ["243lu875e5.groups.com.apple.podcasts"]
         if let groups = try? fm.contentsOfDirectory(at: groupRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for grp in groups {

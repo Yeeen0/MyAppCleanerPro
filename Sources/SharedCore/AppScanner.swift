@@ -480,6 +480,9 @@ public final class AppScanner: @unchecked Sendable {
             }
             candidates.append(moviesURL.appendingPathComponent("Final Cut Backups.localized"))
             candidates.append(moviesURL.appendingPathComponent("Motion Templates.localized"))
+            if includeSystemLocations {
+                candidates.append(URL(fileURLWithPath: "/Library/Application Support/Final Cut Pro"))
+            }
         } else if lowBundle.contains("com.apple.imovieapp") || lowName == "imovie" {
             let moviesURL = URL(fileURLWithPath: "\(home)/Movies")
             if let items = try? fm.contentsOfDirectory(at: moviesURL, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
