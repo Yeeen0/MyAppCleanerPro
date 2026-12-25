@@ -25,6 +25,7 @@ final class BatteryDaemon: @unchecked Sendable {
     private var lastRefresh = Date.distantPast
     private var lastHistoryCheck = Date.distantPast
     private var lastAppCheck = Date.distantPast
+    private var appMissingPaused = false
     private var lastWrittenStatus: BatteryDaemonStatus?
     private var idleSleepAssertion: IOPMAssertionID = 0
     private var currentInterval: TimeInterval = 0
@@ -126,27 +127,35 @@ final class BatteryDaemon: @unchecked Sendable {
     }
 
     private func checkAppRemovedAndSelfCleanupIfNeeded() -> Bool {
-        guard Date().timeIntervalSince(lastAppCheck) >= 30 else { return false }
+        guard Date().timeIntervalSince(lastAppCheck) >= 30 else { return appMissingPaused }
         lastAppCheck = Date()
         let userHome = (try? SessionUserResolver.resolveActiveConsoleUser().homePath)
         let installed = DaemonAppPresenceTracker.defaultAppInstalled(userHome: userHome)
-        guard appPresence.recordCheck(appExists: installed) else { return false }
+        let missingLongEnough = appPresence.recordCheck(appExists: installed)
 
-        // Restore normal charging and LED unconditionally before unloading self.
-        setIdleSleepPrevented(false)
-        let chg = SMCController.setChargingInhibited(false)
-        let led = SMCController.setMagSafeLED(.auto)
-        wasHeatPaused = false
-        publish(
-            smc: led.stateAfter ?? chg.stateAfter ?? SMCController.readChargingState(),
-            action: "AppCleaner Pro удалён — обычная зарядка восстановлена, сервис выгружен",
-            error: chg.success ? nil : chg.errorMessage,
-            ledError: led.success ? nil : led.errorMessage,
-            running: false
-        )
-        try? FileManager.default.removeItem(atPath: AppPaths.launchDaemonPlist)
-        _ = runTool("/bin/launchctl", ["bootout", "system/\(AppPaths.launchDaemonLabel)"], timeoutSeconds: 5)
-        exit(0)
+        if installed {
+            if appMissingPaused { appMissingPaused = false }
+            return false
+        }
+        guard missingLongEnough else { return appMissingPaused }
+
+        // Restore normal charging & LED safely without deleting the LaunchDaemon plist
+        // (the user may have moved AppCleaner Pro.app to a subfolder).
+        if !appMissingPaused {
+            appMissingPaused = true
+            setIdleSleepPrevented(false)
+            let chg = SMCController.setChargingInhibited(false)
+            let led = SMCController.setMagSafeLED(.auto)
+            wasHeatPaused = false
+            publish(
+                smc: led.stateAfter ?? chg.stateAfter ?? SMCController.readChargingState(),
+                action: "AppCleaner Pro не найден по стандартному пути — обычная зарядка восстановлена (лимит на паузе)",
+                error: chg.success ? nil : chg.errorMessage,
+                ledError: led.success ? nil : led.errorMessage,
+                running: true
+            )
+        }
+        return true
     }
 
     private func schedule() {

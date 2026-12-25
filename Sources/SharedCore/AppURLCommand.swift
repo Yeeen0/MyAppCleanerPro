@@ -37,11 +37,22 @@ public enum AppURLCommand: Equatable, Sendable {
         }
     }
 
-    /// Only opening the main window is allowed without confirmation.
+    /// Default confirmation policy:
+    /// - `.open` and `.toggleHiddenFiles` (Finder toolbar Eye button — reversible visibility toggle) run immediately;
+    /// - `.setHidden` and `.queueForDeletion` ALWAYS require explicit UI confirmation;
+    /// - `.battery` requires confirmation unless the user opted into `allowUnconfirmedBatteryURLs`.
     public var requiresConfirmation: Bool {
+        requiresConfirmation(allowUnconfirmedBatteryURLs: false)
+    }
+
+    public func requiresConfirmation(allowUnconfirmedBatteryURLs: Bool) -> Bool {
         switch self {
-        case .open: return false
-        case .toggleHiddenFiles, .setHidden, .queueForDeletion, .battery: return true
+        case .open, .toggleHiddenFiles:
+            return false
+        case .setHidden, .queueForDeletion:
+            return true
+        case .battery:
+            return !allowUnconfirmedBatteryURLs
         }
     }
 

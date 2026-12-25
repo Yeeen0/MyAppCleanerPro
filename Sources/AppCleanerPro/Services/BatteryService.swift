@@ -213,27 +213,41 @@ public final class BatteryService {
     // MARK: - Administrator actions
 
     public func installDaemon() {
-        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
-        run(helper, ["install-daemon", "--source", helper], cancelled: "Установка отменена.") { service in
-            service.persistConfig()
-            service.statusMessage = "Фоновый сервис установлен и запущен."
+        guard !isWorking else { return }
+        guard HelperLocator.bundledHelperPath() != nil else { return reportMissingHelper() }
+        isWorking = true
+        lastError = nil
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = HelperLocator.installDaemonAsAdministrator()
+            await self?.finish(result, cancelled: "Установка отменена.") { service in
+                service.persistConfig()
+                service.statusMessage = "Фоновый сервис установлен (SHA-256 проверен) и запущен."
+            }
         }
     }
 
     public func uninstallDaemon() {
-        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
+        guard let helper = HelperLocator.installedRootHelperPath() ?? HelperLocator.path() else { return reportMissingHelper() }
         run(helper, ["uninstall-daemon"], cancelled: "Удаление отменено.") { service in
             service.statusMessage = "Фоновый сервис удалён, обычная зарядка восстановлена."
         }
     }
 
     public func applyLimitOnce() {
-        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
+        guard let helper = HelperLocator.installedRootHelperPath() else {
+            lastError = "Для безопасного управления SMC сначала установите фоновый сервис (root-копия helper)."
+            return
+        }
         guard let snapshot else {
             lastError = "На этом Mac нет батареи."
             return
         }
-        let action = BatteryLimiterEngine.evaluate(config: config, snapshot: snapshot, smcState: smcState)
+        let action = BatteryLimiterEngine.evaluate(
+            config: config,
+            snapshot: snapshot,
+            smcState: smcState,
+            supportsNativeOSChargeLimit: capabilityProfile.supportsNativeOSChargeLimit
+        )
         let arguments = action.shouldInhibitCharging
             ? ["inhibit-charging"] + (action.desiredMagSafeLED == .green ? ["--green-led"] : [])
             : ["enable-charging"]
@@ -245,7 +259,7 @@ public final class BatteryService {
     }
 
     public func resetSMC() {
-        guard let helper = HelperLocator.path() else { return reportMissingHelper() }
+        guard let helper = HelperLocator.installedRootHelperPath() ?? HelperLocator.path() else { return reportMissingHelper() }
         updateConfig {
             $0.enabled = false
             $0.topUpOnce = false

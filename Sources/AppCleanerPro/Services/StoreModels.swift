@@ -89,24 +89,58 @@ final class ProgressThrottle: @unchecked Sendable {
     }
 }
 
-/// Finds the bundled `macguard-smc`. One place for all services that need administrator commands.
+/// Finds `macguard-smc` and builds safe administrator invocations (`B2`).
+/// Prefers the root-owned installed copy in `/Library/Application Support/AppCleanerPro/`
+/// for privileged operations and verifies SHA-256 before staging/installing a new binary.
 enum HelperLocator {
-    static func path() -> String? {
+    /// Verified root-owned helper (`uid == 0`, not a symlink, no group/other write).
+    static func installedRootHelperPath() -> String? {
+        let path = AppPaths.daemonBinaryPath
+        return AdminCommandPolicy.verifyRootOwnedExecutable(atPath: path) ? path : nil
+    }
+
+    /// Bundled helper inside `AppCleaner Pro.app` (used for read-only `status` and as SHA-256-verified source during install).
+    static func bundledHelperPath() -> String? {
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/macguard-smc").path,
-            AppPaths.daemonBinaryPath,
             URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("macguard-smc").path
         ]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    /// Runs the helper behind the system password prompt. Blocks, so call it off the main thread.
-    static func runAsAdministrator(_ helper: String, _ arguments: [String]) -> ProcessRunner.Result {
-        let command = ([helper] + arguments).map(ProcessRunner.shellQuote).joined(separator: " ")
-        // The prompt waits for a person, hence the long limit.
-        return ProcessRunner.run(
-            "/usr/bin/osascript", ["-e", ProcessRunner.administratorScript(for: command)],
+    /// Returns the preferred helper path: root-owned installed copy first, falling back to bundled copy only when not yet installed.
+    static func path() -> String? {
+        if let rootCopy = installedRootHelperPath() {
+            return rootCopy
+        }
+        return bundledHelperPath()
+    }
+
+    /// Runs a pre-validated shell command behind the system password prompt. Blocks, so call it off the main thread.
+    static func runShellAsAdministrator(_ shellCommand: String) -> ProcessRunner.Result {
+        ProcessRunner.run(
+            "/usr/bin/osascript", ["-e", ProcessRunner.administratorScript(for: shellCommand)],
             timeout: 600, captureOutput: true
         )
+    }
+
+    /// Runs a helper executable behind the system password prompt. Blocks, so call it off the main thread.
+    static func runAsAdministrator(_ helper: String, _ arguments: [String]) -> ProcessRunner.Result {
+        let command = ([helper] + arguments).map(ProcessRunner.shellQuote).joined(separator: " ")
+        return runShellAsAdministrator(command)
+    }
+
+    /// Atomically stages the bundled `macguard-smc` into root-owned `/Library/Application Support/AppCleanerPro/`,
+    /// verifies its SHA-256 via `/usr/bin/shasum` against a digest computed before the password prompt,
+    /// and executes `install-daemon` strictly from the verified root-owned binary (`B2`).
+    static func installDaemonAsAdministrator() -> ProcessRunner.Result {
+        guard let source = bundledHelperPath() else {
+            return ProcessRunner.Result(launched: false, timedOut: false, exitCode: -1, stdout: "", stderr: "Не найден helper macguard-smc в бандле приложения.")
+        }
+        guard let sha256 = try? AdminCommandPolicy.sha256Hex(ofFileAtPath: source),
+              let script = AdminCommandPolicy.daemonInstallShellScript(sourcePath: source, expectedSHA256: sha256) else {
+            return ProcessRunner.Result(launched: false, timedOut: false, exitCode: -1, stdout: "", stderr: "Не удалось вычислить контрольную сумму SHA-256 для macguard-smc.")
+        }
+        return runShellAsAdministrator(script)
     }
 }

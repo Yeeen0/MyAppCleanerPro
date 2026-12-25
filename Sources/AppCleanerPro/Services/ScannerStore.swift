@@ -113,21 +113,29 @@ public final class ScannerStore {
     // MARK: - Links from Finder, Shortcuts and scripts
 
     /// All incoming `appcleanerpro://` URLs are treated as untrusted input:
-    /// only opening the window runs immediately; every state-mutating action requires explicit UI confirmation.
+    /// `.open` and `.toggleHiddenFiles` (harmless reversible Finder hidden-files toggle) run immediately;
+    /// `.setHidden` and `.queueForDeletion` ALWAYS require explicit UI confirmation;
+    /// `.battery` requires confirmation unless the user opted into `settings.allowUnconfirmedBatteryURLs`.
     public func handleCustomURL(_ url: URL) {
         guard let command = AppURLCommand.parse(url) else {
             showToast("Отклонена некорректная ссылка appcleanerpro://")
             return
         }
-        bringMainWindowToFront()
-        if command.requiresConfirmation {
+        if command.requiresConfirmation(allowUnconfirmedBatteryURLs: settings.allowUnconfirmedBatteryURLs) {
+            bringMainWindowToFront()
             pendingURLCommand = command
+            return
         }
+        executeURLCommand(command)
     }
 
     public func confirmPendingURLCommand() {
         guard let command = pendingURLCommand else { return }
         pendingURLCommand = nil
+        executeURLCommand(command)
+    }
+
+    private func executeURLCommand(_ command: AppURLCommand) {
         switch command {
         case .open:
             bringMainWindowToFront()
@@ -141,7 +149,7 @@ public final class ScannerStore {
             bringMainWindowToFront()
         case .battery(let change):
             onBatteryCommand?(change)
-            showToast("Настройки зарядки изменены после подтверждения")
+            showToast("Настройки зарядки изменены")
         }
     }
 

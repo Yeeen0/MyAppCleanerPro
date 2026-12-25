@@ -283,6 +283,11 @@ struct SettingsView: View {
                     set: { _ in store.toggleFinderHiddenFiles() }
                 ))
 
+                Toggle("Разрешать URL-команды батареи (Быстрые команды) без подтверждения", isOn: Binding(
+                    get: { store.settings.allowUnconfirmedBatteryURLs },
+                    set: { val in store.updateSettings { $0.allowUnconfirmedBatteryURLs = val } }
+                ))
+
                 Divider()
 
                 HStack {

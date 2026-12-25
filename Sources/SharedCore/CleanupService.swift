@@ -217,7 +217,11 @@ public enum CleanupService {
         return kept
     }
 
-    public static func terminateRunningApps(for urls: [URL]) {
+    /// Gracefully asks matching running apps to quit (`terminate()`) and waits up to `waitTimeout`.
+    /// NEVER blindly calls `forceTerminate()` so unsaved user work is never lost.
+    /// Returns the standardized bundle paths of apps that refused to terminate cleanly.
+    @discardableResult
+    public static func terminateRunningApps(for urls: [URL], waitTimeout: TimeInterval = 4.0) -> [String] {
         let targets = urls.map { $0.standardizedFileURL.path }
         let running = NSWorkspace.shared.runningApplications.filter { app in
             guard let bPath = app.bundleURL?.standardizedFileURL.path else { return false }
@@ -227,18 +231,37 @@ public enum CleanupService {
             app.terminate()
         }
         if !running.isEmpty {
-            let deadline = Date().addingTimeInterval(1.5)
+            let deadline = Date().addingTimeInterval(max(0.2, waitTimeout))
             while Date() < deadline && running.contains(where: { !$0.isTerminated }) {
                 Thread.sleep(forTimeInterval: 0.1)
             }
-            for app in running where !app.isTerminated {
-                app.forceTerminate()
-            }
         }
-        // Also terminate orphaned helper subprocesses (e.g. crashpad_handler) inside .app bundles.
-        for path in targets where path.lowercased().hasSuffix(".app") {
+        let stillRunning = Set(running.filter { !$0.isTerminated }.compactMap { $0.bundleURL?.standardizedFileURL.path })
+        // Gracefully signal orphaned helper subprocesses (e.g. crashpad_handler) ONLY for bundles that exited cleanly.
+        for path in targets where path.lowercased().hasSuffix(".app") && !stillRunning.contains(path) {
             let pattern = ProcessRunner.pkillPattern(forPath: path + "/Contents/")
             ProcessRunner.run("/usr/bin/pkill", ["-TERM", "-f", pattern], timeout: 2)
+        }
+        return Array(stillRunning).sorted()
+    }
+
+    /// Explicit force-termination called ONLY when the user consciously presses a Force Quit confirmation button.
+    public static func forceTerminateRunningApps(for urls: [URL]) {
+        let targets = urls.map { $0.standardizedFileURL.path }
+        let running = NSWorkspace.shared.runningApplications.filter { app in
+            guard let bPath = app.bundleURL?.standardizedFileURL.path else { return false }
+            return targets.contains { bPath == $0 || bPath.hasPrefix($0 + "/") }
+        }
+        for app in running where !app.isTerminated {
+            app.forceTerminate()
+        }
+    }
+
+    /// Returns true if an app bundle at `bundleURL` is currently running.
+    public static func isAppRunning(at bundleURL: URL) -> Bool {
+        let target = bundleURL.standardizedFileURL.path
+        return NSWorkspace.shared.runningApplications.contains { app in
+            app.bundleURL?.standardizedFileURL.path == target && !app.isTerminated
         }
     }
 
@@ -419,10 +442,10 @@ public enum CleanupService {
 
         if quitRunning {
             let safeURLs = items.filter { !$0.isProtected && !VerdictEngine.isHardCriticalPath($0.url.path) }.map(\.url)
-            terminateRunningApps(for: safeURLs)
+            _ = terminateRunningApps(for: safeURLs)
         }
 
-        let runningPaths = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL.path })
+        let runningPaths = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap { $0.bundleURL?.standardizedFileURL.path })
 
         for item in items {
             if isCancelled?() == true { break }
@@ -431,8 +454,11 @@ public enum CleanupService {
                 failed.append((item.url, "Защищённый системный файл — удаление заблокировано."))
                 continue
             }
-            if !quitRunning && runningPaths.contains(stdPath) {
-                failed.append((item.url, "Приложение сейчас запущено. Закройте его перед удалением."))
+            if runningPaths.contains(stdPath) {
+                let msg = quitRunning
+                    ? "Приложение не закрылось автоматически (возможно, есть несохранённые данные). Сохраните работу, закройте его вручную и повторите."
+                    : "Приложение сейчас запущено. Закройте его перед удалением."
+                failed.append((item.url, msg))
                 continue
             }
             // Not `fileExists`: it follows links, so a leftover symlink to a removed app was silently skipped.

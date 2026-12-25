@@ -15,6 +15,14 @@ public enum ProcessRunner {
         public let stdout: String
         public let stderr: String
 
+        public init(launched: Bool, timedOut: Bool, exitCode: Int32, stdout: String, stderr: String) {
+            self.launched = launched
+            self.timedOut = timedOut
+            self.exitCode = exitCode
+            self.stdout = stdout
+            self.stderr = stderr
+        }
+
         public var succeeded: Bool { launched && !timedOut && exitCode == 0 }
     }
 

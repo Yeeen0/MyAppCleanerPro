@@ -154,6 +154,21 @@ public struct DeletionPlanItem: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+/// Record of a candidate parent path blocked because it contains a protected descendant
+/// or an unselected user project/library.
+public struct DeletionPlanBlockedItem: Identifiable, Hashable, Codable, Sendable {
+    public var id: String { url.standardizedFileURL.path }
+    public let url: URL
+    public let blockingDescendantPath: String
+    public let reason: String
+
+    public init(url: URL, blockingDescendantPath: String, reason: String) {
+        self.url = url
+        self.blockingDescendantPath = blockingDescendantPath
+        self.reason = reason
+    }
+}
+
 /// Immutable snapshot of a deletion operation built BEFORE user confirmation.
 /// Execution pipelines run strictly this snapshot and never recompute targets after confirmation.
 public struct DeletionPlan: Identifiable, Hashable, Sendable {
@@ -163,6 +178,7 @@ public struct DeletionPlan: Identifiable, Hashable, Sendable {
     public let mode: DeletionMode
     public let quitRunning: Bool
     public let items: [DeletionPlanItem]
+    public let blockedConflicts: [DeletionPlanBlockedItem]
 
     public var totalBytes: Int64 { items.reduce(0) { $0 + $1.sizeBytes } }
     public var isEmpty: Bool { items.isEmpty }
@@ -171,6 +187,7 @@ public struct DeletionPlan: Identifiable, Hashable, Sendable {
     public var heuristicItems: [DeletionPlanItem] { items.filter { $0.provenance.isHeuristic } }
     public var hasUserProjects: Bool { !userProjectItems.isEmpty }
     public var hasNameHeuristics: Bool { !heuristicItems.isEmpty }
+    public var hasBlockedConflicts: Bool { !blockedConflicts.isEmpty }
     public var requiresAdmin: Bool { items.contains { $0.requiredPrivilege == .administrator } }
     public var requiresFDA: Bool { items.contains { $0.requiredPrivilege == .fullDiskAccess } }
 
@@ -180,14 +197,57 @@ public struct DeletionPlan: Identifiable, Hashable, Sendable {
         summary: String,
         mode: DeletionMode,
         quitRunning: Bool = true,
-        items: [DeletionPlanItem]
+        items: [DeletionPlanItem],
+        guardedDescendantPaths: [String] = []
     ) {
         self.id = id
         self.createdAt = createdAt
         self.summary = summary
         self.mode = mode
         self.quitRunning = quitRunning
-        self.items = Self.deduplicate(items.filter { !$0.isProtected && !VerdictEngine.isHardCriticalPath($0.url.path) })
+        let safeCandidates = items.filter { !$0.isProtected && !VerdictEngine.isHardCriticalPath($0.url.path) }
+        let (allowed, blocked) = Self.filterGuardedAncestors(safeCandidates, guardedPaths: guardedDescendantPaths)
+        self.items = Self.deduplicate(allowed)
+        self.blockedConflicts = blocked
+    }
+
+    private static func filterGuardedAncestors(
+        _ candidates: [DeletionPlanItem],
+        guardedPaths: [String]
+    ) -> (allowed: [DeletionPlanItem], blocked: [DeletionPlanBlockedItem]) {
+        guard !guardedPaths.isEmpty else { return (candidates, []) }
+        let normalizedGuards = guardedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        var allowed: [DeletionPlanItem] = []
+        var blocked: [DeletionPlanBlockedItem] = []
+
+        for item in candidates {
+            let std = item.url.standardizedFileURL.path
+            let prefix = std == "/" ? "/" : std + "/"
+            if let conflicting = normalizedGuards.first(where: { $0 == std || $0.hasPrefix(prefix) }) {
+                let leaf = URL(fileURLWithPath: conflicting).lastPathComponent
+                blocked.append(DeletionPlanBlockedItem(
+                    url: item.url,
+                    blockingDescendantPath: conflicting,
+                    reason: "Папка содержит защищённый или неотмеченный объект «\(leaf)» — уточните выбор внутри папки."
+                ))
+            } else {
+                allowed.append(item)
+            }
+        }
+        return (allowed, blocked)
+    }
+
+    private static func guardedPaths(for app: InstalledAppItem) -> [String] {
+        app.relatedFiles.compactMap { file in
+            let std = file.url.standardizedFileURL.path
+            if file.isProtected || VerdictEngine.isHardCriticalPath(std) {
+                return std
+            }
+            if !file.isSelected && file.riskCategory.isUserProjectOrLibrary {
+                return std
+            }
+            return nil
+        }
     }
 
     public var deletionTargets: [DeletionJob.Target] {
@@ -247,7 +307,8 @@ public struct DeletionPlan: Identifiable, Hashable, Sendable {
             summary: summary ?? "\(defaultPrefix): \(app.name)",
             mode: mode,
             quitRunning: true,
-            items: items
+            items: items,
+            guardedDescendantPaths: guardedPaths(for: app)
         )
     }
 
@@ -273,13 +334,18 @@ public struct DeletionPlan: Identifiable, Hashable, Sendable {
             summary: "Сброс приложения: \(app.name)",
             mode: .trash,
             quitRunning: true,
-            items: items
+            items: items,
+            guardedDescendantPaths: guardedPaths(for: app)
         )
     }
 
     public static func forAppCacheOnly(_ app: InstalledAppItem) -> DeletionPlan {
         let caches = app.relatedFiles.filter {
-            $0.kind.isCacheLike && !$0.isProtected && !$0.riskCategory.isUserProjectOrLibrary && !VerdictEngine.isHardCriticalPath($0.url.path)
+            $0.kind.isCacheLike
+                && $0.provenance.isProven
+                && !$0.isProtected
+                && !$0.riskCategory.isUserProjectOrLibrary
+                && !VerdictEngine.isHardCriticalPath($0.url.path)
         }
         let items = caches.map { file in
             DeletionPlanItem(
@@ -297,7 +363,8 @@ public struct DeletionPlan: Identifiable, Hashable, Sendable {
             summary: "Очистка кэша: \(app.name)",
             mode: .trash,
             quitRunning: false,
-            items: items
+            items: items,
+            guardedDescendantPaths: guardedPaths(for: app)
         )
     }
 

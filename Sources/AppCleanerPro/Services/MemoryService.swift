@@ -74,17 +74,8 @@ public final class MemoryService {
 
     // MARK: - Maintenance
 
-    public func purgeMemory() {
-        let before = snapshot
-        administrator(["purge-memory"], cancelled: "Очистка памяти отменена") {
-            let after = MemoryMonitor.readSnapshot()
-            let freed = Int64(before.usedBytes + before.inactiveCacheBytes) - Int64(after.usedBytes + after.inactiveCacheBytes)
-            return freed > 0 ? "Освобождено \(RUFormat.bytes(freed)) памяти" : "Кэш неактивной памяти сброшен"
-        }
-    }
-
     public func flushDNS() {
-        administrator(["flush-dns"], cancelled: "Сброс DNS отменён") { "DNS-кэш очищен" }
+        administratorShell(AdminCommandPolicy.flushDNSShellCommand(), cancelled: "Сброс DNS отменён") { "DNS-кэш очищен" }
     }
 
     /// Removes records of deleted apps, which is what puts duplicates into the "Open With" menu.
@@ -104,13 +95,9 @@ public final class MemoryService {
         }
     }
 
-    private func administrator(_ arguments: [String], cancelled: String, done: @escaping @Sendable () -> String) {
-        guard let helper = HelperLocator.path() else {
-            lastMessage = "Helper macguard-smc не найден."
-            return
-        }
+    private func administratorShell(_ command: String, cancelled: String, done: @escaping @Sendable () -> String) {
         perform {
-            let result = HelperLocator.runAsAdministrator(helper, arguments)
+            let result = HelperLocator.runShellAsAdministrator(command)
             if result.succeeded { return done() }
             return result.stderr.contains("-128") ? cancelled : "Команда не выполнена"
         }

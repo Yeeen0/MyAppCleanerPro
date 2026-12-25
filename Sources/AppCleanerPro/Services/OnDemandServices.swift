@@ -130,11 +130,15 @@ public final class FreeSpaceService {
     }
 
     public func delete(_ snapshot: TimeMachineSnapshot) {
-        guard !isWorking, let helper = HelperLocator.path() else { return }
+        guard !isWorking else { return }
+        guard let command = AdminCommandPolicy.deleteSnapshotShellCommand(stamp: snapshot.stamp) else {
+            message = "Некорректный формат штампа снимка Time Machine."
+            return
+        }
         isWorking = true
         message = nil
         Task.detached(priority: .userInitiated) { [weak self] in
-            let result = HelperLocator.runAsAdministrator(helper, ["delete-snapshot", "--stamp", snapshot.stamp])
+            let result = HelperLocator.runShellAsAdministrator(command)
             let remaining = TimeMachineSnapshots.list()
             let isGone = !remaining.contains { $0.stamp == snapshot.stamp }
             let text = isGone ? "Снимок удалён" : (result.stderr.contains("-128") ? "Удаление снимка отменено" : "Снимок удалить не удалось")

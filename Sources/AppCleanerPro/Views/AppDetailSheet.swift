@@ -9,6 +9,7 @@ struct AppDetailSheet: View {
 
     @State private var pendingPermanentPlan: DeletionPlan?
     @State private var pendingResetPlan: DeletionPlan?
+    @State private var resetTargetIsRunning: Bool = false
     @State private var folders = FolderChildrenModel()
     @State private var intelBytes: Int64 = 0
 
@@ -338,7 +339,12 @@ struct AppDetailSheet: View {
                 if !app.isHardProtected && !app.isAlreadyInTrash && !selectedResetFiles.isEmpty {
                     Button("Сбросить") {
                         let plan = DeletionPlan.forAppReset(app)
-                        if !plan.isEmpty { pendingResetPlan = plan }
+                        if !plan.isEmpty {
+                            resetTargetIsRunning = CleanupService.isAppRunning(at: app.url)
+                            pendingResetPlan = plan
+                        } else if plan.hasBlockedConflicts {
+                            store.showToast(plan.blockedConflicts.first?.reason ?? "Сброс заблокирован: внутри выбранной папки есть защищённые файлы")
+                        }
                     }
                     .help("Оставить само приложение, но переместить отмеченные данные, настройки и кэш в Корзину (неотмеченные медиатеки не затрагиваются)")
                 }
@@ -407,17 +413,41 @@ struct AppDetailSheet: View {
         )) {
             Button("Отмена", role: .cancel) { pendingResetPlan = nil }
             if let plan = pendingResetPlan {
-                Button("Сбросить (\(RUFormat.bytes(plan.totalBytes)))", role: .destructive) {
+                Button(resetTargetIsRunning
+                       ? "Закрыть и сбросить (\(RUFormat.bytes(plan.totalBytes)))"
+                       : "Сбросить (\(RUFormat.bytes(plan.totalBytes)))",
+                       role: .destructive) {
+                    let appURL = app.url
+                    let appName = app.name
+                    let shouldQuitFirst = resetTargetIsRunning
                     pendingResetPlan = nil
-                    store.inspectedApp = nil
-                    store.execute(plan)
-                    dismiss()
+                    if shouldQuitFirst {
+                        Task.detached(priority: .userInitiated) {
+                            let stillRunning = CleanupService.terminateRunningApps(for: [appURL], waitTimeout: 4.0)
+                            await MainActor.run {
+                                if !stillRunning.isEmpty {
+                                    store.showToast("Сброс отменён: «\(appName)» не закрылось (возможно, есть несохранённые данные).")
+                                } else {
+                                    store.inspectedApp = nil
+                                    store.execute(plan)
+                                    dismiss()
+                                }
+                            }
+                        }
+                    } else {
+                        store.inspectedApp = nil
+                        store.execute(plan)
+                        dismiss()
+                    }
                 }
             }
         } message: {
             if let plan = pendingResetPlan {
+                let runningNote = resetTargetIsRunning
+                    ? "Приложение сейчас запущено: мы мягко попросим его закрыться. Если вы откажетесь закрывать (например, из-за несохранённых данных), сброс будет отменён.\n\n"
+                    : ""
                 let extraWarning = plan.hasUserProjects ? " Внимание: в выбор попали пользовательские проекты/медиатеки!" : ""
-                Text("Само приложение \(app.url.lastPathComponent) останется на месте, а отмеченные данные (\(RUFormat.items(plan.items.count)), \(RUFormat.bytes(plan.totalBytes))) будут перемещены в Корзину (можно отменить через ⌘Z).\(extraWarning)")
+                Text("\(runningNote)Само приложение \(app.url.lastPathComponent) останется на месте, а отмеченные данные (\(RUFormat.items(plan.items.count)), \(RUFormat.bytes(plan.totalBytes))) будут перемещены в Корзину (можно отменить через ⌘Z).\(extraWarning)")
             }
         }
         .alert("Удалить «\(app.name)» навсегда (минуя Корзину)?", isPresented: Binding(
