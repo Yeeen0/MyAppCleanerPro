@@ -124,9 +124,10 @@ struct CommandPaletteView: View {
     private var sections: [Entry] {
         [
             section(.dashboard, "Обзор", "gauge.with.dots.needle.67percent", "главная dashboard"),
-            section(.apps, "Приложения", "square.grid.2x2.fill", "программы apps удалить"),
-            section(.hiddenAndSteam, "Скрытые данные", "eye.slash.circle.fill", "steam игры games кэш hidden"),
-            section(.diskExplorer, "Карта диска", "square.grid.3x3.topleft.filled", "disk treemap место"),
+            section(.apps, "Приложения", "square.grid.2x2.fill", "программы apps удалить rosetta"),
+            section(.deepFiles(.installers), "Файлы и мусор", "sparkles.rectangle.stack.fill", "установщики кэши остатки дубликаты гиганты плагины"),
+            section(.hiddenAndSteam, "Игры и скрытое", "eye.slash.circle.fill", "steam игры games кэш hidden"),
+            section(.diskExplorer, "Карта диска", "square.grid.3x3.topleft.filled", "disk treemap sunburst кольца место"),
             section(.devStorage, "Dev и ИИ-модели", "hammer.fill", "xcode docker npm ollama huggingface"),
             section(.freeSpace, "Снимки и iCloud", "clock.arrow.circlepath", "time machine облако icloud"),
             section(.memory, "Память и обслуживание", "memorychip.fill", "ram swap dns процессы"),

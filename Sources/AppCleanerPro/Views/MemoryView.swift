@@ -95,15 +95,9 @@ struct MemoryView: View {
                                 Spacer()
                             }
 
-                            HStack(spacing: 10) {
-                                Button {
-                                    memory.purgeMemory()
-                                } label: {
-                                    Label("Освободить память (RAM)", systemImage: "bolt.fill")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(memory.isWorking)
-                            }
+                            Text("macOS сама использует свободную RAM под кэш файлов для ускорения системы — реальная нехватка видна по уровню «Нагрузка» и росту Swap.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -166,6 +160,10 @@ struct MemoryView: View {
                 maintenanceRow(
                     "Сайты открываются по старому адресу", "Сбрасывает кэш DNS. Нужен пароль администратора.",
                     action: "Сбросить DNS", run: memory.flushDNS
+                )
+                maintenanceRow(
+                    "Сброс дискового кэша ядра (purge)", "Временно сбрасывает неактивный кэш файлов (для диагностики; macOS заполнит его снова). Нужен пароль администратора.",
+                    action: "Выполнить purge", run: memory.purgeMemory
                 )
             }
         }

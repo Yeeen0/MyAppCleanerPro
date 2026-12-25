@@ -33,6 +33,7 @@ public final class ScannerStore {
     public var appInternalAudits: [AppInternalAuditGroup] = []
     public var isRefreshingHidden: Bool = false
     public var focusedInternalAppName: String?
+    public var diskExplorerTargetURL: URL?
     public var trashBytes: Int64 = 0
     public var growth: [ScanGrowthItem] = []
     public var finderShowsHiddenFiles: Bool = FinderHiddenFilesHelper.isShowingHiddenFiles()

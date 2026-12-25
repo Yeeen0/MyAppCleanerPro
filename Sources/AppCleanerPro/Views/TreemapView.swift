@@ -1,7 +1,7 @@
 import SwiftUI
 import SharedCore
 
-/// Kind of content, used only for colour.
+/// Kind of content, used for colour coding across Treemap, Sunburst, and Disk Inspector.
 enum DiskItemKind: CaseIterable {
     case application, games, cache, media, developer, archive, hidden, folder, file
 
@@ -46,107 +46,163 @@ enum DiskItemKind: CaseIterable {
         "developer", "projects", "node_modules", "deriveddata", ".ollama", ".lmstudio", ".npm", ".cargo", ".gradle",
         ".rustup", ".docker", ".colima", ".orbstack", ".vscode", "go", "xcode.app", "gguf", "safetensors"
     ]
-    private static let archiveExtensions: Set<String> = ["dmg", "zip", "pkg", "iso", "xip", "rar", "7z", "gz", "tar", "sparsebundle"]
+    private static let archiveExtensions: Set<String> = ["dmg", "zip", "pkg", "iso", "xip", "rar", "7z", "gz", "tar", "sparsebundle", "ipsw"]
 
-    init(_ item: FolderChildItem) {
-        let name = item.name.lowercased()
-        let ext = item.url.pathExtension.lowercased()
-        if Self.developerNames.contains(name) || Self.developerNames.contains(ext) {
+    init(name: String, pathExtension: String, isDirectory: Bool, isHidden: Bool) {
+        let low = name.lowercased()
+        let ext = pathExtension.lowercased()
+        if Self.developerNames.contains(low) || Self.developerNames.contains(ext) {
             self = .developer
-        } else if ext == "app" || name == "applications" {
+        } else if ext == "app" || low == "applications" {
             self = .application
-        } else if Self.gameNames.contains(name) {
+        } else if Self.gameNames.contains(low) {
             self = .games
-        } else if name.contains("cache") || name == "logs" {
+        } else if low.contains("cache") || low == "logs" {
             self = .cache
-        } else if Self.mediaNames.contains(ext) || Self.mediaNames.contains(name) {
+        } else if Self.mediaNames.contains(ext) || Self.mediaNames.contains(low) {
             self = .media
         } else if Self.archiveExtensions.contains(ext) {
             self = .archive
-        } else if item.isHidden {
+        } else if isHidden {
             self = .hidden
         } else {
-            self = item.isDirectory ? .folder : .file
+            self = isDirectory ? .folder : .file
         }
+    }
+
+    init(_ item: FolderChildItem) {
+        self.init(
+            name: item.name,
+            pathExtension: item.url.pathExtension,
+            isDirectory: item.isDirectory,
+            isHidden: item.isHidden
+        )
+    }
+
+    init(_ node: DiskTreeNode) {
+        self.init(
+            name: node.name,
+            pathExtension: node.url.pathExtension,
+            isDirectory: node.isDirectory,
+            isHidden: node.isHidden
+        )
     }
 }
 
-/// Interactive map of one folder: the area of a tile is the space it takes.
+/// Interactive treemap with memoized squarify layout (zero 120Hz recompute on hover),
+/// expandable "Прочее (N объектов)" tail aggregation, and bidirectional hover sync.
 struct TreemapView: View {
-    let items: [FolderChildItem]
-    let isInBasket: (FolderChildItem) -> Bool
-    let onOpen: (FolderChildItem) -> Void
-    let onToggleBasket: (FolderChildItem) -> Void
-    @Binding var hovered: FolderChildItem?
+    let nodes: [DiskTreeNode]
+    let treeVersion: Int
+    let filterKey: String
+    let isInBasket: (DiskTreeNode) -> Bool
+    let onOpen: (DiskTreeNode) -> Void
+    let onToggleBasket: (DiskTreeNode) -> Void
+    let onExpandOther: () -> Void
+    @Binding var hoveredID: String?
+
+    @State private var memo = TreemapLayoutMemo()
 
     var body: some View {
         GeometryReader { proxy in
-            let tiles = layout(in: proxy.size)
+            let tiles = memo.tiles(
+                version: treeVersion,
+                filterKey: filterKey,
+                width: proxy.size.width,
+                height: proxy.size.height,
+                nodes: nodes
+            )
             Canvas { context, _ in
-                for tile in tiles { draw(tile, in: &context) }
+                for tile in tiles {
+                    draw(tile, in: &context)
+                }
             }
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let point): hovered = tile(at: point, in: tiles)?.item
-                case .ended: hovered = nil
+                case .active(let point):
+                    hoveredID = tile(at: point, in: tiles)?.kind.id
+                case .ended:
+                    hoveredID = nil
                 }
             }
             .gesture(SpatialTapGesture().onEnded { value in
-                guard let item = tile(at: value.location, in: tiles)?.item else { return }
-                // The Command key picks a tile without leaving the folder.
-                if NSEvent.modifierFlags.contains(.command) || !item.isDirectory { onToggleBasket(item) } else { onOpen(item) }
+                guard let hit = tile(at: value.location, in: tiles) else { return }
+                switch hit.kind {
+                case .other:
+                    onExpandOther()
+                case .node(let node):
+                    if NSEvent.modifierFlags.contains(.command) || !node.isDirectory {
+                        onToggleBasket(node)
+                    } else {
+                        onOpen(node)
+                    }
+                }
             })
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement()
-        .accessibilityLabel("Карта папки, \(RUFormat.items(items.count))")
-        .accessibilityHint("Те же данные есть в списке ниже")
+        .accessibilityLabel("Карта папки в виде плиток, \(RUFormat.items(nodes.count))")
+        .accessibilityHint("Тот же список доступен в панели справа")
     }
 
-    private struct Tile {
-        let item: FolderChildItem
-        let area: TreemapLayout.Rect
-        let isHovered: Bool
-        let isPicked: Bool
-
-        var frame: CGRect { CGRect(x: area.x, y: area.y, width: area.width, height: area.height).insetBy(dx: 1, dy: 1) }
+    private func tile(at point: CGPoint, in tiles: [MemoizedTreemapTile]) -> MemoizedTreemapTile? {
+        tiles.first { $0.rect.contains(x: point.x, y: point.y) }
     }
 
-    private func layout(in size: CGSize) -> [Tile] {
-        let positiveItems = items.filter { $0.sizeBytes > 0 }
-        let bounds = TreemapLayout.Rect(x: 0, y: 0, width: size.width, height: size.height)
-        let rects = TreemapLayout.squarify(positiveItems.map { Double($0.sizeBytes) }, in: bounds)
-        return zip(positiveItems, rects).compactMap { item, rect in
-            guard rect.width >= 6, rect.height >= 6 else { return nil }
-            return Tile(item: item, area: rect, isHovered: item.id == hovered?.id, isPicked: isInBasket(item))
-        }
-    }
+    private func draw(_ tile: MemoizedTreemapTile, in context: inout GraphicsContext) {
+        let frame = CGRect(x: tile.rect.x, y: tile.rect.y, width: tile.rect.width, height: tile.rect.height)
+            .insetBy(dx: 1.25, dy: 1.25)
+        guard frame.width > 2, frame.height > 2 else { return }
 
-    private func tile(at point: CGPoint, in tiles: [Tile]) -> Tile? {
-        tiles.first { $0.area.contains(x: point.x, y: point.y) }
-    }
-
-    private func draw(_ tile: Tile, in context: inout GraphicsContext) {
-        let frame = tile.frame
-        let radius = min(7, min(frame.width, frame.height) / 2)
+        let radius = min(8, min(frame.width, frame.height) / 2.5)
         let shape = Path(roundedRect: frame, cornerRadius: radius)
-        let color = DiskItemKind(tile.item).color
-        context.fill(shape, with: .color(color.opacity(tile.isHovered ? 0.96 : 0.78)))
-        context.stroke(shape, with: .color(Color.white.opacity(0.18)), lineWidth: 1)
+        let isHovered = (hoveredID == tile.kind.id)
 
-        if tile.isPicked {
+        let baseColor: Color
+        let isPicked: Bool
+        let isProtected: Bool
+        let isOther: Bool
+        switch tile.kind {
+        case .node(let node):
+            baseColor = DiskItemKind(node).color
+            isPicked = isInBasket(node)
+            isProtected = node.isHardProtected
+            isOther = false
+        case .other:
+            baseColor = Color.secondary
+            isPicked = false
+            isProtected = false
+            isOther = true
+        }
+
+        let fillOpacity: Double = isOther
+            ? (isHovered ? 0.55 : 0.35)
+            : (isHovered ? 0.96 : 0.78)
+        context.fill(shape, with: .color(baseColor.opacity(fillOpacity)))
+
+        if isOther {
+            context.stroke(
+                shape,
+                with: .color(Color.primary.opacity(isHovered ? 0.65 : 0.32)),
+                style: StrokeStyle(lineWidth: isHovered ? 1.8 : 1.0, dash: [4, 3])
+            )
+        } else {
+            context.stroke(shape, with: .color(Color.white.opacity(0.18)), lineWidth: 1)
+        }
+
+        if isPicked {
             context.stroke(shape, with: .color(.red), lineWidth: 3)
             if frame.width >= 20, frame.height >= 20 {
                 let dot = Path(ellipseIn: CGRect(x: frame.maxX - 13, y: frame.minY + 5, width: 8, height: 8))
                 context.fill(dot, with: .color(.red))
                 context.stroke(dot, with: .color(.white), lineWidth: 1.5)
             }
-        } else if tile.isHovered {
-            context.stroke(shape, with: .color(.white.opacity(0.92)), lineWidth: 2)
+        } else if isHovered && !isOther {
+            context.stroke(shape, with: .color(.white.opacity(0.95)), lineWidth: 2.2)
         }
 
-        if tile.item.isHardProtected && !tile.isPicked && frame.width >= 60 && frame.height >= 30 {
+        if isProtected && !isPicked && frame.width >= 60 && frame.height >= 30 {
             let lockIcon = Image(systemName: "lock.fill")
             context.draw(
                 context.resolve(Text(lockIcon).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.75))),
@@ -155,8 +211,8 @@ struct TreemapView: View {
             )
         }
 
-        guard frame.width >= 56, frame.height >= 22 else { return }
-        let trailingReserve: CGFloat = (tile.item.isHardProtected || tile.isPicked) ? 18 : 6
+        guard frame.width >= 54, frame.height >= 22 else { return }
+        let trailingReserve: CGFloat = (isProtected || isPicked) ? 18 : 6
         var inner = context
         inner.clip(to: Path(CGRect(
             x: frame.minX + 6,
@@ -164,20 +220,21 @@ struct TreemapView: View {
             width: max(0, frame.width - 6 - trailingReserve),
             height: max(0, frame.height - 8)
         )))
-        let title = Text(tile.item.name)
+        let textColor: Color = isOther ? .primary : .white
+        let title = Text(tile.kind.title)
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(textColor)
         inner.draw(title, at: CGPoint(x: frame.minX + 7, y: frame.minY + 5), anchor: .topLeading)
         if frame.height >= 36 {
-            let size = Text(RUFormat.bytes(tile.item.sizeBytes))
+            let size = Text(RUFormat.bytes(tile.kind.bytes))
                 .font(.system(size: 10, weight: .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(textColor.opacity(0.9))
             inner.draw(size, at: CGPoint(x: frame.minX + 7, y: frame.minY + 19), anchor: .topLeading)
         }
         if frame.width >= 72, frame.height >= 52 {
-            let pct = Text(String(format: "%.1f%%", tile.item.percentOfParent))
+            let pct = Text(String(format: "%.1f%%", tile.sharePercent))
                 .font(.system(size: 9).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.72))
+                .foregroundStyle(textColor.opacity(0.75))
             inner.draw(pct, at: CGPoint(x: frame.minX + 7, y: frame.minY + 32), anchor: .topLeading)
         }
     }

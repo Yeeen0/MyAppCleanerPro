@@ -14,12 +14,19 @@ enum AppSortOption: String, CaseIterable, Identifiable {
 }
 
 enum AppQuickFilter: String, CaseIterable, Identifiable {
-    case unused90 = "Неиспользуемые >90 дн."
+    case unusedThreshold = "Давно не открывались"
     case neverUsed = "0 запусков"
     case huge1GB = "Гиганты >1 ГБ"
     case intel = "Intel (Rosetta)"
 
     var id: String { rawValue }
+
+    func label(unusedThresholdDays: Int) -> String {
+        switch self {
+        case .unusedThreshold: return "Неиспользуемые >\(unusedThresholdDays) дн."
+        default: return rawValue
+        }
+    }
 }
 
 struct AppsListView: View {
@@ -31,6 +38,7 @@ struct AppsListView: View {
     @State private var activeQuickFilters: Set<AppQuickFilter> = []
     @State private var sortOption: AppSortOption = .sizeDesc
     @State private var isDropTargeted: Bool = false
+    @State private var showRosettaAudit: Bool = false
 
     private var maxTotalBytes: Int64 {
         max(1, store.apps.map(\.totalBytes).max() ?? 1)
@@ -50,10 +58,11 @@ struct AppsListView: View {
                 $0.name.lowercased().contains(q) || $0.bundleID.lowercased().contains(q)
             }
         }
+        let threshold = store.settings.unusedAppDaysThreshold
         for qf in activeQuickFilters {
             switch qf {
-            case .unused90:
-                list = list.filter { ($0.unusedDays ?? 0) >= 90 }
+            case .unusedThreshold:
+                list = list.filter { ($0.unusedDays ?? 0) >= threshold }
             case .neverUsed:
                 list = list.filter { ($0.useCount ?? -1) == 0 }
             case .huge1GB:
@@ -99,6 +108,13 @@ struct AppsListView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button {
+                        showRosettaAudit = true
+                    } label: {
+                        Label("Аудит Rosetta", systemImage: "cpu")
+                    }
+                    .disabled(store.apps.isEmpty)
+                    .help("Read-only аудит Intel/Rosetta по приложениям, плагинам и демонам")
                     UpdateCheckButton(store: store, service: services.updates)
                     Picker("Сортировка", selection: $sortOption) {
                         ForEach(AppSortOption.allCases) { opt in
@@ -134,13 +150,13 @@ struct AppsListView: View {
                     }
                 }
 
-                HStack(spacing: 6) {
+                FlowLayout(spacing: 6) {
                     ForEach(AppQuickFilter.allCases) { qf in
                         let on = activeQuickFilters.contains(qf)
                         Button {
                             if on { activeQuickFilters.remove(qf) } else { activeQuickFilters.insert(qf) }
                         } label: {
-                            Text(qf.rawValue)
+                            Text(qf.label(unusedThresholdDays: store.settings.unusedAppDaysThreshold))
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
@@ -149,7 +165,6 @@ struct AppsListView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    Spacer()
                 }
             }
             .padding(18)
@@ -180,6 +195,9 @@ struct AppsListView: View {
                     .padding(18)
                 }
             }
+        }
+        .sheet(isPresented: $showRosettaAudit) {
+            RosettaAuditSheet(store: store)
         }
     }
 

@@ -9,6 +9,7 @@ struct DashboardView: View {
     var memory: MemoryService
     @State private var showEmptyTrashConfirm: Bool = false
     @State private var showTrashInspector: Bool = false
+    @State private var showNeedSpacePlanner: Bool = false
 
     private var chartCategories: [(category: SafetyCategory, bytes: Int64)] {
         [SafetyCategory.mustDelete, .recommended, .review]
@@ -65,6 +66,9 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showTrashInspector) {
             TrashInspectorSheet(store: store)
+        }
+        .sheet(isPresented: $showNeedSpacePlanner) {
+            NeedSpacePlannerSheet(store: store)
         }
         .alert("Очистить Корзину навсегда?", isPresented: $showEmptyTrashConfirm) {
             Button("Отмена", role: .cancel) {}
@@ -172,6 +176,16 @@ struct DashboardView: View {
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
+                        Button {
+                            let target = URL(fileURLWithPath: item.path)
+                            let dir = isDirectoryAtPath(target) ? target : target.deletingLastPathComponent()
+                            store.diskExplorerTargetURL = dir
+                            store.selectedDestination = .diskExplorer
+                        } label: {
+                            Label("Карта диска", systemImage: "square.grid.3x3.topleft.filled")
+                        }
+                        .controlSize(.small)
+                        .help("Открыть эту папку на Карте диска")
                         Button { revealInFinder(URL(fileURLWithPath: item.path)) } label: { Image(systemName: "folder") }
                             .controlSize(.small)
                             .help("Показать в Finder")
@@ -194,6 +208,15 @@ struct DashboardView: View {
                     Label("Хранилище Mac", systemImage: "internaldrive.fill")
                         .font(.headline)
                     Spacer()
+                    if store.hasCompletedScan {
+                        Button {
+                            showNeedSpacePlanner = true
+                        } label: {
+                            Label("Мне нужно N ГБ…", systemImage: "wand.and.stars")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
                     Text("Свободно \(RUFormat.systemBytes(ov.freeBytes)) из \(RUFormat.systemBytes(ov.totalBytes))")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -218,7 +241,7 @@ struct DashboardView: View {
                 }
                 .frame(height: 16)
 
-                HStack(spacing: 16) {
+                FlowLayout(spacing: 14) {
                     legendDot(.blue.opacity(0.7), "Занято: \(RUFormat.systemBytes(ov.usedBytes))")
                     legendDot(.red, "Обязательно удалить: \(RUFormat.bytes(ov.reclaimableMustDeleteBytes))")
                     legendDot(.orange, "Рекомендую: \(RUFormat.bytes(ov.reclaimableRecommendedBytes))")
@@ -377,9 +400,10 @@ struct DashboardView: View {
     }
 
     private var smartInsightsSection: some View {
+        let unusedThreshold = store.settings.unusedAppDaysThreshold
         let installers = store.clutter.filter { $0.section == .installers }
         let orphans = store.clutter.filter { $0.section == .orphans }
-        let unusedApps = store.apps.filter { !$0.isProtected && ($0.unusedDays ?? 0) >= 90 }
+        let unusedApps = store.apps.filter { !$0.isProtected && ($0.unusedDays ?? 0) >= unusedThreshold }
         let dupCopies = store.clutter.filter { $0.section == .duplicates && !$0.isOriginalCopy }
         let mustDeleteFiles = store.mustDeleteClutterItems()
         let mustDeleteBytes = mustDeleteFiles.reduce(Int64(0)) { $0 + $1.sizeBytes }
@@ -391,6 +415,12 @@ struct DashboardView: View {
                         .font(.headline)
                         .foregroundStyle(.yellow)
                     Spacer()
+                    Button {
+                        showNeedSpacePlanner = true
+                    } label: {
+                        Label("План «Мне нужно N ГБ»", systemImage: "wand.and.stars")
+                    }
+                    .controlSize(.regular)
                     if !mustDeleteFiles.isEmpty {
                         Button {
                             store.showSafeCleanupConfirm = true
@@ -407,7 +437,7 @@ struct DashboardView: View {
                         icon: "opticaldiscdrive.fill",
                         color: .red,
                         title: "Забытые установщики: \(installers.count)",
-                        detail: "Файлы .dmg / .pkg / .zip на \(RUFormat.bytes(installers.reduce(0) { $0 + $1.sizeBytes }))"
+                        detail: "Файлы .dmg / .pkg / .zip / .ipsw на \(RUFormat.bytes(installers.reduce(0) { $0 + $1.sizeBytes }))"
                     ) { store.selectedDestination = .deepFiles(.installers) }
 
                     insightTile(
@@ -420,7 +450,7 @@ struct DashboardView: View {
                     insightTile(
                         icon: "zzz",
                         color: .purple,
-                        title: "Не открывались >90 дн.: \(unusedApps.count)",
+                        title: "Не открывались >\(unusedThreshold) дн.: \(unusedApps.count)",
                         detail: "Приложений на \(RUFormat.bytes(unusedApps.reduce(0) { $0 + $1.totalBytes }))"
                     ) { store.selectedDestination = .category(.recommended) }
 
@@ -578,262 +608,3 @@ struct DashboardView: View {
     }
 }
 
-struct SafeCleanupConfirmSheet: View {
-    var store: ScannerStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var plan: DeletionPlan?
-
-    private var activePlan: DeletionPlan {
-        plan ?? DeletionPlan.forClutterItems(
-            DuplicateGroupReconciler.splitBySurvivingCopy(
-                deleting: store.mustDeleteClutterItems(),
-                all: store.clutter
-            ).allowed,
-            summary: "Безопасная очистка («Обязательно удалить»)",
-            mode: .trash
-        )
-    }
-
-    var body: some View {
-        let snapshot = activePlan
-
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Image(systemName: "flame.fill").foregroundStyle(.red).font(.title2)
-                Text("Безопасная очистка")
-                    .font(.title3.weight(.bold))
-                Spacer()
-                Text("\(RUFormat.items(snapshot.items.count)) · \(RUFormat.bytes(snapshot.totalBytes))")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            Text("Эти файлы будут перемещены в **Корзину macOS** (можно вернуть через ⌘Z). Системные и защищённые файлы исключены.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            List(snapshot.items) { item in
-                HStack(spacing: 10) {
-                    FileIconView(path: item.url.path, size: 24)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(item.title).font(.subheadline.weight(.medium))
-                        Text(item.reason).font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(RUFormat.bytes(item.sizeBytes))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                }
-            }
-            .frame(minHeight: 260, maxHeight: 380)
-
-            HStack {
-                Button("Отмена") { dismiss() }
-                Spacer()
-                Button(role: .destructive) {
-                    store.execute(snapshot)
-                    dismiss()
-                } label: {
-                    Label("Переместить в Корзину (\(RUFormat.bytes(snapshot.totalBytes)))", systemImage: "trash.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(snapshot.isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 620)
-        .onAppear {
-            if plan == nil {
-                let check = DuplicateGroupReconciler.splitBySurvivingCopy(
-                    deleting: store.mustDeleteClutterItems(),
-                    all: store.clutter
-                )
-                plan = DeletionPlan.forClutterItems(
-                    check.allowed,
-                    summary: "Безопасная очистка («Обязательно удалить»)",
-                    mode: .trash
-                )
-            }
-        }
-    }
-}
-
-/// Separate from the dashboard, so ten progress updates a second redraw only this card and not the charts.
-private struct TrashInspectorSheet: View {
-    var store: ScannerStore
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var items: [FolderChildItem] = []
-    @State private var isLoading: Bool = true
-    @State private var pendingDeleteItem: FolderChildItem?
-    @State private var showEmptyAllConfirm: Bool = false
-
-    private let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
-
-    var body: some View {
-        let displayedBytes = isLoading ? store.trashBytes : items.reduce(Int64(0)) { $0 + $1.sizeBytes }
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Image(systemName: "trash.fill").foregroundStyle(.red).font(.title2)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Состав Корзины (~/.Trash)")
-                        .font(.title3.weight(.bold))
-                    Text("\(RUFormat.items(items.count)) · \(RUFormat.bytes(displayedBytes))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button { loadTrash() } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .controlSize(.small)
-                .disabled(isLoading)
-                .help("Обновить список Корзины")
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            Divider()
-
-            if isLoading {
-                LoadingRow(text: "Подсчёт размеров файлов в Корзине...")
-                    .frame(maxWidth: .infinity, minHeight: 240)
-            } else if items.isEmpty {
-                VStack(spacing: 10) {
-                    EmptyNote(icon: "checkmark.circle", text: "Корзина пуста или macOS запрещает её чтение.")
-                    if !store.hasFullDiskAccess {
-                        Button("Открыть «Доступ к диску»") {
-                            SystemSettings.openFullDiskAccess()
-                        }
-                        .controlSize(.small)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 240)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(items) { item in
-                            HStack(spacing: 10) {
-                                FileIconView(path: item.url.path, size: 28)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    ProgressView(value: min(100, item.percentOfParent), total: 100)
-                                        .progressViewStyle(.linear)
-                                        .tint(.red.opacity(0.75))
-                                }
-                                SizeText(bytes: item.sizeBytes, logicalBytes: item.logicalBytes)
-                                    .frame(width: 110, alignment: .trailing)
-                                Button { revealInFinder(item.url) } label: {
-                                    Image(systemName: "folder")
-                                }
-                                .controlSize(.small)
-                                .help("Показать в Finder")
-                                Button(role: .destructive) {
-                                    pendingDeleteItem = item
-                                } label: {
-                                    Image(systemName: "flame.fill")
-                                }
-                                .controlSize(.small)
-                                .buttonStyle(.borderedProminent)
-                                .tint(.red)
-                                .help("Удалить навсегда")
-                            }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-                .frame(minHeight: 260, maxHeight: 420)
-            }
-
-            Divider()
-
-            HStack {
-                Button("Закрыть") { dismiss() }
-                Spacer()
-                Button(role: .destructive) {
-                    showEmptyAllConfirm = true
-                } label: {
-                    Label("Очистить всю Корзину (\(RUFormat.bytes(displayedBytes)))", systemImage: "trash.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(items.isEmpty || store.isDeleting)
-            }
-        }
-        .padding(20)
-        .frame(width: 660)
-        .onAppear { loadTrash() }
-        .onChange(of: store.isDeleting) { _, deleting in
-            if !deleting { loadTrash() }
-        }
-        .alert("Удалить объект из Корзины навсегда?", isPresented: Binding(
-            get: { pendingDeleteItem != nil },
-            set: { if !$0 { pendingDeleteItem = nil } }
-        )) {
-            Button("Отмена", role: .cancel) { pendingDeleteItem = nil }
-            if let item = pendingDeleteItem {
-                Button("Удалить навсегда (\(RUFormat.bytes(item.sizeBytes)))", role: .destructive) {
-                    store.deleteSubpaths([(item.url, item.sizeBytes)], summary: "Корзина: \(item.name)", permanent: true)
-                    pendingDeleteItem = nil
-                }
-            }
-        } message: {
-            if let item = pendingDeleteItem {
-                Text("«\(item.name)» будет удалён безвозвратно. Остальные файлы в Корзине останутся нетронутыми.")
-            }
-        }
-        .alert("Очистить всю Корзину навсегда?", isPresented: $showEmptyAllConfirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Очистить (\(RUFormat.bytes(store.trashBytes)))", role: .destructive) {
-                store.emptyTrash()
-                dismiss()
-            }
-        } message: {
-            Text("Все файлы в Корзине macOS (\(RUFormat.bytes(store.trashBytes))) будут удалены безвозвратно.")
-        }
-    }
-
-    private func loadTrash() {
-        isLoading = true
-        let target = trashURL
-        Task.detached(priority: .userInitiated) {
-            DirectorySizeCache.shared.beginSession()
-            defer { DirectorySizeCache.shared.endSession() }
-            let scanned = HiddenDataScanner.scanDirectoryChildren(at: target, includeHidden: true, maxChildren: 80)
-            await MainActor.run {
-                items = scanned
-                isLoading = false
-            }
-        }
-    }
-}
-
-private struct ScanProgressCard: View {
-    var store: ScannerStore
-
-    var body: some View {
-        CardSurface {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    ProgressView()
-                        .scaleEffect(0.8)
-                    Text(store.scanPhase)
-                        .font(.headline)
-                    Spacer()
-                    Text("\(Int(store.scanProgress * 100))%")
-                        .font(.headline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                ProgressView(value: store.scanProgress)
-                    .tint(.accentColor)
-                Text("Проверено объектов: \(store.scannedCount)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-}

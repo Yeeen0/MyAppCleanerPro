@@ -213,14 +213,44 @@ struct DeepFilesView: View {
                 .frame(width: 210)
             }
 
-            if fixedCategory == nil {
-                Picker("", selection: sectionBinding) {
-                    ForEach(ClutterSection.allCases) { sec in
-                        Text("\(sec.title) (\(store.sectionCount(sec)))").tag(sec)
+            // Adaptive pill tabs (replaces clipped 7-segment Picker at 1080px)
+            FlowLayout(spacing: 6) {
+                ForEach(ClutterSection.allCases.filter { $0 != .launchItems }) { sec in
+                    let isActive = (fixedCategory == nil && activeSection == sec)
+                    Button {
+                        store.selectedDestination = .deepFiles(sec)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: sec.symbolName).font(.system(size: 10))
+                            Text("\(sec.title) (\(store.sectionCount(sec)))")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(isActive ? .white : .primary)
+                        .background(isActive ? sec.accentColor : Color.secondary.opacity(0.12), in: Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+
+                // Category filter pills integrated directly into the hub
+                ForEach([SafetyCategory.mustDelete, .recommended, .review, .protected]) { cat in
+                    let isActive = (fixedCategory == cat)
+                    Button {
+                        store.selectedDestination = .category(cat)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: cat.symbolName).font(.system(size: 9))
+                            Text("\(cat.shortTitle) (\(store.categoryCount(cat)))")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(isActive ? .white : cat.color)
+                        .background(isActive ? cat.color : cat.color.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(18)

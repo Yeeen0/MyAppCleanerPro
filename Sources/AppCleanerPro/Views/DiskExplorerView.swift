@@ -2,19 +2,31 @@ import SwiftUI
 import AppKit
 import SharedCore
 
+enum DiskMapMode: String, CaseIterable, Identifiable {
+    case treemap = "Плитки"
+    case sunburst = "Кольца"
+    var id: String { rawValue }
+}
+
 struct DiskExplorerView: View {
     @Bindable var store: ScannerStore
 
     @State private var currentURL: URL = FileManager.default.homeDirectoryForCurrentUser
-    @State private var children: [FolderChildItem] = []
+    @State private var nodes: [DiskTreeNode] = []
+    @State private var treeVersion: Int = 0
+    @State private var isRootUnreadable: Bool = false
     @State private var isLoading: Bool = false
     @State private var includeHidden: Bool = true
     @State private var searchText: String = ""
+    @State private var mode: DiskMapMode = .treemap
+    @State private var hoveredID: String?
+    @State private var showOtherExpanded: Bool = false
+    @State private var hasGamesFolder: Bool = false
     @State private var backStack: [URL] = []
-    @State private var folderCache: [String: [FolderChildItem]] = [:]
+    @State private var folderCache: [String: (nodes: [DiskTreeNode], unreadable: Bool)] = [:]
     @State private var folderCacheOrder: [String] = []
-    /// Identifies the newest request: a slow answer for a folder the user has already left is ignored.
     @State private var activeLoad: CancelFlag?
+    @State private var lastLoadedURL: URL?
     @State private var pendingBasketSnapshot: BasketSnapshot?
 
     private struct BasketSnapshot: Identifiable {
@@ -22,12 +34,7 @@ struct DiskExplorerView: View {
         let trashPlan: DeletionPlan?
         let permanentTrashItemsPlan: DeletionPlan?
 
-        var allPlans: [DeletionPlan] {
-            [trashPlan, permanentTrashItemsPlan].compactMap { $0 }
-        }
-        var totalBytes: Int64 {
-            (trashPlan?.totalBytes ?? 0) + (permanentTrashItemsPlan?.totalBytes ?? 0)
-        }
+        var allPlans: [DeletionPlan] { [trashPlan, permanentTrashItemsPlan].compactMap { $0 } }
     }
 
     private let home = FileManager.default.homeDirectoryForCurrentUser
@@ -47,64 +54,76 @@ struct DiskExplorerView: View {
         store.basket.contains { !isInsideTrash($0.url) }
     }
 
-    private var displayedChildren: [FolderChildItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return children }
-        return children.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    private var trimmedSearch: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var displayedNodes: [DiskTreeNode] {
+        let q = trimmedSearch
+        guard !q.isEmpty else { return nodes }
+        return nodes.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var aggregatedPreview: (primary: [DiskTreeNode], other: [DiskTreeNode]) {
+        let visible = displayedNodes
+        guard trimmedSearch.isEmpty else { return (visible, []) }
+        let tiles = TreemapAggregator.aggregate(visible)
+        var primary: [DiskTreeNode] = []
+        var other: [DiskTreeNode] = []
+        for t in tiles {
+            switch t {
+            case .node(let n): primary.append(n)
+            case .other(let tail, _): other.append(contentsOf: tail)
+            }
+        }
+        // Include unreadable/zero-byte entries at the bottom so they remain inspectable.
+        let zeroOrUnreadable = visible.filter { $0.allocatedBytes == 0 }
+        primary.append(contentsOf: zeroOrUnreadable)
+        return (primary, other)
     }
 
     var body: some View {
-        let visible = displayedChildren
-        let totalBytes = visible.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        let visible = displayedNodes
+        let folderTotalBytes = nodes.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+        let visibleTotalBytes = visible.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+        let isSearching = !trimmedSearch.isEmpty
 
         VStack(spacing: 0) {
-            header(count: visible.count, totalBytes: totalBytes)
+            header(
+                visibleCount: visible.count,
+                folderTotalBytes: folderTotalBytes,
+                visibleTotalBytes: visibleTotalBytes,
+                isSearching: isSearching
+            )
             Divider()
             if isLoading {
                 loadingState
-            } else if children.isEmpty {
+            } else if nodes.isEmpty {
                 emptyState
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        TreemapPanel(
-                            items: visible,
-                            isInBasket: { store.isInBasket($0.url) },
-                            onOpen: { load($0.url) },
-                            onToggleBasket: { handleToggleBasket($0) }
-                        )
-                        if visible.isEmpty {
-                            EmptyNote(icon: "magnifyingglass", text: "По фильтру «\(searchText)» в этой папке ничего не найдено.")
-                                .padding(.vertical, 12)
-                        } else {
-                            LazyVStack(spacing: 6) {
-                                ForEach(visible) { child in
-                                    DiskRow(
-                                        child: child,
-                                        isPicked: store.isInBasket(child.url),
-                                        inTrash: isInsideTrash(child.url),
-                                        store: store,
-                                        onOpen: { load(child.url) },
-                                        onToggleBasket: { handleToggleBasket(child) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    .padding(18)
-                }
+                splitContent(visible: visible, visibleTotalBytes: visibleTotalBytes, isSearching: isSearching)
             }
             if !store.basket.isEmpty { basketBar }
         }
         .onAppear {
-            if children.isEmpty && !isLoading { load(currentURL, pushHistory: false) }
+            hasGamesFolder = FileManager.default.fileExists(atPath: home.appendingPathComponent("Games").path)
+            if let target = store.diskExplorerTargetURL {
+                store.diskExplorerTargetURL = nil
+                load(target, pushHistory: false)
+            } else if nodes.isEmpty && !isLoading {
+                load(currentURL, pushHistory: false)
+            }
+        }
+        .onChange(of: store.diskExplorerTargetURL) { _, target in
+            guard let target else { return }
+            store.diskExplorerTargetURL = nil
+            load(target, pushHistory: true)
         }
         .onDisappear {
             activeLoad?.cancel()
             isLoading = false
         }
         .onChange(of: store.diskMutationVersion) { _, _ in
-            // Refresh after any deletion or Undo, so the map shows what is really on disk.
             folderCache.removeAll()
             folderCacheOrder.removeAll()
             load(currentURL, pushHistory: false, forceRefresh: true, quietly: true)
@@ -120,25 +139,232 @@ struct DiskExplorerView: View {
         }
     }
 
+    // MARK: - Split Map + Inspector
+
+    private func splitContent(visible: [DiskTreeNode], visibleTotalBytes: Int64, isSearching: Bool) -> some View {
+        let split = aggregatedPreview
+        let presentKinds: [DiskItemKind] = {
+            let present = Set(visible.map { DiskItemKind($0) })
+            return DiskItemKind.allCases.filter { present.contains($0) }
+        }()
+        let hoveredNode = visible.first { $0.id == hoveredID }
+        let isAtRoot = currentURL.standardizedFileURL.path == "/"
+
+        return HStack(spacing: 0) {
+            // Left: interactive visualization (Treemap or Sunburst)
+            VStack(alignment: .leading, spacing: 10) {
+                if visible.contains(where: { $0.allocatedBytes > 0 }) {
+                    Group {
+                        switch mode {
+                        case .treemap:
+                            TreemapView(
+                                nodes: visible,
+                                treeVersion: treeVersion,
+                                filterKey: trimmedSearch,
+                                isInBasket: { store.isInBasket($0.url) },
+                                onOpen: { openNode($0) },
+                                onToggleBasket: { handleToggleBasket($0) },
+                                onExpandOther: { showOtherExpanded.toggle() },
+                                hoveredID: $hoveredID
+                            )
+                        case .sunburst:
+                            SunburstView(
+                                rootTitle: currentURL.path == "/" ? "Mac" : currentURL.lastPathComponent,
+                                totalBytes: visibleTotalBytes,
+                                canGoUp: !isAtRoot,
+                                nodes: visible,
+                                isInBasket: { store.isInBasket($0.url) },
+                                onGoUp: { goUp() },
+                                onOpen: { openNode($0) },
+                                onToggleBasket: { handleToggleBasket($0) },
+                                onExpandOther: { showOtherExpanded.toggle() },
+                                hoveredID: $hoveredID
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    EmptyNote(icon: "magnifyingglass", text: "По фильтру «\(searchText)» нет непустых объектов для отображения на карте.")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                // Bottom info / legend bar
+                Group {
+                    if let hoveredNode {
+                        HStack(spacing: 10) {
+                            Text(hoveredNode.url.path)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            Text(hoveredHint(hoveredNode))
+                                .foregroundStyle(.tertiary)
+                            Text("\(RUFormat.bytes(hoveredNode.allocatedBytes)) · \(String(format: "%.1f%%", displayPercent(for: hoveredNode, visibleTotal: visibleTotalBytes, isSearching: isSearching)))")
+                                .fontWeight(.semibold)
+                                .monospacedDigit()
+                        }
+                    } else if hoveredID == "__other_bucket__" {
+                        HStack(spacing: 10) {
+                            Text("Прочее (\(split.other.count) мелких объектов)")
+                                .fontWeight(.semibold)
+                            Spacer()
+                            Text("Клик — раскрыть в инспекторе справа")
+                                .foregroundStyle(.tertiary)
+                        }
+                    } else {
+                        FlowLayout(spacing: 10) {
+                            ForEach(presentKinds, id: \.self) { kind in
+                                HStack(spacing: 4) {
+                                    Circle().fill(kind.color).frame(width: 8, height: 8)
+                                    Text(kind.title)
+                                }
+                            }
+                        }
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+
+            Divider()
+
+            // Right: Inspector list with bidirectional hover & expandable "Прочее"
+            VStack(spacing: 0) {
+                HStack {
+                    Text(isSearching ? "Найдено: \(visible.count)" : "Содержимое (\(nodes.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(RUFormat.bytes(visibleTotalBytes))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                Divider()
+
+                if visible.isEmpty {
+                    EmptyNote(icon: "magnifyingglass", text: "По фильтру «\(searchText)» ничего не найдено.")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(split.primary) { node in
+                                inspectorRow(node, visibleTotalBytes: visibleTotalBytes, isSearching: isSearching)
+                            }
+                            if !split.other.isEmpty {
+                                otherGroupRow(otherNodes: split.other, visibleTotalBytes: visibleTotalBytes, isSearching: isSearching)
+                            }
+                        }
+                        .padding(12)
+                    }
+                }
+            }
+            .frame(minWidth: 320, idealWidth: 380, maxWidth: 460, maxHeight: .infinity)
+        }
+    }
+
+    private func otherGroupRow(otherNodes: [DiskTreeNode], visibleTotalBytes: Int64, isSearching: Bool) -> some View {
+        let otherBytes = otherNodes.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+        let isHovered = (hoveredID == "__other_bucket__")
+        return VStack(spacing: 6) {
+            Button {
+                showOtherExpanded.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: showOtherExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .frame(width: 14)
+                    Image(systemName: "square.stack.3d.down.right")
+                        .foregroundStyle(.secondary)
+                    Text("Прочее (\(otherNodes.count) объектов)")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(RUFormat.bytes(otherBytes))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 9)
+                        .fill(isHovered ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                hoveredID = hovering ? "__other_bucket__" : (hoveredID == "__other_bucket__" ? nil : hoveredID)
+            }
+
+            if showOtherExpanded {
+                ForEach(otherNodes) { node in
+                    inspectorRow(node, visibleTotalBytes: visibleTotalBytes, isSearching: isSearching)
+                        .padding(.leading, 10)
+                }
+            }
+        }
+    }
+
+    private func inspectorRow(_ node: DiskTreeNode, visibleTotalBytes: Int64, isSearching: Bool) -> some View {
+        let pct = displayPercent(for: node, visibleTotal: visibleTotalBytes, isSearching: isSearching)
+        return DiskInspectorRow(
+            node: node,
+            displayPercent: pct,
+            isPicked: store.isInBasket(node.url),
+            isHovered: hoveredID == node.id,
+            inTrash: isInsideTrash(node.url),
+            store: store,
+            onOpen: { openNode(node) },
+            onToggleBasket: { handleToggleBasket(node) }
+        )
+        .onHover { hovering in
+            if hovering {
+                hoveredID = node.id
+            } else if hoveredID == node.id {
+                hoveredID = nil
+            }
+        }
+    }
+
+    private func displayPercent(for node: DiskTreeNode, visibleTotal: Int64, isSearching: Bool) -> Double {
+        if isSearching {
+            return (Double(node.allocatedBytes) / max(1.0, Double(visibleTotal))) * 100.0
+        }
+        return node.percentOfParent
+    }
+
     // MARK: - Header
 
-    private func header(count: Int, totalBytes: Int64) -> some View {
+    private func header(visibleCount: Int, folderTotalBytes: Int64, visibleTotalBytes: Int64, isSearching: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Карта диска")
                         .font(.system(size: 24, weight: .bold))
-                    Text("Папка: \(RUFormat.bytes(totalBytes)) · \(RUFormat.items(count)) · Клик по папке открывает, по файлу или ⌘-клик — в корзину сбора")
+                    let sizeLabel = isSearching
+                        ? "Фильтр: \(RUFormat.bytes(visibleTotalBytes)) из \(RUFormat.bytes(folderTotalBytes)) · \(RUFormat.items(visibleCount))"
+                        : "Папка: \(RUFormat.bytes(folderTotalBytes)) · \(RUFormat.items(visibleCount)) · Клик открывает папку, ⌘-клик — в корзину сбора"
+                    Text(sizeLabel)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 10) {
+                    Picker("", selection: $mode) {
+                        ForEach(DiskMapMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 146)
+
                     Toggle("Скрытые", isOn: $includeHidden)
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
                         .onChange(of: includeHidden) { _, _ in load(currentURL, pushHistory: false) }
+
                     Button("Выбрать папку...") { pickFolder() }
                         .controlSize(.small)
                 }
@@ -146,7 +372,7 @@ struct DiskExplorerView: View {
 
             FlowLayout(spacing: 6) {
                 quickChip("Дом (~)", home)
-                if FileManager.default.fileExists(atPath: home.appendingPathComponent("Games").path) {
+                if hasGamesFolder {
                     quickChip("Игры", home.appendingPathComponent("Games"))
                 }
                 quickChip("~/Library", home.appendingPathComponent("Library"))
@@ -179,12 +405,10 @@ struct DiskExplorerView: View {
             }
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
     }
 
-    private var breadcrumbs: [URL] {
-        DiskPathBreadcrumbs.urls(for: currentURL)
-    }
+    private var breadcrumbs: [URL] { DiskPathBreadcrumbs.urls(for: currentURL) }
 
     private enum CrumbToken: Identifiable {
         case url(URL, isLast: Bool)
@@ -203,11 +427,7 @@ struct DiskExplorerView: View {
         guard parts.count > 5 else {
             return parts.enumerated().map { .url($0.element, isLast: $0.offset == parts.count - 1) }
         }
-        var tokens: [CrumbToken] = [
-            .url(parts[0], isLast: false),
-            .url(parts[1], isLast: false),
-            .ellipsis
-        ]
+        var tokens: [CrumbToken] = [.url(parts[0], isLast: false), .url(parts[1], isLast: false), .ellipsis]
         for (idx, u) in parts.suffix(3).enumerated() {
             tokens.append(.url(u, isLast: idx == 2))
         }
@@ -221,19 +441,12 @@ struct DiskExplorerView: View {
                 Button {
                     guard let prev = backStack.popLast() else { return }
                     load(prev, pushHistory: false)
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
+                } label: { Image(systemName: "chevron.left") }
                 .controlSize(.small)
                 .disabled(backStack.isEmpty)
                 .help("Назад")
 
-                Button {
-                    let parent = currentURL.standardizedFileURL.deletingLastPathComponent()
-                    load(parent.path.hasPrefix("/") && !parent.path.contains("..") ? parent : URL(fileURLWithPath: "/"))
-                } label: {
-                    Image(systemName: "arrow.up")
-                }
+                Button { goUp() } label: { Image(systemName: "arrow.up") }
                 .controlSize(.small)
                 .disabled(isAtRoot)
                 .help("На уровень выше")
@@ -244,9 +457,7 @@ struct DiskExplorerView: View {
                     folderCacheOrder.removeAll { $0 == key }
                     store.diskExplorerCache.invalidate(path: currentURL.standardizedFileURL.path)
                     load(currentURL, pushHistory: false, forceRefresh: true)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
+                } label: { Image(systemName: "arrow.clockwise") }
                 .controlSize(.small)
                 .disabled(isLoading)
                 .help("Пересчитать размеры в текущей папке")
@@ -259,9 +470,7 @@ struct DiskExplorerView: View {
                     }
                     switch token {
                     case .ellipsis:
-                        Text("…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("…").font(.caption).foregroundStyle(.secondary)
                     case .url(let url, let isLast):
                         Button(url.path == "/" ? "Mac" : url.lastPathComponent) { load(url) }
                             .buttonStyle(.plain)
@@ -283,7 +492,7 @@ struct DiskExplorerView: View {
             .tint(isActive ? .blue : .secondary)
     }
 
-    // MARK: - Content
+    // MARK: - States
 
     private var loadingState: some View {
         VStack(spacing: 12) {
@@ -295,9 +504,18 @@ struct DiskExplorerView: View {
                 .foregroundStyle(.secondary)
             Button("Отмена") {
                 activeLoad?.cancel()
+                activeLoad = nil
                 isLoading = false
                 if let prev = backStack.popLast() {
-                    load(prev, pushHistory: false)
+                    currentURL = prev
+                    let key = cacheKey(for: prev, includeHidden: includeHidden)
+                    if let cached = folderCache[key] {
+                        nodes = cached.nodes
+                        isRootUnreadable = cached.unreadable
+                        treeVersion += 1
+                    }
+                } else if let last = lastLoadedURL, last.path != currentURL.path {
+                    currentURL = last
                 }
             }
             .controlSize(.small)
@@ -307,9 +525,14 @@ struct DiskExplorerView: View {
 
     private var emptyState: some View {
         VStack(spacing: 10) {
-            Image(systemName: "folder").font(.system(size: 40)).foregroundStyle(.secondary)
-            Text("Папка пуста или macOS не разрешает её читать").foregroundStyle(.secondary)
-            if !store.hasFullDiskAccess {
+            Image(systemName: isRootUnreadable ? "lock.slash" : "folder")
+                .font(.system(size: 40))
+                .foregroundStyle(isRootUnreadable ? .orange : .secondary)
+            Text(isRootUnreadable
+                 ? "Нет прав доступа к этой папке (не равно 0 Б)"
+                 : "Папка пуста")
+                .foregroundStyle(.secondary)
+            if isRootUnreadable && !store.hasFullDiskAccess {
                 Button("Открыть «Доступ к диску»") { SystemSettings.openFullDiskAccess() }
             }
         }
@@ -371,18 +594,41 @@ struct DiskExplorerView: View {
         }
     }
 
-    // MARK: - Loading
+    // MARK: - Navigation & Loading
+
+    private func goUp() {
+        let parent = currentURL.standardizedFileURL.deletingLastPathComponent()
+        load(parent.path.hasPrefix("/") && !parent.path.contains("..") ? parent : URL(fileURLWithPath: "/"))
+    }
+
+    private func openNode(_ node: DiskTreeNode) {
+        if node.isUnreadable {
+            store.showToast("Нет прав доступа к «\(node.name)». Включите «Доступ к диску».")
+            return
+        }
+        guard node.isDirectory else {
+            handleToggleBasket(node)
+            return
+        }
+        load(node.url)
+    }
+
+    private func hoveredHint(_ node: DiskTreeNode) -> String {
+        if node.isUnreadable { return "Нет доступа" }
+        if node.isHardProtected { return "Защищено" }
+        return node.isDirectory ? "Клик — открыть · ⌘-клик — в сбор" : "Клик — в сбор"
+    }
 
     private func cacheKey(for url: URL, includeHidden: Bool) -> String {
         "\(url.standardizedFileURL.path)|\(includeHidden)"
     }
 
-    private func handleToggleBasket(_ item: FolderChildItem) {
-        if item.isHardProtected {
-            store.showToast("«\(item.name)» защищена — её нельзя добавить в корзину сбора")
+    private func handleToggleBasket(_ node: DiskTreeNode) {
+        if node.isHardProtected {
+            store.showToast("«\(node.name)» защищена — её нельзя добавить в корзину сбора")
             return
         }
-        store.toggleBasket(item)
+        store.toggleBasket(node.toFolderChildItem())
     }
 
     private func load(_ url: URL, pushHistory: Bool = true, forceRefresh: Bool = false, quietly: Bool = false) {
@@ -396,6 +642,8 @@ struct DiskExplorerView: View {
         }
         if stdCurrent.path != stdTarget.path {
             searchText = ""
+            showOtherExpanded = false
+            hoveredID = nil
         }
 
         currentURL = stdTarget
@@ -403,7 +651,10 @@ struct DiskExplorerView: View {
         let key = cacheKey(for: stdTarget, includeHidden: showHidden)
 
         if !forceRefresh, let cached = folderCache[key] {
-            children = cached
+            nodes = cached.nodes
+            isRootUnreadable = cached.unreadable
+            lastLoadedURL = stdTarget
+            treeVersion += 1
             isLoading = false
             return
         }
@@ -413,19 +664,27 @@ struct DiskExplorerView: View {
         activeLoad = flag
         if !quietly { isLoading = true }
         Task.detached(priority: .userInitiated) {
-            let items = HiddenDataScanner.scanDirectoryChildren(
-                at: stdTarget, includeHidden: showHidden, maxChildren: 120, cache: sizeCache, isCancelled: { flag.isCancelled }
+            let scanned = DiskTreeScanner.scan(
+                at: stdTarget,
+                includeHidden: showHidden,
+                maxChildren: 120,
+                populateSubchildren: true,
+                cache: sizeCache,
+                isCancelled: { flag.isCancelled }
             )
             await MainActor.run {
                 guard !flag.isCancelled else { return }
-                folderCache[key] = items
+                folderCache[key] = (scanned.nodes, scanned.isRootUnreadable)
                 folderCacheOrder.removeAll { $0 == key }
                 folderCacheOrder.append(key)
                 while folderCacheOrder.count > 40 {
                     let evicted = folderCacheOrder.removeFirst()
                     folderCache.removeValue(forKey: evicted)
                 }
-                children = items
+                nodes = scanned.nodes
+                isRootUnreadable = scanned.isRootUnreadable
+                lastLoadedURL = stdTarget
+                treeVersion += 1
                 isLoading = false
             }
         }
@@ -440,145 +699,105 @@ struct DiskExplorerView: View {
     }
 }
 
-/// Isolated hover container so moving the pointer across treemap tiles does not redraw the list below.
-private struct TreemapPanel: View {
-    let items: [FolderChildItem]
-    let isInBasket: (FolderChildItem) -> Bool
-    let onOpen: (FolderChildItem) -> Void
-    let onToggleBasket: (FolderChildItem) -> Void
-
-    @State private var hovered: FolderChildItem?
-
-    private var presentKinds: [DiskItemKind] {
-        let present = Set(items.map { DiskItemKind($0) })
-        return DiskItemKind.allCases.filter { present.contains($0) }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if items.contains(where: { $0.sizeBytes > 0 }) {
-                TreemapView(
-                    items: items,
-                    isInBasket: isInBasket,
-                    onOpen: onOpen,
-                    onToggleBasket: onToggleBasket,
-                    hovered: $hovered
-                )
-                .frame(height: 340)
-            }
-            infoLine
-        }
-    }
-
-    private var infoLine: some View {
-        Group {
-            if let hovered {
-                HStack(spacing: 12) {
-                    Text(hovered.url.path)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    Text(hoveredHint(hovered))
-                        .foregroundStyle(.tertiary)
-                    Text("\(RUFormat.bytes(hovered.sizeBytes)) · \(String(format: "%.1f%%", hovered.percentOfParent))")
-                        .fontWeight(.semibold)
-                        .monospacedDigit()
-                }
-            } else {
-                FlowLayout(spacing: 12) {
-                    ForEach(presentKinds, id: \.self) { kind in
-                        HStack(spacing: 4) {
-                            Circle().fill(kind.color).frame(width: 8, height: 8)
-                            Text(kind.title)
-                        }
-                    }
-                }
-            }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-    }
-
-    private func hoveredHint(_ item: FolderChildItem) -> String {
-        if item.isHardProtected { return "Защищено" }
-        return item.isDirectory ? "Клик — открыть · ⌘-клик — в сбор" : "Клик — в сбор"
-    }
-}
-
-private struct DiskRow: View {
-    let child: FolderChildItem
+private struct DiskInspectorRow: View {
+    let node: DiskTreeNode
+    let displayPercent: Double
     let isPicked: Bool
+    let isHovered: Bool
     let inTrash: Bool
     var store: ScannerStore
     let onOpen: () -> Void
     let onToggleBasket: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            FileIconView(path: child.url.path, size: 28)
+        HStack(spacing: 10) {
+            FileIconView(path: node.url.path, size: 24)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(child.name)
-                        .font(.subheadline.weight(.semibold))
+                HStack(spacing: 5) {
+                    Text(node.name)
+                        .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                    if child.isHardProtected {
+                    if node.isHardProtected {
                         Image(systemName: "lock.shield.fill")
-                            .font(.caption2)
+                            .font(.system(size: 10))
                             .foregroundStyle(.blue)
                             .help("Защищено: компонент macOS или папка верхнего уровня")
+                    } else if node.isUnreadable {
+                        Text("Нет доступа")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .foregroundStyle(.orange)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    } else if node.isDataless {
+                        Text("iCloud")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .foregroundStyle(.cyan)
+                            .background(Color.cyan.opacity(0.14), in: Capsule())
                     }
-                    Spacer(minLength: 6)
-                    Text(String(format: "%.1f%%", child.percentOfParent))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if !node.isUnreadable {
+                        Text(String(format: "%.1f%%", displayPercent))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                ProgressView(value: min(100, child.percentOfParent), total: 100)
+                ProgressView(value: min(100, displayPercent), total: 100)
                     .progressViewStyle(.linear)
-                    .tint(DiskItemKind(child).color)
+                    .tint(DiskItemKind(node).color)
             }
-            SizeText(bytes: child.sizeBytes, logicalBytes: child.logicalBytes)
-                .frame(width: 125, alignment: .trailing)
-            HStack(spacing: 5) {
-                Button(action: onOpen) { Image(systemName: "arrow.right.circle") }
-                    .help("Открыть папку")
-                    .disabled(!child.isDirectory)
-                Button { revealInFinder(child.url) } label: { Image(systemName: "folder") }
-                    .help("Показать в Finder")
+            if node.isUnreadable {
+                Text("—")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.orange)
+                    .frame(width: 72, alignment: .trailing)
+            } else {
+                SizeText(bytes: node.allocatedBytes, logicalBytes: node.isNoticeablySparse ? node.logicalBytes : nil, size: 12)
+                    .frame(width: 82, alignment: .trailing)
+            }
+            HStack(spacing: 4) {
+                if node.isDirectory && !node.isUnreadable {
+                    Button(action: onOpen) { Image(systemName: "arrow.right.circle") }
+                        .help("Открыть папку")
+                }
                 Button(action: onToggleBasket) {
                     Image(systemName: isPicked ? "basket.fill" : "basket")
                         .foregroundStyle(isPicked ? .red : .primary)
                 }
                 .help(isPicked ? "Убрать из корзины сбора" : "Добавить в корзину сбора")
-                .disabled(child.isHardProtected)
+                .disabled(node.isHardProtected)
             }
-            .controlSize(.small)
+            .controlSize(.mini)
         }
-        .padding(10)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
         .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(isPicked ? Color.red.opacity(0.08) : Color.primary.opacity(0.03))
+            RoundedRectangle(cornerRadius: 9)
+                .fill(isPicked
+                      ? Color.red.opacity(0.09)
+                      : (isHovered ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03)))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isPicked ? Color.red.opacity(0.35) : Color.clear, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(isPicked ? Color.red.opacity(0.35) : (isHovered ? Color.accentColor.opacity(0.45) : Color.clear), lineWidth: 1)
         )
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if child.isDirectory { onOpen() } }
+        .onTapGesture(count: 2) { if node.isDirectory { onOpen() } }
         .contextMenu {
-            Button("Показать в Finder") { revealInFinder(child.url) }
-            Button("Скопировать путь") { copyPathToClipboard(child.url) }
-            if !child.isHardProtected {
+            Button("Показать в Finder") { revealInFinder(node.url) }
+            Button("Скопировать путь") { copyPathToClipboard(node.url) }
+            if !node.isHardProtected {
                 Divider()
                 if inTrash {
                     Button("Удалить навсегда", role: .destructive) {
-                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Корзина: \(child.name)", permanent: true)
+                        store.deleteSubpaths([(node.url, node.allocatedBytes)], summary: "Корзина: \(node.name)", permanent: true)
                     }
                 } else {
                     Button("Переместить в Корзину", role: .destructive) {
-                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Карта диска: \(child.name)")
+                        store.deleteSubpaths([(node.url, node.allocatedBytes)], summary: "Карта диска: \(node.name)")
                     }
                     Button("Открыть в Абсолютном удалильщике", role: .destructive) {
-                        store.addAbsoluteURLs([child.url])
+                        store.addAbsoluteURLs([node.url])
                         store.selectedDestination = .absoluteDeleter
                     }
                 }

@@ -19,7 +19,6 @@ struct HiddenAndSteamView: View {
     @State private var filter: InternalDataFilter = .all
     @State private var searchText: String = ""
     @State private var didAutoExpand: Bool = false
-    @State private var didRefreshMissingGames: Bool = false
 
     private var filteredGroups: [AppInternalAuditGroup] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -71,9 +70,6 @@ struct HiddenAndSteamView: View {
         }
         .onAppear {
             if !store.isLoadingSavedScan && store.appInternalAudits.isEmpty && store.hiddenHeavyItems.isEmpty && store.localGames.isEmpty && store.steamAudit.steamRootURL == nil {
-                store.refreshHiddenAndSteam()
-            } else if !store.isLoadingSavedScan && !didRefreshMissingGames && store.localGames.isEmpty && store.loadedFromCache {
-                didRefreshMissingGames = true
                 store.refreshHiddenAndSteam()
             }
             applyAutoExpandIfNeeded()
@@ -180,40 +176,49 @@ struct HiddenAndSteamView: View {
 
     private var summarySafeCleanCard: some View {
         CardSurface {
-            HStack(spacing: 16) {
-                internalKPI(
-                    icon: "checkmark.circle.fill",
-                    color: .green,
-                    title: "Безопасно удалить",
-                    value: RUFormat.bytes(store.totalSafeInternalBytes),
-                    subtitle: "\(store.safeInternalCount) кэшей / моделей / логов"
-                )
-                Divider().frame(height: 44)
-                internalKPI(
-                    icon: "eye.fill",
-                    color: .orange,
-                    title: "На проверку",
-                    value: RUFormat.bytes(store.totalReviewInternalBytes),
-                    subtitle: "IndexedDB, игры, Wine, прочее"
-                )
-                Divider().frame(height: 44)
-                internalKPI(
-                    icon: "lock.shield.fill",
-                    color: .blue,
-                    title: "Нужно приложениям",
-                    value: RUFormat.bytes(store.totalEssentialInternalBytes),
-                    subtitle: "Защищено — не удаляем"
-                )
-                Spacer()
-                Button {
-                    showConfirmCleanAllSafe = true
-                } label: {
-                    Label("Безопасно очистить всё (\(RUFormat.bytes(store.totalSafeInternalBytes)))", systemImage: "sparkles")
+            VStack(alignment: .leading, spacing: 12) {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 180), alignment: .leading)],
+                    spacing: 12
+                ) {
+                    internalKPI(
+                        icon: "checkmark.circle.fill",
+                        color: .green,
+                        title: "Безопасно удалить",
+                        value: RUFormat.bytes(store.totalSafeInternalBytes),
+                        subtitle: "\(store.safeInternalCount) кэшей / моделей / логов"
+                    )
+                    internalKPI(
+                        icon: "eye.fill",
+                        color: .orange,
+                        title: "На проверку",
+                        value: RUFormat.bytes(store.totalReviewInternalBytes),
+                        subtitle: "IndexedDB, игры, Wine, прочее"
+                    )
+                    internalKPI(
+                        icon: "lock.shield.fill",
+                        color: .blue,
+                        title: "Нужно приложениям",
+                        value: RUFormat.bytes(store.totalEssentialInternalBytes),
+                        subtitle: "Защищено — не удаляем"
+                    )
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
-                .controlSize(.large)
-                .disabled(store.totalSafeInternalBytes <= 0)
+
+                HStack {
+                    Text("Очищаются только безопасные кэши и офлайн-модели — переписки, пароли и настройки не затрагиваются.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 10)
+                    Button {
+                        showConfirmCleanAllSafe = true
+                    } label: {
+                        Label("Безопасно очистить (\(RUFormat.bytes(store.totalSafeInternalBytes)))", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.regular)
+                    .disabled(store.totalSafeInternalBytes <= 0)
+                }
             }
         }
     }

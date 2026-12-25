@@ -299,6 +299,57 @@ func copyToClipboard(_ text: String) {
     NSPasteboard.general.setString(text, forType: .string)
 }
 
+/// Reusable "Почему это безопасно?" Trust Preview banner before deletion.
+struct TrustPreviewStrip: View {
+    let provenCount: Int
+    let heuristicCount: Int
+    let hasUserProjects: Bool
+    let reversible: Bool
+    let totalBytes: Int64
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: hasUserProjects ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                    .foregroundStyle(hasUserProjects ? .orange : .green)
+                Text("Почему это безопасно?")
+                    .font(.caption.weight(.bold))
+                Spacer()
+                Text(reversible ? "Обратимо (Корзина · ⌘Z)" : "Необратимо (минуя Корзину)")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .foregroundStyle(reversible ? .green : .red)
+                    .background((reversible ? Color.green : Color.red).opacity(0.14), in: Capsule())
+            }
+            FlowLayout(spacing: 8) {
+                if provenCount > 0 {
+                    trustPill(icon: "checkmark.seal.fill", color: .green, text: "Доказано связью: \(provenCount)")
+                }
+                if heuristicCount > 0 {
+                    trustPill(icon: "questionmark.circle.fill", color: .orange, text: "По имени (проверить): \(heuristicCount)")
+                }
+                if hasUserProjects {
+                    trustPill(icon: "exclamationmark.triangle.fill", color: .red, text: "Есть проекты / медиатеки")
+                }
+                trustPill(icon: "internaldrive", color: .blue, text: "Оценка: ~\(RUFormat.bytes(totalBytes))")
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder((hasUserProjects ? Color.orange : Color.green).opacity(0.25), lineWidth: 0.8)
+        )
+    }
+
+    private func trustPill(icon: String, color: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 10)).foregroundStyle(color)
+            Text(text).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
@@ -307,18 +358,24 @@ struct FlowLayout: Layout {
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var lineHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
 
         for sub in subviews {
             let size = sub.sizeThatFits(.unspecified)
-            if currentX + size.width > maxWidth && currentX > 0 {
-                currentX = 0
+            let needed = currentX > 0 ? currentX + spacing + size.width : size.width
+            if needed > maxWidth && currentX > 0 {
+                maxLineWidth = max(maxLineWidth, currentX)
+                currentX = size.width
                 currentY += lineHeight + spacing
-                lineHeight = 0
+                lineHeight = size.height
+            } else {
+                currentX = needed
+                lineHeight = max(lineHeight, size.height)
             }
-            currentX += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
         }
-        return CGSize(width: maxWidth.isFinite ? maxWidth : currentX, height: currentY + lineHeight)
+        maxLineWidth = max(maxLineWidth, currentX)
+        let finalWidth = maxWidth.isFinite ? min(maxWidth, maxLineWidth) : maxLineWidth
+        return CGSize(width: finalWidth, height: currentY + lineHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -328,14 +385,19 @@ struct FlowLayout: Layout {
 
         for sub in subviews {
             let size = sub.sizeThatFits(.unspecified)
-            if currentX + size.width > bounds.maxX && currentX > bounds.minX {
+            let nextX = currentX > bounds.minX ? currentX + spacing : currentX
+            if nextX + size.width > bounds.maxX && currentX > bounds.minX {
                 currentX = bounds.minX
                 currentY += lineHeight + spacing
                 lineHeight = 0
+                sub.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+                currentX += size.width
+                lineHeight = size.height
+            } else {
+                sub.place(at: CGPoint(x: nextX, y: currentY), proposal: ProposedViewSize(size))
+                currentX = nextX + size.width
+                lineHeight = max(lineHeight, size.height)
             }
-            sub.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
-            currentX += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
         }
     }
 }

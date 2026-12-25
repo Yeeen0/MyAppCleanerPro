@@ -306,7 +306,17 @@ struct AppDetailSheet: View {
                 }
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
-            .frame(minHeight: 280, maxHeight: 440)
+            .frame(minHeight: 260, maxHeight: 400)
+
+            if !app.isHardProtected && !selectedFiles.isEmpty {
+                TrustPreviewStrip(
+                    provenCount: selectedFiles.filter { !$0.provenance.isHeuristic }.count,
+                    heuristicCount: selectedFiles.filter { $0.provenance.isHeuristic }.count,
+                    hasUserProjects: !selectedProjectFiles.isEmpty,
+                    reversible: true,
+                    totalBytes: selectedBytes
+                )
+            }
 
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
