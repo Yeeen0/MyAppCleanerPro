@@ -18,6 +18,17 @@ struct DiskExplorerView: View {
     @State private var showBasketConfirm: Bool = false
 
     private let home = FileManager.default.homeDirectoryForCurrentUser
+    private var trashPrefix: String {
+        home.appendingPathComponent(".Trash").standardizedFileURL.path + "/"
+    }
+
+    private func isInsideTrash(_ url: URL) -> Bool {
+        url.standardizedFileURL.path.hasPrefix(trashPrefix)
+    }
+
+    private var basketContainsTrashItems: Bool {
+        store.basket.contains { isInsideTrash($0.url) }
+    }
 
     private var displayedChildren: [FolderChildItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -27,8 +38,10 @@ struct DiskExplorerView: View {
 
     var body: some View {
         let visible = displayedChildren
-        return VStack(spacing: 0) {
-            header
+        let totalBytes = visible.reduce(Int64(0)) { $0 + $1.sizeBytes }
+
+        VStack(spacing: 0) {
+            header(count: visible.count, totalBytes: totalBytes)
             Divider()
             if isLoading {
                 loadingState
@@ -36,7 +49,7 @@ struct DiskExplorerView: View {
                 emptyState
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
                         TreemapPanel(
                             items: visible,
                             isInBasket: { store.isInBasket($0.url) },
@@ -52,6 +65,7 @@ struct DiskExplorerView: View {
                                     DiskRow(
                                         child: child,
                                         isPicked: store.isInBasket(child.url),
+                                        inTrash: isInsideTrash(child.url),
                                         store: store,
                                         onOpen: { load(child.url) },
                                         onToggleBasket: { handleToggleBasket(child) }
@@ -87,45 +101,73 @@ struct DiskExplorerView: View {
                 load(currentURL, pushHistory: false, forceRefresh: true, quietly: true)
             }
         }
-        .alert("Переместить собранное в Корзину?", isPresented: $showBasketConfirm) {
+        .alert(
+            basketContainsTrashItems ? "Удалить собранное навсегда?" : "Переместить собранное в Корзину?",
+            isPresented: $showBasketConfirm
+        ) {
             Button("Отмена", role: .cancel) {}
-            Button("В Корзину (\(RUFormat.bytes(store.basketBytes)))", role: .destructive) { store.trashBasket() }
+            if basketContainsTrashItems {
+                Button("Удалить навсегда (\(RUFormat.bytes(store.basketBytes)))", role: .destructive) {
+                    store.deleteSubpaths(
+                        store.basket.map { ($0.url, $0.sizeBytes) },
+                        summary: "Корзина сбора: удаление навсегда",
+                        permanent: true
+                    )
+                }
+            } else {
+                Button("В Корзину (\(RUFormat.bytes(store.basketBytes)))", role: .destructive) {
+                    store.trashBasket()
+                }
+            }
         } message: {
-            Text("\(RUFormat.items(store.basket.count)) общим объёмом \(RUFormat.bytes(store.basketBytes)). Отменить можно через ⌘Z.")
+            Text(
+                basketContainsTrashItems
+                    ? "\(RUFormat.items(store.basket.count)) общим объёмом \(RUFormat.bytes(store.basketBytes)). В списке есть файлы из ~/.Trash — они будут удалены безвозвратно."
+                    : "\(RUFormat.items(store.basket.count)) общим объёмом \(RUFormat.bytes(store.basketBytes)). Отменить можно через ⌘Z."
+            )
         }
     }
 
     // MARK: - Header
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ScreenHeader(
-                title: "Карта диска",
-                subtitle: "Площадь плитки показывает место на диске. Клик открывает папку, ⌘-клик кладёт её в корзину сбора."
-            ) {
-                HStack {
-                    Toggle("Скрытые файлы", isOn: $includeHidden)
+    private func header(count: Int, totalBytes: Int64) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Карта диска")
+                        .font(.system(size: 24, weight: .bold))
+                    Text("Папка: \(RUFormat.bytes(totalBytes)) · \(RUFormat.items(count)) · Клик по папке открывает, по файлу или ⌘-клик — в корзину сбора")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 10) {
+                    Toggle("Скрытые", isOn: $includeHidden)
                         .toggleStyle(.checkbox)
+                        .controlSize(.small)
                         .onChange(of: includeHidden) { _, _ in load(currentURL, pushHistory: false) }
                     Button("Выбрать папку...") { pickFolder() }
+                        .controlSize(.small)
                 }
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    quickChip("Дом (~)", home)
-                    if FileManager.default.fileExists(atPath: home.appendingPathComponent("Games").path) {
-                        quickChip("Игры", home.appendingPathComponent("Games"))
-                    }
-                    quickChip("~/Library", home.appendingPathComponent("Library"))
-                    quickChip("Application Support", home.appendingPathComponent("Library/Application Support"))
-                    quickChip("Загрузки", home.appendingPathComponent("Downloads"))
-                    quickChip("Программы", URL(fileURLWithPath: "/Applications"))
-                    quickChip("Весь диск", URL(fileURLWithPath: "/"))
+
+            FlowLayout(spacing: 6) {
+                quickChip("Дом (~)", home)
+                if FileManager.default.fileExists(atPath: home.appendingPathComponent("Games").path) {
+                    quickChip("Игры", home.appendingPathComponent("Games"))
                 }
+                quickChip("~/Library", home.appendingPathComponent("Library"))
+                quickChip("Application Support", home.appendingPathComponent("Library/Application Support"))
+                quickChip("Загрузки", home.appendingPathComponent("Downloads"))
+                quickChip("Программы", URL(fileURLWithPath: "/Applications"))
+                quickChip("Корзина", home.appendingPathComponent(".Trash"))
+                quickChip("Весь диск", URL(fileURLWithPath: "/"))
             }
-            .fixedSize(horizontal: false, vertical: true)
+
             HStack(spacing: 10) {
                 breadcrumbBar
+                Spacer(minLength: 8)
                 HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass").font(.caption2).foregroundStyle(.secondary)
                     TextField("Фильтр в папке...", text: $searchText)
@@ -140,20 +182,47 @@ struct DiskExplorerView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .frame(width: 180)
+                .frame(width: 190)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
             }
         }
-        .padding(18)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
     }
 
     private var breadcrumbs: [URL] {
         DiskPathBreadcrumbs.urls(for: currentURL)
     }
 
-    private var breadcrumbBar: some View {
+    private enum CrumbToken: Identifiable {
+        case url(URL, isLast: Bool)
+        case ellipsis
+
+        var id: String {
+            switch self {
+            case .url(let u, _): return u.path
+            case .ellipsis: return "ellipsis"
+            }
+        }
+    }
+
+    private var crumbTokens: [CrumbToken] {
         let parts = breadcrumbs
+        guard parts.count > 5 else {
+            return parts.enumerated().map { .url($0.element, isLast: $0.offset == parts.count - 1) }
+        }
+        var tokens: [CrumbToken] = [
+            .url(parts[0], isLast: false),
+            .url(parts[1], isLast: false),
+            .ellipsis
+        ]
+        for (idx, u) in parts.suffix(3).enumerated() {
+            tokens.append(.url(u, isLast: idx == 2))
+        }
+        return tokens
+    }
+
+    private var breadcrumbBar: some View {
         let isAtRoot = currentURL.standardizedFileURL.path == "/"
         return HStack(spacing: 8) {
             HStack(spacing: 4) {
@@ -190,20 +259,25 @@ struct DiskExplorerView: View {
                 .help("Пересчитать размеры в текущей папке")
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(Array(parts.enumerated()), id: \.offset) { index, url in
-                        if index > 0 {
-                            Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.tertiary)
-                        }
+            HStack(spacing: 4) {
+                ForEach(Array(crumbTokens.enumerated()), id: \.element.id) { index, token in
+                    if index > 0 {
+                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.tertiary)
+                    }
+                    switch token {
+                    case .ellipsis:
+                        Text("…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    case .url(let url, let isLast):
                         Button(url.path == "/" ? "Mac" : url.lastPathComponent) { load(url) }
                             .buttonStyle(.plain)
-                            .font(.caption.weight(index == parts.count - 1 ? .bold : .regular))
-                            .foregroundStyle(index == parts.count - 1 ? .primary : .secondary)
+                            .font(.caption.weight(isLast ? .bold : .regular))
+                            .foregroundStyle(isLast ? .primary : .secondary)
+                            .lineLimit(1)
                     }
                 }
             }
-            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -252,7 +326,8 @@ struct DiskExplorerView: View {
     // MARK: - Basket
 
     private var basketBar: some View {
-        VStack(spacing: 0) {
+        let permanent = basketContainsTrashItems
+        return VStack(spacing: 0) {
             Divider()
             HStack(spacing: 12) {
                 Image(systemName: "basket.fill").foregroundStyle(.red)
@@ -277,7 +352,7 @@ struct DiskExplorerView: View {
                 Button(role: .destructive) {
                     showBasketConfirm = true
                 } label: {
-                    Label("В Корзину", systemImage: "trash.fill")
+                    Label(permanent ? "Удалить навсегда" : "В Корзину", systemImage: permanent ? "flame.fill" : "trash.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -366,7 +441,7 @@ private struct TreemapPanel: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             if items.contains(where: { $0.sizeBytes > 0 }) {
                 TreemapView(
                     items: items,
@@ -382,37 +457,44 @@ private struct TreemapPanel: View {
     }
 
     private var infoLine: some View {
-        HStack(spacing: 14) {
+        Group {
             if let hovered {
-                Text(hovered.url.path)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                Text("\(RUFormat.bytes(hovered.sizeBytes)) · \(String(format: "%.1f%%", hovered.percentOfParent))")
-                    .monospacedDigit()
+                HStack(spacing: 12) {
+                    Text(hovered.url.path)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Text(hoveredHint(hovered))
+                        .foregroundStyle(.tertiary)
+                    Text("\(RUFormat.bytes(hovered.sizeBytes)) · \(String(format: "%.1f%%", hovered.percentOfParent))")
+                        .fontWeight(.semibold)
+                        .monospacedDigit()
+                }
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(presentKinds, id: \.self) { kind in
-                            HStack(spacing: 4) {
-                                Circle().fill(kind.color).frame(width: 8, height: 8)
-                                Text(kind.title)
-                            }
+                FlowLayout(spacing: 12) {
+                    ForEach(presentKinds, id: \.self) { kind in
+                        HStack(spacing: 4) {
+                            Circle().fill(kind.color).frame(width: 8, height: 8)
+                            Text(kind.title)
                         }
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
-        .frame(height: 16)
+    }
+
+    private func hoveredHint(_ item: FolderChildItem) -> String {
+        if item.isHardProtected { return "Защищено" }
+        return item.isDirectory ? "Клик — открыть · ⌘-клик — в сбор" : "Клик — в сбор"
     }
 }
 
 private struct DiskRow: View {
     let child: FolderChildItem
     let isPicked: Bool
+    let inTrash: Bool
     var store: ScannerStore
     let onOpen: () -> Void
     let onToggleBasket: () -> Void
@@ -431,13 +513,17 @@ private struct DiskRow: View {
                             .foregroundStyle(.blue)
                             .help("Защищено: компонент macOS или папка верхнего уровня")
                     }
+                    Spacer(minLength: 6)
+                    Text(String(format: "%.1f%%", child.percentOfParent))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
                 ProgressView(value: min(100, child.percentOfParent), total: 100)
                     .progressViewStyle(.linear)
                     .tint(DiskItemKind(child).color)
             }
             SizeText(bytes: child.sizeBytes, logicalBytes: child.logicalBytes)
-                .frame(width: 130, alignment: .trailing)
+                .frame(width: 125, alignment: .trailing)
             HStack(spacing: 5) {
                 Button(action: onOpen) { Image(systemName: "arrow.right.circle") }
                     .help("Открыть папку")
@@ -454,7 +540,14 @@ private struct DiskRow: View {
             .controlSize(.small)
         }
         .padding(10)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(isPicked ? Color.red.opacity(0.08) : Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isPicked ? Color.red.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { if child.isDirectory { onOpen() } }
         .contextMenu {
@@ -462,12 +555,18 @@ private struct DiskRow: View {
             Button("Скопировать путь") { copyPathToClipboard(child.url) }
             if !child.isHardProtected {
                 Divider()
-                Button("Переместить в Корзину", role: .destructive) {
-                    store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Карта диска: \(child.name)")
-                }
-                Button("Открыть в Абсолютном удалильщике", role: .destructive) {
-                    store.addAbsoluteURLs([child.url])
-                    store.selectedDestination = .absoluteDeleter
+                if inTrash {
+                    Button("Удалить навсегда", role: .destructive) {
+                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Корзина: \(child.name)", permanent: true)
+                    }
+                } else {
+                    Button("Переместить в Корзину", role: .destructive) {
+                        store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Карта диска: \(child.name)")
+                    }
+                    Button("Открыть в Абсолютном удалильщике", role: .destructive) {
+                        store.addAbsoluteURLs([child.url])
+                        store.selectedDestination = .absoluteDeleter
+                    }
                 }
             }
         }

@@ -13,19 +13,15 @@ struct MainView: View {
     // Progress, toasts and the sidebar are separate views on purpose: each redraws alone, while the open
     // screen stays untouched.
     var body: some View {
-        ZStack(alignment: .bottom) {
-            NavigationSplitView {
-                SidebarView(store: store, battery: battery, memory: memory)
-                    .navigationSplitViewColumnWidth(min: 235, ideal: 265, max: 310)
-            } detail: {
-                detailContent
-            }
-            .toolbar { MainToolbar(store: store) }
-
-            StatusOverlay(store: store)
-
-            if isWindowDropTarget { dropHint }
+        NavigationSplitView {
+            SidebarView(store: store, battery: battery, memory: memory)
+                .navigationSplitViewColumnWidth(min: 235, ideal: 265, max: 310)
+        } detail: {
+            detailContent
         }
+        .toolbar { MainToolbar(store: store) }
+        .overlay(alignment: .bottom) { StatusOverlay(store: store) }
+        .overlay { if isWindowDropTarget { dropHint } }
         .onDrop(of: [.fileURL], isTargeted: $isWindowDropTarget) { providers in
             FileDrop.load(providers) { store.inspectDroppedURLs([$0]) }
         }

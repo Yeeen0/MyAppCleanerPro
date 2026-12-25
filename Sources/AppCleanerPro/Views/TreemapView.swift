@@ -114,10 +114,11 @@ struct TreemapView: View {
     }
 
     private func layout(in size: CGSize) -> [Tile] {
+        let positiveItems = items.filter { $0.sizeBytes > 0 }
         let bounds = TreemapLayout.Rect(x: 0, y: 0, width: size.width, height: size.height)
-        let rects = TreemapLayout.squarify(items.map { Double($0.sizeBytes) }, in: bounds)
-        return zip(items, rects).compactMap { item, rect in
-            guard rect.width >= 3, rect.height >= 3 else { return nil }
+        let rects = TreemapLayout.squarify(positiveItems.map { Double($0.sizeBytes) }, in: bounds)
+        return zip(positiveItems, rects).compactMap { item, rect in
+            guard rect.width >= 6, rect.height >= 6 else { return nil }
             return Tile(item: item, area: rect, isHovered: item.id == hovered?.id, isPicked: isInBasket(item))
         }
     }
@@ -128,23 +129,56 @@ struct TreemapView: View {
 
     private func draw(_ tile: Tile, in context: inout GraphicsContext) {
         let frame = tile.frame
-        let shape = Path(roundedRect: frame, cornerRadius: min(5, min(frame.width, frame.height) / 2))
+        let radius = min(7, min(frame.width, frame.height) / 2)
+        let shape = Path(roundedRect: frame, cornerRadius: radius)
         let color = DiskItemKind(tile.item).color
-        context.fill(shape, with: .color(color.opacity(tile.isHovered ? 0.95 : 0.72)))
+        context.fill(shape, with: .color(color.opacity(tile.isHovered ? 0.96 : 0.78)))
+        context.stroke(shape, with: .color(Color.white.opacity(0.18)), lineWidth: 1)
+
         if tile.isPicked {
             context.stroke(shape, with: .color(.red), lineWidth: 3)
+            if frame.width >= 20, frame.height >= 20 {
+                let dot = Path(ellipseIn: CGRect(x: frame.maxX - 13, y: frame.minY + 5, width: 8, height: 8))
+                context.fill(dot, with: .color(.red))
+                context.stroke(dot, with: .color(.white), lineWidth: 1.5)
+            }
         } else if tile.isHovered {
-            context.stroke(shape, with: .color(.white.opacity(0.9)), lineWidth: 2)
+            context.stroke(shape, with: .color(.white.opacity(0.92)), lineWidth: 2)
         }
 
-        guard frame.width >= 58, frame.height >= 22 else { return }
+        if tile.item.isHardProtected && !tile.isPicked && frame.width >= 60 && frame.height >= 30 {
+            let lockIcon = Image(systemName: "lock.fill")
+            context.draw(
+                context.resolve(Text(lockIcon).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.75))),
+                at: CGPoint(x: frame.maxX - 7, y: frame.minY + 6),
+                anchor: .topTrailing
+            )
+        }
+
+        guard frame.width >= 56, frame.height >= 22 else { return }
+        let trailingReserve: CGFloat = (tile.item.isHardProtected || tile.isPicked) ? 18 : 6
         var inner = context
-        inner.clip(to: Path(frame.insetBy(dx: 6, dy: 4)))
-        let title = Text(tile.item.name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+        inner.clip(to: Path(CGRect(
+            x: frame.minX + 6,
+            y: frame.minY + 4,
+            width: max(0, frame.width - 6 - trailingReserve),
+            height: max(0, frame.height - 8)
+        )))
+        let title = Text(tile.item.name)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
         inner.draw(title, at: CGPoint(x: frame.minX + 7, y: frame.minY + 5), anchor: .topLeading)
         if frame.height >= 36 {
-            let size = Text(RUFormat.bytes(tile.item.sizeBytes)).font(.system(size: 10)).foregroundStyle(.white.opacity(0.85))
+            let size = Text(RUFormat.bytes(tile.item.sizeBytes))
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.9))
             inner.draw(size, at: CGPoint(x: frame.minX + 7, y: frame.minY + 19), anchor: .topLeading)
+        }
+        if frame.width >= 72, frame.height >= 52 {
+            let pct = Text(String(format: "%.1f%%", tile.item.percentOfParent))
+                .font(.system(size: 9).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.72))
+            inner.draw(pct, at: CGPoint(x: frame.minX + 7, y: frame.minY + 32), anchor: .topLeading)
         }
     }
 }

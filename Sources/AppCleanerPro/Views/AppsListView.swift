@@ -126,15 +126,12 @@ struct AppsListView: View {
                     .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                     .frame(maxWidth: 320)
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            categoryPill(nil, title: "Все")
-                            ForEach(SafetyCategory.allCases) { cat in
-                                categoryPill(cat, title: cat.shortTitle)
-                            }
+                    FlowLayout(spacing: 6) {
+                        categoryPill(nil, title: "Все")
+                        ForEach(SafetyCategory.allCases) { cat in
+                            categoryPill(cat, title: cat.shortTitle)
                         }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack(spacing: 6) {

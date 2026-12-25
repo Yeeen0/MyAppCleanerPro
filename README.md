@@ -12,9 +12,9 @@
 
 Готовые сборки доступны на странице [**Releases (последняя версия)**](https://github.com/Yeeen0/MyAppCleanerPro/releases/latest):
 
-- **Рекомендуется:** [`AppCleaner-Pro-v3.1.1-arm64.dmg`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.1/AppCleaner-Pro-v3.1.1-arm64.dmg) — откройте образ и перетащите **AppCleaner Pro** в папку **Applications**.
-- **Альтернатива:** [`AppCleaner-Pro-v3.1.1-arm64.zip`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.1/AppCleaner-Pro-v3.1.1-arm64.zip) — распакуйте и переместите в `/Applications`.
-- Контрольные суммы: [`SHA256SUMS.txt`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.1/SHA256SUMS.txt).
+- **Рекомендуется:** [`AppCleaner-Pro-v3.1.2-arm64.dmg`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.2/AppCleaner-Pro-v3.1.2-arm64.dmg) — откройте образ и перетащите **AppCleaner Pro** в папку **Applications**.
+- **Альтернатива:** [`AppCleaner-Pro-v3.1.2-arm64.zip`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.2/AppCleaner-Pro-v3.1.2-arm64.zip) — распакуйте и переместите в `/Applications`.
+- Контрольные суммы: [`SHA256SUMS.txt`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.2/SHA256SUMS.txt).
 
 ### Первый запуск (Gatekeeper)
 
