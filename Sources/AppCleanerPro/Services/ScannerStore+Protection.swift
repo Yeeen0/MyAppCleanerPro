@@ -14,6 +14,17 @@ extension ScannerStore {
         smartDeleteActive = watcher.isRunning
     }
 
+    func configureWorkspaceWatcher() {
+        let watcher = WorkspaceChangeWatcher { [weak self] changes in
+            Task { @MainActor in
+                self?.refreshForWorkspaceChanges(changes)
+            }
+        }
+        workspaceWatcher = watcher
+        if settings.smartWatchEnabled { watcher.start() }
+        smartWatchActive = watcher.isRunning
+    }
+
     private func presentTrashedApp(_ app: InstalledAppItem?, activate: Bool = false) {
         guard let app else {
             showToast("В Корзине нет приложений с оставшимися хвостами")
@@ -36,6 +47,15 @@ extension ScannerStore {
                 watcher.stop()
             }
             smartDeleteActive = watcher.isRunning
+        }
+
+        if let watcher = workspaceWatcher {
+            if next.smartWatchEnabled {
+                watcher.start()
+            } else {
+                watcher.stop()
+            }
+            smartWatchActive = watcher.isRunning
         }
 
         reevaluateAllAppsProtection()

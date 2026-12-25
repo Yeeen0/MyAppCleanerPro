@@ -1,12 +1,15 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import ServiceManagement
 import SharedCore
 
 struct SettingsView: View {
     @Bindable var store: ScannerStore
     @State private var finderExtEnabled: Bool = false
     @State private var isEnablingExtension: Bool = false
+    @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
+    @State private var loginNeedsApproval: Bool = (SMAppService.mainApp.status == .requiresApproval)
 
     var body: some View {
         ScrollView {
@@ -20,13 +23,100 @@ struct SettingsView: View {
                 }
 
                 finderToolbarCard
+                loginAndWatcherCard
                 smartDeleteCard
                 protectionCard
                 userProtectedListCard
             }
             .padding(20)
         }
-        .onAppear { refreshFinderExtStatus() }
+        .onAppear {
+            refreshFinderExtStatus()
+            refreshLoginItemStatus()
+        }
+    }
+
+    private var loginAndWatcherCard: some View {
+        CardSurface {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: "bolt.badge.clock.fill")
+                        .font(.title)
+                        .foregroundStyle(store.smartWatchActive ? .green : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Автозапуск и умное обновление")
+                                .font(.headline)
+                            Text(store.smartWatchActive ? "АКТИВЕН" : "ВЫКЛЮЧЕН")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .foregroundStyle(store.smartWatchActive ? .green : .secondary)
+                                .background((store.smartWatchActive ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
+                        }
+                        Text("Событийное наблюдение почти не тратит батарею и CPU — вместо постоянного скана 24/7.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                Toggle("Запускать AppCleaner Pro при входе в macOS (Login Item)", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { setLaunchAtLogin($0) }
+                ))
+
+                if loginNeedsApproval {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("Требуется подтверждение в Системных настройках («Объекты входа»).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Открыть объекты входа") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Toggle("Следить за появлением новых программ и игр (FSEvents)", isOn: Binding(
+                    get: { store.settings.smartWatchEnabled },
+                    set: { val in store.updateSettings { $0.smartWatchEnabled = val } }
+                ))
+
+                Toggle("Тихое авто-обновление скана, если кэшу > 12 ч (не в режиме энергосбережения)", isOn: Binding(
+                    get: { store.settings.autoRescanWhenStale },
+                    set: { val in store.updateSettings { $0.autoRescanWhenStale = val } }
+                ))
+            }
+        }
+    }
+
+    private func refreshLoginItemStatus() {
+        let status = SMAppService.mainApp.status
+        launchAtLogin = (status == .enabled)
+        loginNeedsApproval = (status == .requiresApproval)
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            refreshLoginItemStatus()
+            if loginNeedsApproval {
+                store.showToast("Подтвердите автозапуск в Системных настройках → Объекты входа")
+            } else {
+                store.showToast(enabled ? "Автозапуск при входе включён" : "Автозапуск при входе выключен")
+            }
+        } catch {
+            refreshLoginItemStatus()
+            store.showToast("Не удалось изменить автозапуск: \(error.localizedDescription)")
+        }
     }
 
     private var finderToolbarCard: some View {

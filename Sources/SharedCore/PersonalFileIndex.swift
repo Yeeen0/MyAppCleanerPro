@@ -13,8 +13,32 @@ public struct PersonalFile: Sendable, Equatable {
     public let isDataless: Bool
     /// The file belongs to a source checkout, where identical files are normal and must stay in place.
     public let isInsideProject: Bool
+    /// True for whole macOS bundles/libraries (e.g. `.fcpbundle`, `.photoslibrary`) measured without descending inside.
+    public let isPackage: Bool
 
     public var url: URL { URL(fileURLWithPath: path) }
+
+    public init(
+        path: String,
+        logicalBytes: Int64,
+        allocatedBytes: Int64,
+        modified: TimeInterval,
+        device: Int64,
+        inode: UInt64,
+        isDataless: Bool,
+        isInsideProject: Bool,
+        isPackage: Bool = false
+    ) {
+        self.path = path
+        self.logicalBytes = logicalBytes
+        self.allocatedBytes = allocatedBytes
+        self.modified = modified
+        self.device = device
+        self.inode = inode
+        self.isDataless = isDataless
+        self.isInsideProject = isInsideProject
+        self.isPackage = isPackage
+    }
 }
 
 /// Walks Downloads, Desktop, Documents and Movies once and feeds both the "large files" and the
@@ -31,6 +55,12 @@ public enum PersonalFileIndex {
         "fcpbundle", "fcpproject", "band", "logicx", "rtfd", "pages", "numbers", "key", "sparsebundle",
         "xcodeproj", "xcworkspace", "xcarchive", "playground", "docset", "utm", "pvm", "vmwarevm", "vbox",
         "lrdata", "lrlibrary", "cocatalog", "scptd", "download"
+    ]
+
+    static let measurableLibraryPackages: Set<String> = [
+        "fcpbundle", "imovielibrary", "photoslibrary", "photolibrary", "aplibrary",
+        "musiclibrary", "tvlibrary", "logicx", "band", "utm", "pvm", "vmwarevm",
+        "vbox", "sparsebundle", "lrlibrary", "lrdata", "cocatalog"
     ]
 
     static let dependencyFolders: Set<String> = [
@@ -76,11 +106,26 @@ public enum PersonalFileIndex {
             if info == FTS_D {
                 guard level > 0 else { continue }
                 let ext = (name as NSString).pathExtension.lowercased()
-                if isHidden
-                    || packageExtensions.contains(ext)
-                    || dependencyFolders.contains(name.lowercased())
-                    || (flags & DirectoryMeasurer.datalessFlag) != 0 {
+                let isPkg = packageExtensions.contains(ext)
+                let isDataless = (flags & DirectoryMeasurer.datalessFlag) != 0
+                if isHidden || isPkg || dependencyFolders.contains(name.lowercased()) || isDataless {
                     fts_set(tree, entry, FTS_SKIP)
+                    if isPkg && !isHidden && !isDataless && measurableLibraryPackages.contains(ext) {
+                        let measure = DirectoryMeasurer.measure(path: path, isCancelled: isCancelled)
+                        if measure.allocatedBytes >= 100_000_000 {
+                            found.append(PersonalFile(
+                                path: path,
+                                logicalBytes: measure.logicalBytes,
+                                allocatedBytes: measure.allocatedBytes,
+                                modified: TimeInterval(st.pointee.st_mtimespec.tv_sec),
+                                device: Int64(st.pointee.st_dev),
+                                inode: UInt64(st.pointee.st_ino),
+                                isDataless: false,
+                                isInsideProject: false,
+                                isPackage: true
+                            ))
+                        }
+                    }
                 } else if projectLevel == nil, MetadataHelper.entryExists(atPath: path + "/.git") {
                     projectLevel = level
                 }

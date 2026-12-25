@@ -8,6 +8,7 @@ struct DashboardView: View {
     var battery: BatteryService
     var memory: MemoryService
     @State private var showEmptyTrashConfirm: Bool = false
+    @State private var showTrashInspector: Bool = false
 
     private var chartCategories: [(category: SafetyCategory, bytes: Int64)] {
         [SafetyCategory.mustDelete, .recommended, .review]
@@ -61,6 +62,9 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $store.showSafeCleanupConfirm) {
             SafeCleanupConfirmSheet(store: store)
+        }
+        .sheet(isPresented: $showTrashInspector) {
+            TrashInspectorSheet(store: store)
         }
         .alert("Очистить Корзину навсегда?", isPresented: $showEmptyTrashConfirm) {
             Button("Отмена", role: .cancel) {}
@@ -502,6 +506,10 @@ struct DashboardView: View {
                     }
                     Spacer()
                     if store.trashBytes > 0 {
+                        Button("Состав") {
+                            showTrashInspector = true
+                        }
+                        .controlSize(.small)
                         Button("Очистить") {
                             showEmptyTrashConfirm = true
                         }
@@ -617,6 +625,151 @@ struct SafeCleanupConfirmSheet: View {
 }
 
 /// Separate from the dashboard, so ten progress updates a second redraw only this card and not the charts.
+private struct TrashInspectorSheet: View {
+    var store: ScannerStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var items: [FolderChildItem] = []
+    @State private var isLoading: Bool = true
+    @State private var pendingDeleteItem: FolderChildItem?
+    @State private var showEmptyAllConfirm: Bool = false
+
+    private let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "trash.fill").foregroundStyle(.red).font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Состав Корзины (~/.Trash)")
+                        .font(.title3.weight(.bold))
+                    Text("\(RUFormat.items(items.count)) · \(RUFormat.bytes(store.trashBytes))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { loadTrash() } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(isLoading)
+                .help("Обновить список Корзины")
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+
+            if isLoading {
+                LoadingRow(text: "Подсчёт размеров файлов в Корзине...")
+                    .frame(maxWidth: .infinity, minHeight: 240)
+            } else if items.isEmpty {
+                EmptyNote(icon: "checkmark.circle", text: "Корзина пуста или macOS запрещает её чтение.")
+                    .frame(maxWidth: .infinity, minHeight: 240)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(items) { item in
+                            HStack(spacing: 10) {
+                                FileIconView(path: item.url.path, size: 28)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    ProgressView(value: min(100, item.percentOfParent), total: 100)
+                                        .progressViewStyle(.linear)
+                                        .tint(.red.opacity(0.75))
+                                }
+                                SizeText(bytes: item.sizeBytes, logicalBytes: item.logicalBytes)
+                                    .frame(width: 110, alignment: .trailing)
+                                Button { revealInFinder(item.url) } label: {
+                                    Image(systemName: "folder")
+                                }
+                                .controlSize(.small)
+                                .help("Показать в Finder")
+                                Button(role: .destructive) {
+                                    pendingDeleteItem = item
+                                } label: {
+                                    Image(systemName: "flame.fill")
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                                .tint(.red)
+                                .help("Удалить навсегда")
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .frame(minHeight: 260, maxHeight: 420)
+            }
+
+            Divider()
+
+            HStack {
+                Button("Закрыть") { dismiss() }
+                Spacer()
+                Button(role: .destructive) {
+                    showEmptyAllConfirm = true
+                } label: {
+                    Label("Очистить всю Корзину (\(RUFormat.bytes(store.trashBytes)))", systemImage: "trash.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(items.isEmpty || store.isDeleting)
+            }
+        }
+        .padding(20)
+        .frame(width: 660)
+        .onAppear { loadTrash() }
+        .onChange(of: store.isDeleting) { _, deleting in
+            if !deleting { loadTrash() }
+        }
+        .alert("Удалить объект из Корзины навсегда?", isPresented: Binding(
+            get: { pendingDeleteItem != nil },
+            set: { if !$0 { pendingDeleteItem = nil } }
+        )) {
+            Button("Отмена", role: .cancel) { pendingDeleteItem = nil }
+            if let item = pendingDeleteItem {
+                Button("Удалить навсегда (\(RUFormat.bytes(item.sizeBytes)))", role: .destructive) {
+                    store.deleteSubpaths([(item.url, item.sizeBytes)], summary: "Корзина: \(item.name)", permanent: true)
+                    pendingDeleteItem = nil
+                }
+            }
+        } message: {
+            if let item = pendingDeleteItem {
+                Text("«\(item.name)» будет удалён безвозвратно. Остальные файлы в Корзине останутся нетронутыми.")
+            }
+        }
+        .alert("Очистить всю Корзину навсегда?", isPresented: $showEmptyAllConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Очистить (\(RUFormat.bytes(store.trashBytes)))", role: .destructive) {
+                store.emptyTrash()
+                dismiss()
+            }
+        } message: {
+            Text("Все файлы в Корзине macOS (\(RUFormat.bytes(store.trashBytes))) будут удалены безвозвратно.")
+        }
+    }
+
+    private func loadTrash() {
+        isLoading = true
+        let target = trashURL
+        Task.detached(priority: .userInitiated) {
+            DirectorySizeCache.shared.beginSession()
+            defer { DirectorySizeCache.shared.endSession() }
+            let scanned = HiddenDataScanner.scanDirectoryChildren(at: target, includeHidden: true, maxChildren: 80)
+            await MainActor.run {
+                items = scanned
+                isLoading = false
+            }
+        }
+    }
+}
+
 private struct ScanProgressCard: View {
     var store: ScannerStore
 

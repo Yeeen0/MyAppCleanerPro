@@ -27,6 +27,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var unusedAppDaysThreshold: Int
     public var duplicateKeepRule: DuplicateKeepRule
     public var userProtectedPaths: [String]
+    public var smartWatchEnabled: Bool
+    public var autoRescanWhenStale: Bool
 
     public init(
         smartDeleteEnabled: Bool = true,
@@ -36,7 +38,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         playSounds: Bool = true,
         unusedAppDaysThreshold: Int = 90,
         duplicateKeepRule: DuplicateKeepRule = .oldest,
-        userProtectedPaths: [String] = []
+        userProtectedPaths: [String] = [],
+        smartWatchEnabled: Bool = true,
+        autoRescanWhenStale: Bool = true
     ) {
         self.smartDeleteEnabled = smartDeleteEnabled
         self.protectRunningApps = protectRunningApps
@@ -46,6 +50,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.unusedAppDaysThreshold = unusedAppDaysThreshold
         self.duplicateKeepRule = duplicateKeepRule
         self.userProtectedPaths = userProtectedPaths
+        self.smartWatchEnabled = smartWatchEnabled
+        self.autoRescanWhenStale = autoRescanWhenStale
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +64,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.unusedAppDaysThreshold = try c.decodeIfPresent(Int.self, forKey: .unusedAppDaysThreshold) ?? 90
         self.duplicateKeepRule = (try? c.decodeIfPresent(DuplicateKeepRule.self, forKey: .duplicateKeepRule)) ?? .oldest
         self.userProtectedPaths = try c.decodeIfPresent([String].self, forKey: .userProtectedPaths) ?? []
+        self.smartWatchEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartWatchEnabled) ?? true
+        self.autoRescanWhenStale = try c.decodeIfPresent(Bool.self, forKey: .autoRescanWhenStale) ?? true
     }
 
     public static let `default` = AppSettings()

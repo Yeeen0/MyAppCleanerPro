@@ -12,9 +12,9 @@
 
 Готовые сборки доступны на странице [**Releases (последняя версия)**](https://github.com/Yeeen0/MyAppCleanerPro/releases/latest):
 
-- **Рекомендуется:** [`AppCleaner-Pro-v3.0.0-arm64.dmg`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.0.0/AppCleaner-Pro-v3.0.0-arm64.dmg) — откройте образ и перетащите **AppCleaner Pro** в папку **Applications**.
-- **Альтернатива:** [`AppCleaner-Pro-v3.0.0-arm64.zip`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.0.0/AppCleaner-Pro-v3.0.0-arm64.zip) — распакуйте и переместите в `/Applications`.
-- Контрольные суммы: [`SHA256SUMS.txt`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.0.0/SHA256SUMS.txt).
+- **Рекомендуется:** [`AppCleaner-Pro-v3.1.0-arm64.dmg`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.0/AppCleaner-Pro-v3.1.0-arm64.dmg) — откройте образ и перетащите **AppCleaner Pro** в папку **Applications**.
+- **Альтернатива:** [`AppCleaner-Pro-v3.1.0-arm64.zip`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.0/AppCleaner-Pro-v3.1.0-arm64.zip) — распакуйте и переместите в `/Applications`.
+- Контрольные суммы: [`SHA256SUMS.txt`](https://github.com/Yeeen0/MyAppCleanerPro/releases/download/v3.1.0/SHA256SUMS.txt).
 
 ### Первый запуск (Gatekeeper)
 
@@ -43,6 +43,7 @@ git clone https://github.com/Yeeen0/MyAppCleanerPro.git && cd MyAppCleanerPro &&
 ### 1. Умный удалитель приложений и SmartDelete
 - Поиск связанных файлов по 30+ путям (`Application Support`, `Caches`, `Containers`, `Group Containers`, `Preferences`, `Saved Application State`, `Logs`, `LaunchAgents`, `LaunchDaemons`, `PrivilegedHelperTools`, `receipts`, плагины и виджеты).
 - **SmartDelete Watcher** (`FSEventStream` на `~/.Trash`) — автоматически предлагает удалить хвосты приложения, перенесённого в Корзину.
+- **Событийное наблюдение (`FSEvents`) и Login Item** — лёгкое отслеживание новых программ, игр и установщиков без постоянного сканирования 24/7, автозапуск через `SMAppService` и тихое обновление устаревшего кэша (не в режиме энергосбережения).
 - **Отмена удаления (`⌘Z`)** — восстановление последних батчей из Корзины; элементы возвращаются и в списки приложения.
 - **Обновления программ** — проверка каналов Sparkle по кнопке, метка Homebrew Cask, объём лишнего кода для Intel.
 - **Абсолютный удалильщик** — принудительное удаление с авто-эскалацией прав (`macguard-smc force-delete`) и живым прогрессом, строгой защитой SIP/OS-компонентов и TCC-совместимым локальным удалением контейнеров (`shredLocally`).
@@ -54,11 +55,14 @@ git clone https://github.com/Yeeen0/MyAppCleanerPro.git && cd MyAppCleanerPro &&
   - **Безопасно удалить** — кэши приложений, `Service Worker/CacheStorage`, GPU/шейдерные кэши, архивы расширений (`CachedExtensionVSIXs`), кэши контейнеров (`Data/Library/Caches`), логи, отчёты о сбоях и локальные ИИ-модели браузера (`OptGuideOnDeviceModel`).
   - **Проверить** — крупные данные отдельных сайтов (`IndexedDB` с расшифровкой домена), `WebStorage`, файлы Minecraft/TLauncher и Wineskin с поддержкой раскрытия подпапок (`▾`).
   - **Нужно приложению** (защищено, без кнопки удаления) — `Extensions`, `History`, `Local Storage`, `User` (VS Code), `Outlook`, `SolutionPackages`, `saves`.
-- Отдельный парсер **Steam** (VDF/ACF) — определяет игры, установленные с других аккаунтов, и позволяет удалять отдельные игры без удаления самого клиента Steam.
+- Отдельный парсер **Steam** (VDF/ACF) — определяет игры, установленные с других аккаунтов и осиротевшие папки без манифеста, и позволяет удалять отдельные игры без удаления самого клиента Steam.
+- **Универсальный поиск игр** (`~/Games`, `~/Documents/Games`, нестандартные папки в `~/`, CrossOver / Whisky / Wineskin / Minecraft / PrismLauncher / Epic Games / Battle.net и отдельные игровые `.app`).
+- **Кэши мессенджеров** — безопасная очистка медиа-кэша Telegram (`postbox/media`, `media_cache`), аудит медиа WhatsApp и кэшей Discord.
 
 ### 3. Глубокая очистка, карта диска и память
-- Разделы: **Установщики** (`.dmg` / `.pkg` / `.zip`), **Остатки**, **Кэши и Dev**, **Гиганты диска (> 100 МБ)**, **Дубликаты (3-этапный SHA-256)**, **Автозапуск**, **Плагины и виджеты**. Файлы, которые есть только в iCloud, не читаются и не скачиваются; последняя копия дубликата защищена.
-- **Карта диска** (treemap) с переходом внутрь папок и **корзиной сбора**: ⌘-клик собирает файлы с разных уровней и удаляет их одним действием.
+- Разделы: **Установщики** (`.dmg` / `.pkg` / `.zip`), **Остатки**, **Кэши и Dev** (включая `Render Files` / `Transcoded Media` внутри `.fcpbundle`), **Гиганты диска (> 100 МБ, включая библиотеки `.fcpbundle` / `.photoslibrary` / VM)**, **Дубликаты (3-этапный SHA-256)**, **Автозапуск**, **Плагины и виджеты**. Файлы, которые есть только в iCloud, не читаются и не скачиваются; последняя копия дубликата защищена.
+- **Разбор Корзины (`~/.Trash`)** — просмотр самых тяжёлых объектов внутри Корзины и точечное удаление.
+- **Карта диска** (treemap) с кэшированной мгновенной навигацией, фильтром, кнопкой «Отмена», защитой от бесконечного цикла на `/` и **корзиной сбора**: ⌘-клик собирает файлы с разных уровней и удаляет их одним действием.
 - Реально занятое место отдельно от видимого размера для разреженных файлов (`Docker.raw`, образы виртуальных машин); клоны APFS и жёсткие ссылки не завышают итог.
 - **Dev и ИИ-модели** — Xcode, Docker, пакетные менеджеры и каждая модель Ollama, LM Studio, Hugging Face, Whisper, ComfyUI отдельной строкой.
 - **Снимки и iCloud** — локальные снимки Time Machine и выгрузка скачанных файлов iCloud без удаления из облака.

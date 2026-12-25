@@ -7,7 +7,7 @@ extension HiddenDataScanner {
         "ebwebview", "service worker", "indexeddb", "google", "microsoft",
         "msteams", "mozilla", "profiles", "chrome", "brave-browser", "arc",
         "microsoft edge", "yandex", "vivaldi", "opera", "containers",
-        "documents", "steamapps"
+        "documents", "steamapps", "postbox", "tdata", "user_data", "message"
     ]
 
     public static func parseIndexedDBDomain(folderName: String) -> String {
@@ -52,6 +52,31 @@ extension HiddenDataScanner {
                 "Данные сайта \(domain)",
                 "IndexedDB",
                 "Локальная база и медиа-файлы сайта \(domain) внутри \(appName). Удаление сбросит только офлайн-данные этого сайта."
+            )
+        }
+
+        // Messenger media caches (Telegram, WhatsApp)
+        let lowApp = appName.lowercased()
+        if lowApp.contains("telegram") {
+            if (low == "media" && parentLow == "postbox")
+                || low == "media_cache"
+                || (low == "cache" && parentLow == "user_data") {
+                guard sizeBytes >= 20_000_000 else { return nil }
+                return (
+                    .safeToDelete,
+                    "Медиа-кэш Telegram",
+                    "Кэш мессенджера",
+                    "Кэшированные фото, видео и файлы Telegram — переписки останутся, медиа подгрузятся из облака заново."
+                )
+            }
+        }
+        if lowApp.contains("whatsapp") && low == "media" && parentLow == "message" {
+            guard sizeBytes >= 50_000_000 else { return nil }
+            return (
+                .reviewHeavy,
+                "Медиафайлы WhatsApp",
+                "Медиа мессенджера",
+                "Локально сохранённые фото и видео WhatsApp — проверьте перед удалением."
             )
         }
 

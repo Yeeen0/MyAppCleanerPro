@@ -45,7 +45,8 @@ let package = Package(
                 .linkedFramework("Charts"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreServices"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("ServiceManagement")
             ]
         ),
         .testTarget(

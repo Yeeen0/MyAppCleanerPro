@@ -19,6 +19,7 @@ public final class ScannerStore {
 
     public var undoStack: [UndoEntry] = []
     public var smartDeleteActive: Bool = false
+    public var smartWatchActive: Bool = false
     public var smartDeleteApp: InstalledAppItem?
     public var absoluteQueue: [AbsoluteTargetItem] = []
     public var absoluteRejectedNotice: String?
@@ -62,6 +63,7 @@ public final class ScannerStore {
     @ObservationIgnored var scanFlag: CancelFlag?
     @ObservationIgnored var deleteFlag: CancelFlag?
     @ObservationIgnored var smartDeleteWatcher: SmartDeleteWatcher?
+    @ObservationIgnored var workspaceWatcher: WorkspaceChangeWatcher?
     /// Changes with every new scan, so results that belong to an older one are not put back by undo.
     @ObservationIgnored var scanGeneration = 0
     /// Set by the app: battery commands from `appcleanerpro://battery` links.
@@ -84,6 +86,7 @@ public final class ScannerStore {
 
     public init() {
         configureSmartDeleteWatcher()
+        configureWorkspaceWatcher()
         loadSavedScan()
     }
 

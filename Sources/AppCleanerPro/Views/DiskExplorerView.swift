@@ -9,6 +9,8 @@ struct DiskExplorerView: View {
     @State private var children: [FolderChildItem] = []
     @State private var isLoading: Bool = false
     @State private var includeHidden: Bool = true
+    @State private var searchText: String = ""
+    @State private var hasCacheSession: Bool = false
     @State private var backStack: [URL] = []
     @State private var folderCache: [String: [FolderChildItem]] = [:]
     /// Identifies the newest request: a slow answer for a folder the user has already left is ignored.
@@ -17,8 +19,15 @@ struct DiskExplorerView: View {
 
     private let home = FileManager.default.homeDirectoryForCurrentUser
 
+    private var displayedChildren: [FolderChildItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return children }
+        return children.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let visible = displayedChildren
+        return VStack(spacing: 0) {
             header
             Divider()
             if isLoading {
@@ -29,20 +38,25 @@ struct DiskExplorerView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         TreemapPanel(
-                            items: children,
+                            items: visible,
                             isInBasket: { store.isInBasket($0.url) },
                             onOpen: { load($0.url) },
                             onToggleBasket: { handleToggleBasket($0) }
                         )
-                        LazyVStack(spacing: 6) {
-                            ForEach(children) { child in
-                                DiskRow(
-                                    child: child,
-                                    isPicked: store.isInBasket(child.url),
-                                    store: store,
-                                    onOpen: { load(child.url) },
-                                    onToggleBasket: { handleToggleBasket(child) }
-                                )
+                        if visible.isEmpty {
+                            EmptyNote(icon: "magnifyingglass", text: "По фильтру «\(searchText)» в этой папке ничего не найдено.")
+                                .padding(.vertical, 12)
+                        } else {
+                            LazyVStack(spacing: 6) {
+                                ForEach(visible) { child in
+                                    DiskRow(
+                                        child: child,
+                                        isPicked: store.isInBasket(child.url),
+                                        store: store,
+                                        onOpen: { load(child.url) },
+                                        onToggleBasket: { handleToggleBasket(child) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -51,10 +65,20 @@ struct DiskExplorerView: View {
             }
             if !store.basket.isEmpty { basketBar }
         }
-        .onAppear { if children.isEmpty && !isLoading { load(currentURL, pushHistory: false) } }
+        .onAppear {
+            if !hasCacheSession {
+                DirectorySizeCache.shared.beginSession()
+                hasCacheSession = true
+            }
+            if children.isEmpty && !isLoading { load(currentURL, pushHistory: false) }
+        }
         .onDisappear {
             activeLoad?.cancel()
             isLoading = false
+            if hasCacheSession {
+                DirectorySizeCache.shared.endSession()
+                hasCacheSession = false
+            }
         }
         .onChange(of: store.isDeleting) { _, isDeleting in
             // Refresh after a deletion, so the map shows what is really on the disk.
@@ -99,7 +123,25 @@ struct DiskExplorerView: View {
                     quickChip("Весь диск", URL(fileURLWithPath: "/"))
                 }
             }
-            breadcrumbBar
+            HStack(spacing: 10) {
+                breadcrumbBar
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass").font(.caption2).foregroundStyle(.secondary)
+                    TextField("Фильтр в папке...", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .frame(width: 180)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+            }
         }
         .padding(18)
     }
@@ -267,6 +309,9 @@ struct DiskExplorerView: View {
             backStack.append(stdCurrent)
             if backStack.count > 40 { backStack.removeFirst() }
         }
+        if stdCurrent.path != stdTarget.path {
+            searchText = ""
+        }
 
         currentURL = stdTarget
         let showHidden = includeHidden
@@ -282,8 +327,6 @@ struct DiskExplorerView: View {
         activeLoad = flag
         if !quietly { isLoading = true }
         Task.detached(priority: .userInitiated) {
-            DirectorySizeCache.shared.beginSession()
-            defer { DirectorySizeCache.shared.endSession() }
             let items = HiddenDataScanner.scanDirectoryChildren(
                 at: stdTarget, includeHidden: showHidden, maxChildren: 120, isCancelled: { flag.isCancelled }
             )
@@ -417,6 +460,10 @@ private struct DiskRow: View {
                 Divider()
                 Button("Переместить в Корзину", role: .destructive) {
                     store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Карта диска: \(child.name)")
+                }
+                Button("Открыть в Абсолютном удалильщике", role: .destructive) {
+                    store.addAbsoluteURLs([child.url])
+                    store.selectedDestination = .absoluteDeleter
                 }
             }
         }

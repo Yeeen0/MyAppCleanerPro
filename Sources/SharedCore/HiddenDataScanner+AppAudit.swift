@@ -6,7 +6,7 @@ extension HiddenDataScanner {
         let parentLow = parentName.lowercased()
         if wrapperDirNames.contains(low) { return true }
         if parentLow == "partitions" || parentLow == "profiles" { return true }
-        if low.hasPrefix("profile ") || low.hasPrefix("wv2profile_") || low == "guest profile" { return true }
+        if low.hasPrefix("profile ") || low.hasPrefix("wv2profile_") || low.hasPrefix("account-") || low == "guest profile" { return true }
         return false
     }
 
@@ -150,8 +150,23 @@ extension HiddenDataScanner {
             "wineskin": ("Wineskin", "wineskin"),
             "com.apple.podcasts": ("Подкасты Apple", "podcasts"),
             "243lu875e5.groups.com.apple.podcasts": ("Подкасты Apple", "podcasts"),
-            "com.apple.ibooksx": ("Книги Apple", "books")
+            "com.apple.ibooksx": ("Книги Apple", "books"),
+            "ru.keepcoder.telegram": ("Telegram", "telegram"),
+            "6n38vws5bx.ru.keepcoder.telegram": ("Telegram", "telegram"),
+            "telegram desktop": ("Telegram Desktop", "telegram"),
+            "net.whatsapp.whatsapp": ("WhatsApp", "whatsapp"),
+            "group.net.whatsapp.whatsapp.shared": ("WhatsApp", "whatsapp"),
+            "discord": ("Discord", "discord")
         ]
+
+        if low.hasSuffix(".ru.keepcoder.telegram") {
+            let bundle = installedApps.first { $0.name.lowercased().contains("telegram") || $0.bundleID.lowercased().contains("telegram") }?.url.path
+            return ("Telegram", bundle)
+        }
+        if low.hasSuffix(".whatsapp.shared") {
+            let bundle = installedApps.first { $0.name.lowercased().contains("whatsapp") || $0.bundleID.lowercased().contains("whatsapp") }?.url.path
+            return ("WhatsApp", bundle)
+        }
 
         if let mapped = explicitMap[fullKey] ?? explicitMap[low] {
             let bundle = installedApps.first {

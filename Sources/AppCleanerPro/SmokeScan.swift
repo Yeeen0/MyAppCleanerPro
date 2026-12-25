@@ -26,6 +26,7 @@ enum SmokeScan {
         let categories: [String: Total]
         let sections: [String: Total]
         let steamGames: Int
+        let localGames: Int
         let hiddenHeavyItems: Int
         let internalAuditGroups: Int
         let unsafeSystemApps: [String]
@@ -48,6 +49,7 @@ enum SmokeScan {
         let apps = measured("AppScanner") { AppScanner().scanAllApps() }
         let clutter = measured("DeepDiskScanner") { DeepDiskScanner().scanAll(installedApps: apps) }
         let steam = measured("Steam") { HiddenDataScanner.scanSteam() }
+        let localGames = measured("LocalGames") { HiddenDataScanner.scanLocalGames(installedApps: apps) }
         let audits = measured("AppInternalData") { HiddenDataScanner.scanAllAppsInternalData(installedApps: apps) }
         let heavy = measured("HiddenHeavyItems") { HiddenDataScanner.scanHiddenHeavyItems() }
         let elapsed = Date().timeIntervalSince(started)
@@ -70,6 +72,7 @@ enum SmokeScan {
                     ($0.rawValue, .init(items: summary.sectionCounts[$0] ?? 0, bytes: summary.sectionBytes[$0] ?? 0))
                 }),
                 steamGames: steam.games.count,
+                localGames: localGames.count,
                 hiddenHeavyItems: heavy.count,
                 internalAuditGroups: audits.count,
                 unsafeSystemApps: unsafe.map(\.url.path)
@@ -104,12 +107,16 @@ enum SmokeScan {
             guard let app = apps.first(where: { $0.name.lowercased().contains(target.lowercased()) }) else { continue }
             print("  - \(app.name): cat=\(app.category.rawValue) hardProtected=\(app.isHardProtected) protected=\(app.isProtected) files=\(app.relatedFiles.count) size=\(RUFormat.bytes(app.totalBytes))")
         }
-        printHidden(steam: steam, audits: audits, heavy: heavy)
+        printHidden(steam: steam, localGames: localGames, audits: audits, heavy: heavy)
         printHardware()
         return 0
     }
 
-    private static func printHidden(steam: SteamAuditResult, audits: [AppInternalAuditGroup], heavy: [HiddenDataItem]) {
+    private static func printHidden(steam: SteamAuditResult, localGames: [LocalGameItem], audits: [AppInternalAuditGroup], heavy: [HiddenDataItem]) {
+        print("Local games: \(localGames.count) | total=\(RUFormat.bytes(localGames.reduce(0) { $0 + $1.sizeBytes }))")
+        for g in localGames.prefix(15) {
+            print("  - \(g.name) [\(g.source)]: \(RUFormat.bytes(g.sizeBytes))")
+        }
         print("Steam audit: accounts=\(steam.accounts.count) games=\(steam.games.count) total=\(RUFormat.bytes(steam.totalGamesBytes)) otherAccount=\(RUFormat.bytes(steam.otherAccountGamesBytes))")
         for game in steam.games {
             print("  - \(game.name) (\(game.appID)): \(RUFormat.bytes(game.sizeBytes)) otherAccount=\(game.isFromOtherAccount) lastPlayedDays=\(game.daysSincePlayed.map(String.init) ?? "?")")

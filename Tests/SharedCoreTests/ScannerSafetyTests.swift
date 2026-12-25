@@ -324,6 +324,44 @@ struct ScannerSafetyTests {
         #expect(!VerdictEngine.isHardCriticalPath("/Volumes/Backup/old.dmg"))
     }
 
+    @Test("Large .fcpbundle is reported as one library package and its Render Files cache is detected")
+    func fcpLibraryAndRenderCacheDetection() throws {
+        let box = try Sandbox()
+        let moviesDir = box.url.appendingPathComponent("Movies")
+        let renderFile = moviesDir.appendingPathComponent("Demo.fcpbundle/Event1/Render Files/High Quality Media/frame.bin")
+        let originalFile = moviesDir.appendingPathComponent("Demo.fcpbundle/Event1/Original Media/clip.mov")
+        try FileManager.default.createDirectory(at: renderFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: originalFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let chunk = Data(repeating: 0x42, count: 1_048_576)
+        FileManager.default.createFile(atPath: renderFile.path, contents: nil)
+        let fh1 = try FileHandle(forWritingTo: renderFile)
+        for _ in 0..<52 { try fh1.write(contentsOf: chunk) }
+        try fh1.close()
+
+        FileManager.default.createFile(atPath: originalFile.path, contents: nil)
+        let fh2 = try FileHandle(forWritingTo: originalFile)
+        for _ in 0..<52 { try fh2.write(contentsOf: chunk) }
+        try fh2.close()
+
+        let personal = PersonalFileIndex.scan(roots: [moviesDir.path])
+        #expect(personal.count == 1)
+        let pkg = try #require(personal.first)
+        #expect(pkg.isPackage)
+        #expect(pkg.url.lastPathComponent == "Demo.fcpbundle")
+
+        let large = DeepDiskScanner().scanLargeFiles(in: personal, installedApps: [])
+        #expect(large.count == 1)
+        let item = try #require(large.first)
+        #expect(item.tags.contains { $0.text == "Приложение удалено (Final Cut Pro)" })
+
+        let renderCaches = DeepDiskScanner().scanFinalCutRenderCaches(moviesDirectory: moviesDir.path)
+        #expect(renderCaches.count == 1)
+        #expect(renderCaches[0].title == "Demo.fcpbundle → Render Files")
+        #expect(renderCaches[0].category == .recommended)
+        #expect(!renderCaches[0].isSelected)
+    }
+
     // MARK: Deletion pipeline
 
     @Test("A dangling symlink is really removed, and so are odd file names")

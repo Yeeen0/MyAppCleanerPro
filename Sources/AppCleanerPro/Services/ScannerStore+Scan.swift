@@ -39,6 +39,13 @@ extension ScannerStore {
         hasCompletedScan = true
         loadedFromCache = true
         refreshTotals()
+
+        // Quietly refresh once on launch if saved scan is stale (> 12h) and Low Power Mode is off.
+        if settings.autoRescanWhenStale,
+           !ProcessInfo.processInfo.isLowPowerModeEnabled,
+           Date().timeIntervalSince(snapshot.savedAt) >= 12 * 3600 {
+            startFullScan()
+        }
     }
 
     private func finishLoading(missing: Set<String>, trash: Int64) {
@@ -266,6 +273,73 @@ extension ScannerStore {
             let size = Self.measureTrash()
             await self?.setTrashSize(size)
         }
+    }
+
+    /// Targeted low-cost refresh triggered by `WorkspaceChangeWatcher` (FSEvents).
+    func refreshForWorkspaceChanges(_ changes: WorkspaceChangeWatcher.ChangeSet) {
+        guard settings.smartWatchEnabled, !isScanning, !isDeleting else { return }
+        let currentSettings = settings
+        let previousPaths = Set(apps.map { $0.url.standardizedFileURL.path })
+        let currentApps = apps
+
+        Task.detached(priority: .utility) { [weak self] in
+            DirectorySizeCache.shared.beginSession()
+            defer { DirectorySizeCache.shared.endSession() }
+
+            var updatedApps: [InstalledAppItem]?
+            var updatedGames: [LocalGameItem]?
+            var updatedInstallers: [ClutterItem]?
+
+            if changes.appsChanged {
+                let foundApps = AppScanner().scanAllApps(settings: currentSettings)
+                updatedApps = foundApps
+                updatedGames = HiddenDataScanner.scanLocalGames(installedApps: foundApps)
+            } else if changes.gamesChanged {
+                updatedGames = HiddenDataScanner.scanLocalGames(installedApps: currentApps)
+            }
+
+            if changes.downloadsChanged {
+                let baseApps = updatedApps ?? currentApps
+                updatedInstallers = DeepDiskScanner().scanInstallers(installedApps: baseApps)
+            }
+
+            await self?.applyWorkspaceRefresh(
+                apps: updatedApps,
+                games: updatedGames,
+                installers: updatedInstallers,
+                previousAppPaths: previousPaths
+            )
+        }
+    }
+
+    private func applyWorkspaceRefresh(
+        apps newApps: [InstalledAppItem]?,
+        games newGames: [LocalGameItem]?,
+        installers newInstallers: [ClutterItem]?,
+        previousAppPaths: Set<String>
+    ) {
+        guard !isScanning else { return }
+        if let newApps {
+            apps = newApps
+            let added = newApps.first { !$0.isSystemApp && !previousAppPaths.contains($0.url.standardizedFileURL.path) }
+            if let added, !previousAppPaths.isEmpty {
+                showToast("Обнаружено новое приложение: \(added.name)")
+            }
+        }
+        if let newGames {
+            localGames = newGames
+        }
+        if let newInstallers {
+            let kept = clutter.filter { $0.section != .installers }
+            clutter = (kept + newInstallers).sorted { lhs, rhs in
+                if lhs.category.sortRank != rhs.category.sortRank {
+                    return lhs.category.sortRank < rhs.category.sortRank
+                }
+                return lhs.sizeBytes > rhs.sizeBytes
+            }
+        }
+        refreshTotals()
+        persistCurrentScanSnapshot()
     }
 
     private func setTrashSize(_ size: Int64) { trashBytes = size }

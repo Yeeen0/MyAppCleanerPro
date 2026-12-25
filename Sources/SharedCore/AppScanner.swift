@@ -326,6 +326,12 @@ public final class AppScanner: @unchecked Sendable {
             // Detect single-app wrapper folders like /Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app
             let siblings = findWrapperFolderSiblings(appURL: url, appName: name)
             related.append(contentsOf: siblings)
+
+            // Link creative media libraries (unselected by default so users opt in explicitly).
+            let existingPaths = Set(related.map { $0.url.standardizedFileURL.path })
+            let libraries = findCreativeLibraryFiles(appName: name, bundleID: bundleID)
+                .filter { !existingPaths.contains($0.url.standardizedFileURL.path) }
+            related.append(contentsOf: libraries)
         }
 
         let supportBytes = related
@@ -385,6 +391,38 @@ public final class AppScanner: @unchecked Sendable {
             tags: verdict.tags,
             relatedFiles: related
         )
+    }
+
+    private func findCreativeLibraryFiles(appName: String, bundleID: String) -> [RelatedFileItem] {
+        let lowBundle = bundleID.lowercased()
+        let lowName = appName.lowercased()
+        var candidates: [URL] = []
+
+        if lowBundle.contains("com.apple.finalcut") || lowName.contains("final cut pro") {
+            let moviesURL = URL(fileURLWithPath: "\(Self.home)/Movies")
+            if let items = try? fm.contentsOfDirectory(at: moviesURL, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
+                candidates.append(contentsOf: items.filter { $0.pathExtension.lowercased() == "fcpbundle" })
+            }
+            candidates.append(moviesURL.appendingPathComponent("Final Cut Backups.localized"))
+        } else if lowBundle.contains("com.apple.imovieapp") || lowName == "imovie" {
+            let moviesURL = URL(fileURLWithPath: "\(Self.home)/Movies")
+            if let items = try? fm.contentsOfDirectory(at: moviesURL, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
+                candidates.append(contentsOf: items.filter { $0.pathExtension.lowercased() == "imovielibrary" })
+            }
+        } else if lowBundle.contains("com.apple.logic10") || lowName.contains("logic pro") {
+            candidates.append(URL(fileURLWithPath: "\(Self.home)/Music/Logic"))
+        } else if lowBundle.contains("com.apple.garageband10") || lowName.contains("garageband") {
+            candidates.append(URL(fileURLWithPath: "\(Self.home)/Music/GarageBand"))
+        }
+
+        return candidates.compactMap { url in
+            guard fm.fileExists(atPath: url.path),
+                  !MetadataHelper.isSymbolicLink(at: url),
+                  !VerdictEngine.isHardCriticalPath(url.path) else { return nil }
+            let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: url)
+            guard size > 0 else { return nil }
+            return RelatedFileItem(url: url, kind: .other, sizeBytes: size, isSelected: false, isProtected: false)
+        }
     }
 
     private func findWrapperFolderSiblings(appURL: URL, appName: String) -> [RelatedFileItem] {

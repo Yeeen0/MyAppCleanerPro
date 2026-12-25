@@ -132,6 +132,69 @@ extension DeepDiskScanner {
             tone: .danger
         )
 
+        items.append(contentsOf: scanFinalCutRenderCaches())
+
+        return items.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    /// Finds regenerable `Render Files` and `Transcoded Media` caches inside Final Cut Pro libraries (`.fcpbundle`).
+    public func scanFinalCutRenderCaches(moviesDirectory: String? = nil) -> [ClutterItem] {
+        let moviesURL = URL(fileURLWithPath: moviesDirectory ?? "\(home)/Movies")
+        guard let bundles = try? fm.contentsOfDirectory(
+            at: moviesURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        let skippedEventNames: Set<String> = ["__sync__", "__temp", "motion templates.localized"]
+        let cacheSubnames = ["Render Files", "Transcoded Media"]
+        var items: [ClutterItem] = []
+
+        for bundle in bundles where bundle.pathExtension.lowercased() == "fcpbundle" {
+            guard !MetadataHelper.isSymbolicLink(at: bundle),
+                  (try? bundle.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            guard let eventDirs = try? fm.contentsOfDirectory(
+                at: bundle,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for eventDir in eventDirs {
+                let eventName = eventDir.lastPathComponent
+                guard !eventName.hasPrefix("."),
+                      !skippedEventNames.contains(eventName.lowercased()),
+                      !MetadataHelper.isSymbolicLink(at: eventDir),
+                      (try? eventDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+
+                for subName in cacheSubnames {
+                    let target = eventDir.appendingPathComponent(subName)
+                    guard fm.fileExists(atPath: target.path),
+                          !MetadataHelper.isSymbolicLink(at: target),
+                          (try? target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                    let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: target)
+                    guard size >= 50_000_000 else { continue }
+                    let meta = MetadataHelper.readMetadata(url: target)
+                    let age = meta.ageDays ?? 0
+                    items.append(ClutterItem(
+                        title: "\(bundle.lastPathComponent) → \(subName)",
+                        subtitle: "Кэш рендера Final Cut Pro · \(abbreviatePath(eventDir.path))",
+                        url: target,
+                        section: .cachesAndDev,
+                        sizeBytes: size,
+                        ageDays: age,
+                        unusedDays: meta.unusedDays,
+                        category: .recommended,
+                        verdictReason: "Кэш рендера / прокси Final Cut Pro — безопасно пересоздаётся при открытии проекта.",
+                        tags: [
+                            SmartTag(text: "Кэш Final Cut Pro", icon: "film.stack", tone: .warning),
+                            SmartTag(text: RUFormat.ageTag(age), icon: "clock", tone: .info)
+                        ],
+                        isProtected: false,
+                        isSelected: false
+                    ))
+                }
+            }
+        }
         return items.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 }

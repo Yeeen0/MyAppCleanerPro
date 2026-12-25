@@ -651,6 +651,57 @@ struct SharedCoreTests {
         #expect(game.removalURLs.count == 1)
     }
 
+    @Test("HiddenDataScanner classifies Telegram and WhatsApp messenger media folders")
+    func messengerCacheClassification() {
+        let tg = HiddenDataScanner.classifyInternalEntry(
+            name: "media",
+            parentName: "postbox",
+            appName: "Telegram",
+            sizeBytes: 120_000_000
+        )
+        #expect(tg?.safety == .safeToDelete)
+        #expect(tg?.title == "Медиа-кэш Telegram")
+
+        let tgDesktop = HiddenDataScanner.classifyInternalEntry(
+            name: "media_cache",
+            parentName: "user_data",
+            appName: "Telegram Desktop",
+            sizeBytes: 80_000_000
+        )
+        #expect(tgDesktop?.safety == .safeToDelete)
+
+        let wa = HiddenDataScanner.classifyInternalEntry(
+            name: "Media",
+            parentName: "Message",
+            appName: "WhatsApp",
+            sizeBytes: 250_000_000
+        )
+        #expect(wa?.safety == .reviewHeavy)
+        #expect(wa?.title == "Медиафайлы WhatsApp")
+    }
+
+    @Test("AppSettings v3.1 fields round-trip and decode legacy JSON cleanly")
+    func appSettingsV31BackwardsCompatibility() throws {
+        let legacyJSON = Data("""
+        {
+            "smartDeleteEnabled": false,
+            "protectRunningApps": true,
+            "showProtectedApps": true,
+            "playSounds": false,
+            "unusedAppDaysThreshold": 60
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
+        #expect(!decodedLegacy.smartDeleteEnabled)
+        #expect(decodedLegacy.smartWatchEnabled)
+        #expect(decodedLegacy.autoRescanWhenStale)
+
+        let custom = AppSettings(smartWatchEnabled: false, autoRescanWhenStale: false)
+        let redecoded = try JSONDecoder().decode(AppSettings.self, from: try JSONEncoder().encode(custom))
+        #expect(!redecoded.smartWatchEnabled)
+        #expect(!redecoded.autoRescanWhenStale)
+    }
+
     @Test("MagSafe LED key ACLC is readable", .enabled(if: Hardware.hasMagSafeLED))
     func magsafeLEDKeyIsReadable() {
         let state = SMCController.readChargingState()

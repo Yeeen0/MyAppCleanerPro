@@ -63,7 +63,7 @@ public final class DeepDiskScanner: @unchecked Sendable {
             roots: ["Downloads", "Desktop", "Documents", "Movies"].map { "\(home)/\($0)" },
             isCancelled: isCancelled
         )
-        results.append(contentsOf: scanLargeFiles(in: personalFiles))
+        results.append(contentsOf: scanLargeFiles(in: personalFiles, installedApps: installedApps))
 
         if isCancelled?() == true { return results }
         onProgress?(ScanProgress(phase: "Поиск точных дубликатов (SHA-256)...", scannedCount: results.count, fraction: 0.8))
@@ -88,6 +88,10 @@ public final class DeepDiskScanner: @unchecked Sendable {
     }
 
     // MARK: - 1. Installers
+    public func scanInstallers(installedApps: [InstalledAppItem]) -> [ClutterItem] {
+        scanInstallers(appIndex: AppNameIndex(apps: installedApps))
+    }
+
     func scanInstallers(appIndex: AppNameIndex) -> [ClutterItem] {
         let searchDirs = ["\(home)/Downloads", "\(home)/Desktop"]
         let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip"]
@@ -209,11 +213,50 @@ public final class DeepDiskScanner: @unchecked Sendable {
                 ))
             }
         }
+        // Orphaned Final Cut Pro auto-backups when FCP itself is no longer installed.
+        let fcpBackupsURL = URL(fileURLWithPath: "\(home)/Movies/Final Cut Backups.localized")
+        if fm.fileExists(atPath: fcpBackupsURL.path),
+           !MetadataHelper.isSymbolicLink(at: fcpBackupsURL),
+           !appIndex.matchesAnyInstalledApp(entryName: "Final Cut Pro"),
+           !isBundleKnownToSystem("com.apple.FinalCut") {
+            let size = MetadataHelper.fastDirectorySizeIncludingHidden(at: fcpBackupsURL)
+            if size >= 1_000_000 {
+                let meta = MetadataHelper.readMetadata(url: fcpBackupsURL)
+                let age = meta.ageDays ?? 0
+                items.append(ClutterItem(
+                    title: "Final Cut Backups.localized",
+                    subtitle: "Автобэкапы · ~/Movies",
+                    url: fcpBackupsURL,
+                    section: .orphans,
+                    sizeBytes: size,
+                    ageDays: age,
+                    unusedDays: meta.unusedDays,
+                    category: .review,
+                    verdictReason: "Автобэкапы проектов удалённого Final Cut Pro.",
+                    tags: [
+                        SmartTag(text: "Приложение удалено (Final Cut Pro)", icon: "exclamationmark.triangle.fill", tone: .warning),
+                        SmartTag(text: RUFormat.ageTag(age), icon: "clock.fill", tone: .info)
+                    ],
+                    isProtected: false,
+                    isSelected: false
+                ))
+            }
+        }
         return items.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 
     // MARK: - 4. Large Files (> 100 MB)
-    func scanLargeFiles(in files: [PersonalFile]) -> [ClutterItem] {
+    private static let creativeLibraryOwners: [String: (name: String, bundleMatch: String)] = [
+        "fcpbundle": ("Final Cut Pro", "com.apple.finalcut"),
+        "imovielibrary": ("iMovie", "com.apple.imovieapp"),
+        "logicx": ("Logic Pro", "com.apple.logic10"),
+        "band": ("GarageBand", "com.apple.garageband10"),
+        "utm": ("UTM", "com.utmapp.utm"),
+        "pvm": ("Parallels Desktop", "com.parallels.desktop"),
+        "vmwarevm": ("VMware Fusion", "com.vmware.fusion")
+    ]
+
+    func scanLargeFiles(in files: [PersonalFile], installedApps: [InstalledAppItem] = []) -> [ClutterItem] {
         let downloads = "\(home)/Downloads/"
         let minBytes: Int64 = 100_000_000
         let installerExts: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip"]
@@ -221,8 +264,9 @@ public final class DeepDiskScanner: @unchecked Sendable {
 
         for file in files where file.allocatedBytes >= minBytes {
             let url = file.url
+            let ext = url.pathExtension.lowercased()
             let isDownloads = file.path.hasPrefix(downloads)
-            if isDownloads && installerExts.contains(url.pathExtension.lowercased()) { continue } // already listed in Installers
+            if isDownloads && installerExts.contains(ext) { continue } // already listed in Installers
 
             let meta = MetadataHelper.readMetadata(url: url)
             let age = meta.ageDays ?? 0
@@ -230,19 +274,41 @@ public final class DeepDiskScanner: @unchecked Sendable {
 
             let category: SafetyCategory
             let reason: String
-            var tags: [SmartTag] = [
-                SmartTag(text: "Крупный файл", icon: "externaldrive.fill", tone: .info)
-            ]
-            if isDownloads && unused >= 60 {
+            var tags: [SmartTag]
+            if file.isPackage {
+                category = .review
+                tags = [SmartTag(text: "Библиотека / Пакет", icon: "shippingbox.fill", tone: .info)]
+                if let owner = Self.creativeLibraryOwners[ext] {
+                    let isInstalled = installedApps.contains {
+                        $0.bundleID.lowercased().contains(owner.bundleMatch)
+                            || $0.name.lowercased().contains(owner.name.lowercased())
+                    }
+                    if !isInstalled {
+                        reason = "Библиотека удалённого приложения \(owner.name) — само приложение не установлено. Если проекты больше не нужны, её можно удалить."
+                        tags.insert(SmartTag(text: "Приложение удалено (\(owner.name))", icon: "exclamationmark.triangle.fill", tone: .warning), at: 0)
+                    } else {
+                        reason = "Крупная библиотека / пакет — удаляйте целиком только если данные внутри больше не нужны."
+                    }
+                } else {
+                    reason = "Крупная библиотека / пакет — удаляйте целиком только если данные внутри больше не нужны."
+                }
+                tags.append(SmartTag(text: RUFormat.ageTag(age), icon: "calendar", tone: .info))
+            } else if isDownloads && unused >= 60 {
                 category = .recommended
                 reason = "Крупная загрузка — не открывалась \(RUFormat.days(unused))."
-                tags.append(SmartTag(text: "Не открывался \(RUFormat.days(unused))", icon: "zzz", tone: .warning))
+                tags = [
+                    SmartTag(text: "Крупный файл", icon: "externaldrive.fill", tone: .info),
+                    SmartTag(text: "Не открывался \(RUFormat.days(unused))", icon: "zzz", tone: .warning)
+                ]
             } else {
                 category = .review
                 reason = isDownloads
                     ? "Крупный файл в «Загрузках» — проверьте перед удалением."
                     : "Личный крупный файл — не будет удалён без вашего выбора."
-                tags.append(SmartTag(text: RUFormat.ageTag(age), icon: "calendar", tone: .info))
+                tags = [
+                    SmartTag(text: "Крупный файл", icon: "externaldrive.fill", tone: .info),
+                    SmartTag(text: RUFormat.ageTag(age), icon: "calendar", tone: .info)
+                ]
             }
 
             let measure = DirectoryMeasure(allocatedBytes: file.allocatedBytes, logicalBytes: file.logicalBytes, fileCount: 1)
@@ -277,7 +343,7 @@ public final class DeepDiskScanner: @unchecked Sendable {
     ) -> [ClutterItem] {
         let movies = "\(home)/Movies/"
         let groups = DuplicateFinder.find(
-            in: files.filter { !$0.path.hasPrefix(movies) },
+            in: files.filter { !$0.isPackage && !$0.path.hasPrefix(movies) },
             keepRule: keepRule,
             isCancelled: isCancelled
         )
