@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Observation
 import IOKit.ps
 import SharedCore
@@ -9,6 +10,12 @@ public final class BatteryService {
     public private(set) var snapshot: BatterySnapshot?
     public private(set) var smcState = SMCChargingState(keys: [], chargingInhibited: false, adapterInhibited: false, supportedMethods: [])
     public private(set) var capabilityProfile: SMCCapabilityProfile = SMCController.probeCapabilityProfile()
+    public private(set) var assessment: BatteryCapabilityAssessment = BatteryCapabilityResolver.assess(
+        hasBattery: true,
+        smcState: SMCChargingState(keys: [], chargingInhibited: false, adapterInhibited: false, supportedMethods: []),
+        profile: SMCController.probeCapabilityProfile(),
+        config: .default
+    )
     public private(set) var config: BatteryLimitConfig = .default
     public private(set) var history: [BatteryHistorySample] = []
     public private(set) var fanSpeeds: [Int] = []
@@ -32,6 +39,7 @@ public final class BatteryService {
     private struct Reading: Sendable {
         let snapshot: BatterySnapshot?
         let smc: SMCChargingState
+        let profile: SMCCapabilityProfile
         let fans: [Int]
         let installed: Bool
         let status: BatteryDaemonStatus?
@@ -42,6 +50,7 @@ public final class BatteryService {
             return Reading(
                 snapshot: BatteryTelemetry.read(),
                 smc: SMCController.readChargingState(),
+                profile: SMCController.probeCapabilityProfile(),
                 fans: SMCController.readFanSpeeds(),
                 installed: FileManager.default.fileExists(atPath: AppPaths.launchDaemonPlist),
                 status: (try? Data(contentsOf: URL(fileURLWithPath: AppPaths.statusPath)))
@@ -49,6 +58,8 @@ public final class BatteryService {
             )
         }
     }
+
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
 
     public init() {
         config = Self.loadConfig()
@@ -58,6 +69,13 @@ public final class BatteryService {
         poller.start()
         self.poller = poller
         watchPowerSource()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refresh() }
+        }
     }
 
     public func beginLiveUpdates() { poller?.addViewer() }
@@ -94,8 +112,17 @@ public final class BatteryService {
             snapshot = reading.snapshot
         }
         update(\.smcState, reading.smc)
+        update(\.capabilityProfile, reading.profile)
         update(\.fanSpeeds, reading.fans)
         update(\.daemonInstalled, reading.installed)
+
+        let nextAssessment = BatteryCapabilityResolver.assess(
+            hasBattery: reading.snapshot != nil,
+            smcState: reading.smc,
+            profile: reading.profile,
+            config: config
+        )
+        update(\.assessment, nextAssessment)
 
         let status = reading.status
         let isFresh = status.map { $0.daemonRunning && Date().timeIntervalSince($0.updatedAt) < 25 } ?? false
@@ -104,9 +131,13 @@ public final class BatteryService {
         let needsProtoUpdate = status?.daemonProtocolVersion != BatteryDaemonStatus.currentProtocolVersion
         update(\.daemonNeedsUpdate, reading.installed && isFresh && needsProtoUpdate)
         update(\.daemonPID, status?.daemonPID ?? 0)
-        update(\.isHeatPaused, daemonRunning && status?.heatPauseActive == true)
+        update(\.isHeatPaused, daemonRunning && status?.heatPauseActive == true && nextAssessment.allowsSMCWrites)
 
-        if daemonRunning, let status {
+        if !nextAssessment.allowsSMCWrites {
+            update(\.ledError, nil)
+            update(\.statusMessage, nextAssessment.modeSubtitle)
+            update(\.lastError, daemonRunning ? status?.lastError : nil)
+        } else if daemonRunning, let status {
             update(\.statusMessage, status.lastAction)
             update(\.lastError, status.lastError)
             update(\.ledError, status.ledError)
@@ -234,6 +265,10 @@ public final class BatteryService {
     }
 
     public func applyLimitOnce() {
+        guard assessment.allowsSMCWrites else {
+            lastError = assessment.explanation
+            return
+        }
         guard let helper = HelperLocator.installedRootHelperPath() else {
             lastError = "Для безопасного управления SMC сначала установите фоновый сервис (root-копия helper)."
             return

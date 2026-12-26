@@ -196,6 +196,7 @@ enum SystemSettings {
     static func openFullDiskAccess() { open("com.apple.preference.security?Privacy_AllFiles") }
     static func openLoginItems() { open("com.apple.LoginItems-Settings.extension") }
     static func openExtensions() { open("com.apple.ExtensionsPreferences") }
+    static func openBattery() { open("com.apple.Battery-Settings.extension") }
 
     private static func open(_ pane: String) {
         if let url = URL(string: "x-apple.systempreferences:" + pane) { NSWorkspace.shared.open(url) }

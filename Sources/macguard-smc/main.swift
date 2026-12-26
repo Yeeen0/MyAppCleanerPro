@@ -64,8 +64,18 @@ case "history":
         BatteryHistory.load(from: AppPaths.localBatteryHistoryURL)
     ))
 case "inhibit-charging":
+    let profile = SMCController.probeCapabilityProfile()
+    guard profile.supportsSMCChargingControl else {
+        printJSON(SMCWriteReport(
+            success: false,
+            outcomes: [],
+            errorMessage: "Управление зарядкой через AppleSMC недоступно на этой прошивке (\(profile.hardwareModel), macOS \(profile.osVersion)).",
+            stateAfter: SMCController.readChargingState()
+        ))
+        exit(1)
+    }
     let report = SMCController.setChargingInhibited(true)
-    if report.success, arguments.contains("--green-led") {
+    if report.success, arguments.contains("--green-led"), profile.supportsMagSafeLED {
         let led = SMCController.setMagSafeLED(.green)
         printJSON(SMCWriteReport(
             success: report.success,
@@ -78,11 +88,29 @@ case "inhibit-charging":
     }
     exit(report.success ? 0 : 1)
 case "enable-charging", "reset":
+    let profile = SMCController.probeCapabilityProfile()
+    guard profile.supportsSMCChargingControl else {
+        let smc = SMCController.readChargingState()
+        if profile.supportsAdapterControl && smc.adapterInhibited {
+            let restore = SMCController.setAdapterInhibited(false, currentPercent: nil)
+            printJSON(restore)
+            exit(restore.success ? 0 : 1)
+        }
+        printJSON(SMCWriteReport(success: true, outcomes: [], errorMessage: nil, stateAfter: smc))
+        exit(0)
+    }
     let report = SMCController.setChargingInhibited(false)
-    _ = SMCController.setMagSafeLED(.auto)
+    if profile.supportsMagSafeLED {
+        _ = SMCController.setMagSafeLED(.auto)
+    }
     printJSON(report)
     exit(report.success ? 0 : 1)
 case "set-led":
+    let profile = SMCController.probeCapabilityProfile()
+    guard profile.supportsMagSafeLED else {
+        printJSON(SMCWriteReport(success: false, outcomes: [], errorMessage: "Управление MagSafe LED не поддерживается на этом Mac.", stateAfter: SMCController.readChargingState()))
+        exit(1)
+    }
     let mode: MagSafeLEDMode
     switch (arguments.dropFirst().first ?? "auto").lowercased() {
     case "green": mode = .green
@@ -94,6 +122,11 @@ case "set-led":
     printJSON(report)
     exit(report.success ? 0 : 1)
 case "set-adapter":
+    let profile = SMCController.probeCapabilityProfile()
+    guard profile.supportsAdapterControl else {
+        printJSON(SMCWriteReport(success: false, outcomes: [], errorMessage: "Управление адаптером через AppleSMC не поддерживается на этом Mac.", stateAfter: SMCController.readChargingState()))
+        exit(1)
+    }
     let mode = arguments.dropFirst().first ?? "on"
     let report = SMCController.setAdapterInhibited(
         mode == "off" || mode == "inhibit",
