@@ -58,12 +58,16 @@ public struct DeletionReport: Sendable {
     public fileprivate(set) var removedPaths = Set<String>()
     public fileprivate(set) var trashed: [TrashedFileRecord] = []
     public fileprivate(set) var quarantineBatchID: UUID? = nil
+    public fileprivate(set) var quarantinedCount: Int = 0
+    public fileprivate(set) var permanentlyDeletedCount: Int = 0
     public fileprivate(set) var errors: [String] = []
     public fileprivate(set) var stubCount = 0
     public fileprivate(set) var stubBytes: Int64 = 0
     public fileprivate(set) var freedBytes: Int64 = 0
-    /// Measured increase in available volume space for permanent deletions.
+    /// Measured increase in available volume space for permanent deletions (legacy field).
     public fileprivate(set) var volumeDeltaBytes: Int64? = nil
+    /// Signed per-volume available capacity observations across the operation (`P1.1`).
+    public fileprivate(set) var volumeObservations: [VolumeObservation] = []
     public fileprivate(set) var needsFDA = false
     public fileprivate(set) var wasCancelled = false
 }
@@ -78,7 +82,7 @@ public enum DeletionRunner {
         onProgress: @escaping @Sendable (PrivilegedDeleteProgress) -> Void
     ) -> DeletionReport {
         var report = DeletionReport()
-        let freeBefore: Int64 = job.permanent ? DiskOverview.readCurrentVolume().freeBytes : 0
+        let baselines = VolumeSampler.sampleBefore(urls: job.targets.map(\.url))
         let local = job.permanent
             ? CleanupService.shredLocally(items: job.targets, quitRunning: job.quitRunning, isCancelled: isCancelled)
             : CleanupService.moveToTrash(
@@ -88,6 +92,9 @@ public enum DeletionRunner {
 
         report.removedPaths = Set(local.movedURLs.map { $0.standardizedFileURL.path })
         report.trashed = local.batch?.records ?? []
+        if job.permanent {
+            report.permanentlyDeletedCount = local.movedURLs.count
+        }
         report.freedBytes = local.freedBytes
         report.stubCount = local.benignStubURLs.count
         report.stubBytes = local.benignStubBytes
@@ -103,9 +110,11 @@ public enum DeletionRunner {
             }
         }
         report.wasCancelled = isCancelled()
+        report.volumeObservations = VolumeSampler.sampleAfter(baselines: baselines)
 
         if !report.removedPaths.isEmpty {
-            let delta: Int64? = job.permanent ? max(0, DiskOverview.readCurrentVolume().freeBytes - freeBefore) : nil
+            let signedDelta = report.volumeObservations.first?.delta
+            let delta: Int64? = job.permanent ? signedDelta.map { max(0, $0) } : nil
             report.volumeDeltaBytes = delta
             CleanupService.appendHistory(CleanupHistoryEntry(
                 itemCount: report.removedPaths.count,
@@ -146,6 +155,11 @@ public enum DeletionRunner {
             if result.success {
                 report.removedPaths.insert(original.standardizedFileURL.path)
                 report.freedBytes += result.sizeBytes
+                if job.permanent {
+                    report.permanentlyDeletedCount += 1
+                } else {
+                    report.quarantinedCount += 1
+                }
             } else if let error = result.error {
                 report.errors.append("\(original.lastPathComponent): \(error)")
             }

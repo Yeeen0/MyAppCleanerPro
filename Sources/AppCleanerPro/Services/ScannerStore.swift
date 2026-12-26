@@ -18,6 +18,9 @@ public final class ScannerStore {
     public var hasFullDiskAccess: Bool = CleanupService.hasFullDiskAccess()
 
     public var undoStack: [UndoEntry] = []
+    public var receipts: [OperationReceipt] = OperationReceiptStore.load()
+    public var latestReceipt: OperationReceipt?
+    public var presentedReceipt: OperationReceipt?
     public var quarantineBatches: [QuarantineBatchRecord] = []
     public var smartDeleteActive: Bool = false
     public var smartWatchActive: Bool = false
@@ -70,6 +73,7 @@ public final class ScannerStore {
 
     @ObservationIgnored var scanFlag: CancelFlag?
     @ObservationIgnored var deleteFlag: CancelFlag?
+    @ObservationIgnored var receiptResampleTask: Task<Void, Never>?
     @ObservationIgnored var smartDeleteWatcher: SmartDeleteWatcher?
     @ObservationIgnored var workspaceWatcher: WorkspaceChangeWatcher?
     /// Changes with every new scan, so results that belong to an older one are not put back by undo.

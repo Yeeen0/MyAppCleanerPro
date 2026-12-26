@@ -44,6 +44,22 @@ struct MainView: View {
         .sheet(isPresented: $store.isPaletteOpen) {
             CommandPaletteView(store: store, battery: battery, memory: memory)
         }
+        .sheet(item: $store.presentedReceipt) { receipt in
+            VStack(alignment: .leading, spacing: 16) {
+                ReceiptCardView(
+                    receipt: receipt,
+                    canUndoThisReceipt: store.canUndoReceipt(receipt),
+                    showSoftLandingArtwork: store.receipts.first?.id == receipt.id && receipt.isFullyReversible,
+                    onUndo: { store.undoReceipt(receipt) },
+                    onRefreshMeasurement: { store.resampleReceipt(receipt) },
+                    onDismiss: { store.presentedReceipt = nil },
+                    onOpenFDA: { SystemSettings.openFullDiskAccess() }
+                )
+            }
+            .padding(20)
+            .frame(width: 600)
+            .background(CanvasBackground())
+        }
         .alert(
             store.pendingURLCommand?.confirmationTitle ?? "Подтверждение действия",
             isPresented: Binding(
@@ -199,12 +215,22 @@ private struct StatusOverlay: View {
         Group {
             if store.isDeleting {
                 DeletionCard(store: store)
+            } else if let receipt = store.latestReceipt {
+                CompactReceiptBanner(
+                    receipt: receipt,
+                    canUndoThisReceipt: store.canUndoReceipt(receipt),
+                    onInspect: { store.presentedReceipt = receipt },
+                    onUndo: { store.undoReceipt(receipt) },
+                    onDismiss: { store.latestReceipt = nil }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let toast = store.toast {
                 ToastView(toast: toast, store: store)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .padding(.bottom, 22)
+        .animation(.spring(duration: 0.30, bounce: 0.08), value: store.latestReceipt?.id)
         .animation(.easeInOut(duration: 0.2), value: store.toast)
     }
 }
@@ -298,7 +324,7 @@ private struct HistoryPopover: View {
                 }
             }
             Divider()
-            if store.history.isEmpty {
+            if store.receipts.isEmpty && store.history.isEmpty {
                 Text("Пока нет выполненных очисток.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -306,13 +332,41 @@ private struct HistoryPopover: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(store.history.prefix(20)) { entry in
+                        if !store.receipts.isEmpty {
+                            Text("Квитанции операций")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(store.receipts.prefix(12)) { receipt in
+                                Button {
+                                    store.presentedReceipt = receipt
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack {
+                                            Text(receipt.headlineTitle)
+                                                .font(.caption.weight(.semibold))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(OperationReceipt.formattedSignedDelta(receipt.primaryObservation?.delta))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(receipt.permanentlyDeleted > 0 ? .green : .secondary)
+                                        }
+                                        Text("\(RUFormat.shortDate(receipt.date)) · \(receipt.subtitleMetrics)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                                Divider()
+                            }
+                        }
+                        ForEach(store.history.prefix(10)) { entry in
                             historyRow(entry)
                             Divider()
                         }
                     }
                 }
-                .frame(maxHeight: 280)
+                .frame(maxHeight: 320)
             }
         }
         .padding(14)

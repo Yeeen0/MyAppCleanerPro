@@ -73,6 +73,9 @@ extension ScannerStore {
 
         let flag = CancelFlag()
         deleteFlag = flag
+        receiptResampleTask?.cancel()
+        receiptResampleTask = nil
+        latestReceipt = nil
         isDeleting = true
         isStoppingDeletion = false
         deletion = DeletionProgress(
@@ -163,13 +166,17 @@ extension ScannerStore {
         var allRemoved = Set<String>()
         var allErrors: [String] = []
         var anyNeedsFDA = false
+        var newReceipts: [OperationReceipt] = []
 
         for (report, job) in runs {
             let trashBatch = report.trashed.isEmpty ? nil : TrashBatch(summary: job.summary, records: report.trashed)
+            var linkedUndoID: UUID? = nil
             if trashBatch != nil || report.quarantineBatchID != nil {
                 let delta = captureUndoDelta(for: report.removedPaths)
+                let entryID = trashBatch?.id ?? report.quarantineBatchID ?? UUID()
+                linkedUndoID = entryID
                 undoStack.append(UndoEntry(
-                    id: trashBatch?.id ?? report.quarantineBatchID ?? UUID(),
+                    id: entryID,
                     summary: job.summary,
                     batch: trashBatch,
                     quarantineBatchID: report.quarantineBatchID,
@@ -178,9 +185,45 @@ extension ScannerStore {
                 ))
                 if undoStack.count > 20 { undoStack.removeFirst() }
             }
+
+            let targetCount = job.targets.count
+            let succeeded = report.trashed.count + report.quarantinedCount + report.permanentlyDeletedCount
+            let remaining = max(0, targetCount - succeeded - report.errors.count)
+            let itemNames = report.removedPaths.map { URL(fileURLWithPath: $0).lastPathComponent }.sorted()
+            let receipt = OperationReceipt(
+                planID: job.plan?.id ?? UUID(),
+                undoEntryID: linkedUndoID,
+                summary: job.summary,
+                mode: job.permanent ? .permanentDelete : (report.quarantinedCount > 0 && report.trashed.isEmpty ? .rootQuarantine : .trash),
+                movedToTrash: report.trashed.count,
+                quarantined: report.quarantinedCount,
+                permanentlyDeleted: report.permanentlyDeletedCount,
+                failed: report.errors.count,
+                skipped: report.stubCount,
+                remaining: remaining,
+                processedAllocatedBytes: report.freedBytes,
+                observations: report.volumeObservations,
+                cancelled: report.wasCancelled,
+                needsFDA: report.needsFDA,
+                itemNames: itemNames,
+                errorSamples: Array(report.errors.prefix(8))
+            )
+            newReceipts.append(receipt)
+
             allRemoved.formUnion(report.removedPaths)
             allErrors.append(contentsOf: report.errors)
             anyNeedsFDA = anyNeedsFDA || report.needsFDA
+        }
+
+        if !newReceipts.isEmpty {
+            receipts.insert(contentsOf: newReceipts.reversed(), at: 0)
+            if receipts.count > 40 { receipts = Array(receipts.prefix(40)) }
+            let toSave = receipts
+            Task.detached(priority: .utility) { OperationReceiptStore.save(toSave) }
+            if let mostRecent = newReceipts.last {
+                latestReceipt = mostRecent
+                scheduleSinglePostOpResample(for: mostRecent)
+            }
         }
 
         persistUndoJournal()
@@ -189,25 +232,75 @@ extension ScannerStore {
         history = CleanupService.loadHistory()
         if !allRemoved.isEmpty, settings.playSounds { SoundPlayer.playTrashSound(enabled: true) }
 
-        if !allErrors.isEmpty {
+        if !allErrors.isEmpty && newReceipts.isEmpty {
             lastTrashNeedsFDA = anyNeedsFDA
             lastTrashError = allErrors.prefix(12).joined(separator: "\n")
                 + (allErrors.count > 12 ? "\n…и ещё \(allErrors.count - 12)" : "")
         }
 
-        if runs.count == 1, let first = runs.first {
+        if runs.count == 1, let first = runs.first, newReceipts.isEmpty {
             announce(first.0, permanent: first.1.permanent)
-        } else if runs.count > 1 {
-            let trashedCount = runs.filter { !$0.1.permanent }.reduce(0) { $0 + $1.0.removedPaths.count }
-            let permCount = runs.filter { $0.1.permanent }.reduce(0) { $0 + $1.0.removedPaths.count }
-            let canUndo = runs.contains { !$0.0.trashed.isEmpty }
-            var parts: [String] = []
-            if trashedCount > 0 { parts.append("В Корзину: \(RUFormat.items(trashedCount))") }
-            if permCount > 0 { parts.append("Удалено навсегда: \(RUFormat.items(permCount))") }
-            if !parts.isEmpty {
-                showToast(parts.joined(separator: " · "), canUndo: canUndo)
-            }
         }
+    }
+
+    public var topRestorableUndoID: UUID? {
+        undoStack.last(where: \.isRestorable)?.id
+    }
+
+    public func canUndoReceipt(_ receipt: OperationReceipt) -> Bool {
+        guard !isDeleting, let undoID = receipt.undoEntryID else { return false }
+        return topRestorableUndoID == undoID
+    }
+
+    public func undoReceipt(_ receipt: OperationReceipt) {
+        guard canUndoReceipt(receipt) else {
+            showToast("Эта операция больше не на вершине стека возврата")
+            return
+        }
+        latestReceipt = nil
+        presentedReceipt = nil
+        undoLastDeletion()
+    }
+
+    public func resampleReceipt(_ receipt: OperationReceipt) {
+        let obs = receipt.observations
+        let receiptID = receipt.id
+        Task.detached(priority: .utility) { [weak self] in
+            let updated = VolumeSampler.resample(observations: obs)
+            await self?.applyResampledObservations(updated, forReceiptID: receiptID)
+        }
+    }
+
+    private func scheduleSinglePostOpResample(for receipt: OperationReceipt) {
+        receiptResampleTask?.cancel()
+        let obs = receipt.observations
+        let receiptID = receipt.id
+        receiptResampleTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled else { return }
+            let updated = await Task.detached(priority: .utility) { VolumeSampler.resample(observations: obs) }.value
+            guard !Task.isCancelled else { return }
+            self?.applyResampledObservations(updated, forReceiptID: receiptID)
+        }
+    }
+
+    private func applyResampledObservations(_ updated: [VolumeObservation], forReceiptID id: UUID) {
+        if let idx = receipts.firstIndex(where: { $0.id == id }) {
+            receipts[idx] = receipts[idx].withUpdatedObservations(updated)
+            let toSave = receipts
+            Task.detached(priority: .utility) { OperationReceiptStore.save(toSave) }
+        }
+        if latestReceipt?.id == id {
+            latestReceipt = latestReceipt?.withUpdatedObservations(updated)
+        }
+        if presentedReceipt?.id == id {
+            presentedReceipt = presentedReceipt?.withUpdatedObservations(updated)
+        }
+        diskOverview = DiskOverview.readCurrentVolume(
+            mustDeleteBytes: summary.reclaimable[.mustDelete] ?? 0,
+            recommendedBytes: summary.reclaimable[.recommended] ?? 0,
+            reviewBytes: summary.reclaimable[.review] ?? 0
+        )
     }
 
     private func announce(_ report: DeletionReport, permanent: Bool) {

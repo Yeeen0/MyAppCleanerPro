@@ -25,6 +25,22 @@ struct AppDetailSheet: View {
         selectedFiles.filter { $0.riskCategory.isUserProjectOrLibrary }
     }
 
+    private var stayedOnMacSummary: String? {
+        let unselected = app.relatedFiles.filter { !$0.isSelected || $0.isProtected || VerdictEngine.isHardCriticalPath($0.url.path) }
+        guard !unselected.isEmpty else { return nil }
+        let projects = unselected.filter { $0.riskCategory.isUserProjectOrLibrary }.count
+        let protected = unselected.filter { $0.isProtected || VerdictEngine.isHardCriticalPath($0.url.path) }.count
+        let guesses = unselected.filter { $0.provenance.isHeuristic && !$0.riskCategory.isUserProjectOrLibrary }.count
+        var parts: [String] = []
+        if projects > 0 { parts.append("\(projects) проект(а)/медиатек(и)") }
+        if protected > 0 { parts.append("\(protected) защищённых элемента") }
+        if guesses > 0 { parts.append("\(guesses) догадки по имени") }
+        if parts.isEmpty {
+            return "На Mac останутся \(RUFormat.items(unselected.count)) (не отмечены)."
+        }
+        return "На Mac останутся: \(parts.joined(separator: ", "))."
+    }
+
     private var selectedResetFiles: [RelatedFileItem] {
         selectedFiles.filter { $0.kind != .appBundle }
     }
@@ -220,6 +236,23 @@ struct AppDetailSheet: View {
             }
             originNotes
 
+            // Column header matching Astra v4.0 two-column Evidence model (Detail-Light.png)
+            HStack(spacing: 10) {
+                Text("Файл")
+                    .frame(minWidth: 188, maxWidth: .infinity, alignment: .leading)
+                Text("Связь")
+                    .frame(width: 108, alignment: .leading)
+                Text("Последствие")
+                    .frame(width: 128, alignment: .leading)
+                Text("На диске")
+                    .frame(width: 78, alignment: .trailing)
+                Spacer().frame(width: 22)
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 2)
+
             List {
                 ForEach(groupedKinds, id: \.0) { groupTitle, indices in
                     Section(groupTitle) {
@@ -227,77 +260,31 @@ struct AppDetailSheet: View {
                             let file = app.relatedFiles[idx]
                             let canExpand = file.kind != .appBundle && file.sizeBytes >= 1_000_000 && isDirectoryAtPath(file.url)
                             let isExpanded = folders.isExpanded(file.url)
+                            let relationship: EvidenceRelationship = {
+                                if VerdictEngine.isHardCriticalPath(file.url.path) { return .system }
+                                if file.provenance.isHeuristic { return .heuristic(detail: file.provenance.detail) }
+                                return .proven(detail: file.provenance.detail)
+                            }()
+                            let consequence = EvidenceConsequence.from(file: file)
 
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 10) {
-                                    Toggle("", isOn: $app.relatedFiles[idx].isSelected)
-                                        .labelsHidden()
-                                        .disabled(file.isProtected)
-
-                                    if canExpand {
-                                        Button {
-                                            folders.toggle(file.url)
-                                        } label: {
-                                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                                .font(.caption2.weight(.bold))
-                                                .frame(width: 14)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Раскрыть содержимое и отсортировать по размеру")
-                                    }
-
-                                    FileIconView(path: file.url.path, size: 22)
-
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 6) {
-                                            Text(file.url.lastPathComponent)
-                                                .font(.subheadline.weight(.medium))
-                                                .lineLimit(1)
-                                            if file.provenance.isHeuristic {
-                                                Text("Догадка по имени")
-                                                    .font(.system(size: 9, weight: .semibold))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1.5)
-                                                    .foregroundStyle(.orange)
-                                                    .background(Color.orange.opacity(0.14), in: Capsule())
-                                                    .help(file.provenance.detail)
-                                            }
-                                            if file.riskCategory.isUserProjectOrLibrary {
-                                                Text("Проекты / медиатека")
-                                                    .font(.system(size: 9, weight: .semibold))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1.5)
-                                                    .foregroundStyle(.purple)
-                                                    .background(Color.purple.opacity(0.14), in: Capsule())
-                                            }
-                                        }
-                                        Text("\(file.kind.rawValue) · \(file.url.path)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-
-                                    Spacer()
-
-                                    if file.isProtected {
-                                        Image(systemName: "lock.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.blue)
-                                    }
-
-                                    Text(RUFormat.bytes(file.sizeBytes))
-                                        .font(.caption.weight(.semibold).monospacedDigit())
-
-                                    Button { revealInFinder(file.url) } label: {
-                                        Image(systemName: "arrow.right.circle")
-                                    }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.secondary)
-                                }
+                            VStack(alignment: .leading, spacing: 4) {
+                                EvidenceRow(
+                                    title: file.url.lastPathComponent,
+                                    subtitlePath: file.url.deletingLastPathComponent().path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"),
+                                    sizeBytes: file.sizeBytes,
+                                    isProtected: file.isProtected || VerdictEngine.isHardCriticalPath(file.url.path),
+                                    isUserLocked: app.isUserLocked && file.kind == .appBundle,
+                                    isSelected: $app.relatedFiles[idx].isSelected,
+                                    relationship: relationship,
+                                    consequence: consequence,
+                                    canExpand: canExpand,
+                                    isExpanded: isExpanded,
+                                    onToggleExpand: canExpand ? { folders.toggle(file.url) } : nil,
+                                    onRevealInFinder: { revealInFinder(file.url) }
+                                )
 
                                 if isExpanded {
-                                    FolderChildrenView(url: file.url, model: folders, limit: 12, indent: 42, isDeleting: store.isDeleting) { child in
+                                    FolderChildrenView(url: file.url, model: folders, limit: 12, indent: 36, isDeleting: store.isDeleting) { child in
                                         store.deleteSubpaths([(child.url, child.sizeBytes)], summary: "Удаление из \(app.name): \(child.name)")
                                     }
                                 }
@@ -307,7 +294,20 @@ struct AppDetailSheet: View {
                 }
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
-            .frame(minHeight: 260, maxHeight: 400)
+            .frame(minHeight: 260, maxHeight: 390)
+
+            // "What stays on Mac" calm reassurance banner (Astra §2.4-III)
+            if let staysText = stayedOnMacSummary {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle").foregroundStyle(.blue)
+                    Text(staysText)
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
 
             if !app.isHardProtected && !selectedFiles.isEmpty {
                 TrustPreviewStrip(
