@@ -55,7 +55,7 @@ struct SidebarView: View {
                         row(
                             .apps,
                             isSelected: store.selectedDestination == .apps,
-                            icon: "app.dashed",
+                            icon: "square.stack.3d.up",
                             title: "Приложения",
                             badge: store.apps.isEmpty ? nil : "\(store.apps.count)"
                         )

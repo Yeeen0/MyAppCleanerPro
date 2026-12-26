@@ -132,16 +132,30 @@ struct DashboardView: View {
                     .foregroundStyle(palette.muted)
             }
 
-            // Honest volume bar: Occupied (cobalt) vs Free (hatched architectural fill)
+            // Honest volume bar: Occupied (cobalt) + Safe-reclaimable Slice (mint) vs Free (hatched architectural fill)
             GeometryReader { geo in
                 let w = geo.size.width
                 let usedW = max(12, w * usedFraction)
+                let reclaimFrac = ov.totalBytes > 0 ? min(1.0, max(0.0, Double(ov.totalReclaimableBytes) / Double(ov.totalBytes))) : 0
+                let showSlice = store.hasCompletedScan && ov.totalReclaimableBytes >= 50_000_000
+                let sliceW: CGFloat = showSlice ? min(usedW * 0.35, max(8, w * reclaimFrac)) : 0
+                let coreUsedW = max(8, usedW - sliceW - (sliceW > 0 ? 3 : 0))
                 let freeW = max(0, w - usedW - 4)
 
                 HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(palette.actionFill)
-                        .frame(width: usedW)
+                    HStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(palette.actionFill)
+                            .frame(width: coreUsedW)
+
+                        if sliceW > 0 {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(palette.evidence)
+                                .frame(width: sliceW)
+                                .help("Безопасно к очистке: \(RUFormat.bytes(ov.totalReclaimableBytes))")
+                        }
+                    }
+                    .frame(width: usedW)
 
                     if freeW > 4 {
                         ZStack {
@@ -218,15 +232,18 @@ struct DashboardView: View {
 
             if store.growth.isEmpty {
                 CardSurface(padding: 18) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(store.scanHistory.count < 2
-                             ? "Сравнение появится после следующей проверки"
-                             : "Заметного роста папок с прошлого скана не найдено")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.ink)
-                        Text("Мы сравниваем реальный размер папок между сканированиями и отмечаем рост от 100 МБ.")
-                            .font(DesignMetrics.metaFont)
-                            .foregroundStyle(palette.muted)
+                    HStack(spacing: 14) {
+                        AppArtworkView(id: "12-StorageReplay", fallbackSymbol: "clock.arrow.trianglehead.counterclockwise.rotate.90", size: 48)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(store.scanHistory.count < 2
+                                 ? "Сравнение появится после следующей проверки"
+                                 : "Заметного роста папок с прошлого скана не найдено")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(palette.ink)
+                            Text("Мы сравниваем реальный размер папок между сканированиями и отмечаем рост от 100 МБ.")
+                                .font(DesignMetrics.metaFont)
+                                .foregroundStyle(palette.muted)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
