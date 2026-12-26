@@ -97,7 +97,7 @@ struct DashboardView: View {
                 .foregroundStyle(palette.muted)
 
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                if ov.totalBytes > 0 {
+                if ov.totalBytes > 0 && ov.isFreeSpaceKnown {
                     Text(RUFormat.bytes(ov.freeBytes))
                         .font(DesignMetrics.heroNumberFont)
                         .foregroundStyle(palette.ink)
@@ -105,8 +105,8 @@ struct DashboardView: View {
                         .font(.system(size: 20, weight: .regular))
                         .foregroundStyle(palette.muted)
                 } else {
-                    Text("Не удалось измерить том")
-                        .font(.title.weight(.semibold))
+                    Text("Не удалось измерить свободное место")
+                        .font(.title2.weight(.semibold))
                         .foregroundStyle(palette.muted)
                 }
 
@@ -132,61 +132,80 @@ struct DashboardView: View {
                     .foregroundStyle(palette.muted)
             }
 
-            // Honest volume bar: Occupied (cobalt) + Safe-reclaimable Slice (mint) vs Free (hatched architectural fill)
+            // Honest strictly-proportional volume bar: Occupied (cobalt) + Safe-reclaimable Slice (mint) vs Free (`#18`).
+            // Never caps the reclaimable slice at 35% and never inflates tiny slices inside the scale.
             GeometryReader { geo in
                 let w = geo.size.width
-                let usedW = max(12, w * usedFraction)
-                let reclaimFrac = ov.totalBytes > 0 ? min(1.0, max(0.0, Double(ov.totalReclaimableBytes) / Double(ov.totalBytes))) : 0
-                let showSlice = store.hasCompletedScan && ov.totalReclaimableBytes >= 50_000_000
-                let sliceW: CGFloat = showSlice ? min(usedW * 0.35, max(8, w * reclaimFrac)) : 0
-                let coreUsedW = max(8, usedW - sliceW - (sliceW > 0 ? 3 : 0))
-                let freeW = max(0, w - usedW - 4)
+                let usedW = ov.isFreeSpaceKnown ? max(0, min(w, w * usedFraction)) : 0
+                let reclaimFrac = ov.totalBytes > 0 ? min(usedFraction, max(0.0, Double(ov.totalReclaimableBytes) / Double(ov.totalBytes))) : 0
+                let showSlice = store.hasCompletedScan && ov.isFreeSpaceKnown && ov.totalReclaimableBytes > 0
+                let rawSliceW: CGFloat = showSlice ? CGFloat(w * reclaimFrac) : 0
+                let renderInBarSlice = rawSliceW >= 3
+                let sliceW: CGFloat = renderInBarSlice ? min(usedW, rawSliceW) : 0
+                let gap: CGFloat = (sliceW > 0 && usedW > sliceW + 3) ? 2 : 0
+                let coreUsedW = max(0, usedW - sliceW - gap)
+                let freeW = max(0, w - usedW - (usedW > 0 ? 4 : 0))
 
-                HStack(spacing: 4) {
-                    HStack(spacing: 3) {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(palette.actionFill)
-                            .frame(width: coreUsedW)
+                ZStack(alignment: .topLeading) {
+                    HStack(spacing: 4) {
+                        if usedW > 0 {
+                            HStack(spacing: gap) {
+                                if coreUsedW > 0 {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(palette.actionFill)
+                                        .frame(width: coreUsedW)
+                                }
 
-                        if sliceW > 0 {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(palette.evidence)
-                                .frame(width: sliceW)
-                                .help("Безопасно к очистке: \(RUFormat.bytes(ov.totalReclaimableBytes))")
+                                if sliceW > 0 {
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(palette.evidence)
+                                        .frame(width: sliceW)
+                                        .help("Безопасно к очистке: \(RUFormat.bytes(ov.totalReclaimableBytes))")
+                                }
+                            }
+                            .frame(width: usedW)
+                        }
+
+                        if freeW > 4 {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(palette.panel)
+                                Canvas { ctx, size in
+                                    var lines = Path()
+                                    var x: CGFloat = 10
+                                    while x < size.width - 8 {
+                                        lines.move(to: CGPoint(x: x, y: 12))
+                                        lines.addLine(to: CGPoint(x: x, y: size.height - 12))
+                                        x += 10
+                                    }
+                                    ctx.stroke(lines, with: .color(palette.hairline), lineWidth: 1.5)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(palette.hairline, lineWidth: 0.8)
+                            )
+                            .frame(width: freeW)
                         }
                     }
-                    .frame(width: usedW)
 
-                    if freeW > 4 {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(palette.panel)
-                            Canvas { ctx, size in
-                                var lines = Path()
-                                var x: CGFloat = 10
-                                while x < size.width - 8 {
-                                    lines.move(to: CGPoint(x: x, y: 12))
-                                    lines.addLine(to: CGPoint(x: x, y: size.height - 12))
-                                    x += 10
-                                }
-                                ctx.stroke(lines, with: .color(palette.hairline), lineWidth: 1.5)
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(palette.hairline, lineWidth: 0.8)
-                        )
-                        .frame(width: freeW)
+                    // Outside-scale precision marker when safe-reclaimable > 0 but proportionally narrower than 3 pt.
+                    if showSlice && !renderInBarSlice && usedW > 2 {
+                        Rectangle()
+                            .fill(palette.evidence)
+                            .frame(width: 2, height: 8)
+                            .offset(x: max(0, usedW - 2), y: -6)
+                            .help("Безопасно к очистке: \(RUFormat.bytes(ov.totalReclaimableBytes))")
                     }
                 }
             }
             .frame(height: 52)
 
-            // Honest 2-column legend + Trash quick indicator
+            // Honest legend + Trash quick indicator
             HStack(spacing: 28) {
-                legendItem("Занято на томе", value: RUFormat.bytes(ov.usedBytes), color: palette.actionFill, palette: palette)
-                legendItem("Свободно", value: RUFormat.bytes(ov.freeBytes), color: palette.hairline, palette: palette)
+                legendItem("Занято на томе", value: ov.isFreeSpaceKnown ? RUFormat.bytes(ov.usedBytes) : "—", color: palette.actionFill, palette: palette)
+                legendItem("Свободно", value: ov.isFreeSpaceKnown ? RUFormat.bytes(ov.freeBytes) : "—", color: palette.hairline, palette: palette)
                 if store.hasCompletedScan {
                     legendItem("Безопасно к очистке", value: RUFormat.bytes(ov.totalReclaimableBytes), color: palette.evidence, palette: palette)
                 }

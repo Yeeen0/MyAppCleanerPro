@@ -84,7 +84,7 @@ struct NeedSpacePlannerSheet: View {
                             .foregroundStyle(selectedBytes >= targetBytes ? .green : .primary)
                         Spacer()
                         if selectedBytes >= targetBytes {
-                            Label("Цель достигнута", systemImage: "checkmark.circle.fill")
+                            Label("Объём набран (освободится после очистки Корзины)", systemImage: "checkmark.circle.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.green)
                         } else {
@@ -98,6 +98,9 @@ struct NeedSpacePlannerSheet: View {
                     }
                     ProgressView(value: min(Double(selectedBytes), Double(targetBytes)), total: max(1, Double(targetBytes)))
                         .tint(selectedBytes >= targetBytes ? .green : .blue)
+                    Text("Перенос в Корзину macOS обратим (⌘Z), но само место на томе освободится после очистки Корзины.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
 

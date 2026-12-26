@@ -44,19 +44,36 @@ struct MainView: View {
             CommandPaletteView(store: store, battery: battery, memory: memory)
         }
         .sheet(item: $store.presentedReceipt) { receipt in
-            VStack(alignment: .leading, spacing: 16) {
-                ReceiptCardView(
-                    receipt: receipt,
-                    canUndoThisReceipt: store.canUndoReceipt(receipt),
-                    showSoftLandingArtwork: store.receipts.first?.id == receipt.id && receipt.isFullyReversible,
-                    onUndo: { store.undoReceipt(receipt) },
-                    onRefreshMeasurement: { store.resampleReceipt(receipt) },
-                    onDismiss: { store.presentedReceipt = nil },
-                    onOpenFDA: { SystemSettings.openFullDiskAccess() }
-                )
+            VStack(spacing: 0) {
+                ScrollView {
+                    ReceiptCardView(
+                        receipt: receipt,
+                        canUndoThisReceipt: store.canUndoReceipt(receipt),
+                        showSoftLandingArtwork: store.receipts.first?.id == receipt.id && receipt.isFullyReversible,
+                        onUndo: { store.undoReceipt(receipt) },
+                        onRefreshMeasurement: { store.resampleReceipt(receipt) },
+                        onDismiss: { store.presentedReceipt = nil },
+                        onOpenFDA: { SystemSettings.openFullDiskAccess() }
+                    )
+                    .padding(20)
+                }
+                Divider()
+                HStack {
+                    Button("Закрыть") { store.presentedReceipt = nil }
+                        .keyboardShortcut(.cancelAction)
+                    Spacer()
+                    if store.canUndoReceipt(receipt) {
+                        Button("Вернуть \(RUFormat.items(receipt.movedToTrash + receipt.quarantined))  ⌘Z") {
+                            store.undoReceipt(receipt)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
             }
-            .padding(20)
-            .frame(width: 600)
+            .frame(width: 620)
+            .frame(minHeight: 320, maxHeight: 620)
             .background(CanvasBackground())
         }
         .alert(
@@ -378,16 +395,18 @@ private struct HistoryPopover: View {
             switch entry.actionKind {
             case .movedToTrash:
                 return "· Корзина"
+            case .quarantined:
+                return "· Карантин"
             case .permanentlyDeleted:
-                if let delta = entry.volumeDeltaBytes, delta > 0 {
-                    return "· на диске +\(RUFormat.bytes(delta))"
+                if let delta = entry.volumeDeltaBytes {
+                    return "· на диске \(OperationReceipt.formattedSignedDelta(delta))"
                 }
                 return "· навсегда"
             case .legacy:
                 return ""
             }
         }()
-        let sizeColor: Color = entry.actionKind == .movedToTrash ? .secondary : .green
+        let sizeColor: Color = (entry.actionKind == .movedToTrash || entry.actionKind == .quarantined) ? .secondary : .green
 
         return VStack(alignment: .leading, spacing: 2) {
             HStack {

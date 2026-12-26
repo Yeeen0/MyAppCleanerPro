@@ -510,6 +510,8 @@ public struct DiskOverview: Sendable {
     public let usedBytes: Int64
     /// Honest immediately free capacity (`volumeAvailableCapacityKey`).
     public let freeBytes: Int64
+    /// False if `volumeAvailableCapacityKey` could not be read (never silently disguised as `importantAvailableBytes`, `#18`).
+    public let isFreeSpaceKnown: Bool
     /// macOS purgeable-inclusive capacity (`volumeAvailableCapacityForImportantUsageKey`), reported separately.
     public let importantAvailableBytes: Int64?
     public let reclaimableMustDeleteBytes: Int64
@@ -525,6 +527,7 @@ public struct DiskOverview: Sendable {
         totalBytes: Int64,
         usedBytes: Int64,
         freeBytes: Int64,
+        isFreeSpaceKnown: Bool = true,
         importantAvailableBytes: Int64? = nil,
         reclaimableMustDeleteBytes: Int64 = 0,
         reclaimableRecommendedBytes: Int64 = 0,
@@ -534,6 +537,7 @@ public struct DiskOverview: Sendable {
         self.totalBytes = totalBytes
         self.usedBytes = usedBytes
         self.freeBytes = freeBytes
+        self.isFreeSpaceKnown = isFreeSpaceKnown
         self.importantAvailableBytes = importantAvailableBytes
         self.reclaimableMustDeleteBytes = reclaimableMustDeleteBytes
         self.reclaimableRecommendedBytes = reclaimableRecommendedBytes
@@ -557,13 +561,15 @@ public struct DiskOverview: Sendable {
         let total = Int64(values?.volumeTotalCapacity ?? 0)
         let directFree: Int64? = values?.volumeAvailableCapacity.map { Int64($0) }
         let importantFree: Int64? = values?.volumeAvailableCapacityForImportantUsage
-        let free = directFree ?? importantFree ?? 0
-        let used = max(0, total - free)
+        let free = directFree ?? 0
+        let known = directFree != nil && total > 0
+        let used = known ? max(0, total - free) : 0
         return DiskOverview(
             volumeName: name,
             totalBytes: total,
             usedBytes: used,
             freeBytes: free,
+            isFreeSpaceKnown: known,
             importantAvailableBytes: importantFree,
             reclaimableMustDeleteBytes: mustDeleteBytes,
             reclaimableRecommendedBytes: recommendedBytes,
@@ -574,6 +580,7 @@ public struct DiskOverview: Sendable {
 
 public enum CleanupActionKind: String, Codable, Equatable, Sendable {
     case movedToTrash
+    case quarantined
     case permanentlyDeleted
     case legacy
 }
@@ -640,12 +647,12 @@ public struct CleanupHistoryTotals: Equatable, Sendable {
         var permOps = 0
         for entry in entries {
             switch entry.actionKind {
-            case .movedToTrash:
+            case .movedToTrash, .quarantined:
                 trashed += entry.freedBytes
                 trashOps += 1
             case .permanentlyDeleted:
                 permanent += entry.freedBytes
-                measuredDelta += max(0, entry.volumeDeltaBytes ?? 0)
+                measuredDelta += entry.volumeDeltaBytes ?? 0
                 permOps += 1
             case .legacy:
                 legacy += entry.freedBytes

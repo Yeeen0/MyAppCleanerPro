@@ -34,6 +34,7 @@ public struct TrashBatch: Identifiable, Sendable {
 
 public struct TrashOutcome: Sendable {
     public let movedURLs: [URL]
+    public let absentURLs: [URL]
     public let needsElevation: [(url: URL, sizeBytes: Int64)]
     public let failed: [(url: URL, reason: String)]
     public let freedBytes: Int64
@@ -44,6 +45,7 @@ public struct TrashOutcome: Sendable {
 
     public init(
         movedURLs: [URL],
+        absentURLs: [URL] = [],
         needsElevation: [(url: URL, sizeBytes: Int64)],
         failed: [(url: URL, reason: String)],
         freedBytes: Int64,
@@ -53,6 +55,7 @@ public struct TrashOutcome: Sendable {
         needsFDA: Bool = false
     ) {
         self.movedURLs = movedURLs
+        self.absentURLs = absentURLs
         self.needsElevation = needsElevation
         self.failed = failed
         self.freedBytes = freedBytes
@@ -64,7 +67,7 @@ public struct TrashOutcome: Sendable {
 
     func with(batch: TrashBatch?) -> TrashOutcome {
         TrashOutcome(
-            movedURLs: movedURLs, needsElevation: needsElevation, failed: failed, freedBytes: freedBytes,
+            movedURLs: movedURLs, absentURLs: absentURLs, needsElevation: needsElevation, failed: failed, freedBytes: freedBytes,
             batch: batch, benignStubURLs: benignStubURLs, benignStubBytes: benignStubBytes, needsFDA: needsFDA
         )
     }
@@ -109,19 +112,65 @@ public struct PrivilegedDeleteRequest: Codable, Sendable {
     }
 }
 
+/// Mutually exclusive per-target execution outcome (`#17`).
+public enum TargetOutcomeKind: String, Codable, Equatable, Sendable {
+    case trashed
+    case quarantined
+    case permanentlyDeleted
+    case absent
+    case skipped
+    case failed
+    case pending
+}
+
 public struct PrivilegedDeleteItemResult: Codable, Sendable {
     public let originalPath: String
     public let trashedPath: String?
     public let success: Bool
     public let error: String?
     public let sizeBytes: Int64
+    public let outcome: TargetOutcomeKind
 
-    public init(originalPath: String, trashedPath: String?, success: Bool, error: String?, sizeBytes: Int64) {
+    public init(
+        originalPath: String,
+        trashedPath: String?,
+        success: Bool,
+        error: String?,
+        sizeBytes: Int64,
+        outcome: TargetOutcomeKind? = nil
+    ) {
         self.originalPath = originalPath
         self.trashedPath = trashedPath
         self.success = success
         self.error = error
         self.sizeBytes = sizeBytes
+        if let outcome {
+            self.outcome = outcome
+        } else if success {
+            self.outcome = trashedPath != nil ? .quarantined : .permanentlyDeleted
+        } else {
+            self.outcome = .failed
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case originalPath, trashedPath, success, error, sizeBytes, outcome
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        originalPath = try c.decode(String.self, forKey: .originalPath)
+        trashedPath = try c.decodeIfPresent(String.self, forKey: .trashedPath)
+        success = try c.decode(Bool.self, forKey: .success)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        if let decoded = try c.decodeIfPresent(TargetOutcomeKind.self, forKey: .outcome) {
+            outcome = decoded
+        } else if success {
+            outcome = trashedPath != nil ? .quarantined : .permanentlyDeleted
+        } else {
+            outcome = .failed
+        }
     }
 }
 
@@ -443,6 +492,7 @@ public enum CleanupService {
     ) -> TrashOutcome {
         let items = deduplicateParentChildPaths(rawItems)
         var removed: [URL] = []
+        var absent: [URL] = []
         var needsElevation: [(URL, Int64)] = []
         var failed: [(URL, String)] = []
         var benignStubURLs: [URL] = []
@@ -491,7 +541,10 @@ public enum CleanupService {
             }
             // Not `fileExists`: it follows links, so a leftover symlink to a removed app was silently skipped.
             var liveStat = stat()
-            guard lstat(stdPath, &liveStat) == 0 else { continue }
+            guard lstat(stdPath, &liveStat) == 0 else {
+                absent.append(item.url)
+                continue
+            }
             // Verify captured preview object identity (`dev`, `ino`, `modeType`) before removing (`#08`).
             if let expected = expectedIdentities[stdPath], !expected.matches(liveStat) {
                 failed.append((item.url, "Объект изменился после предпросмотра (подмена или обновление файла) — удаление отменено."))
@@ -541,6 +594,7 @@ public enum CleanupService {
 
         return TrashOutcome(
             movedURLs: removed,
+            absentURLs: absent,
             needsElevation: needsElevation,
             failed: failed,
             freedBytes: freed,

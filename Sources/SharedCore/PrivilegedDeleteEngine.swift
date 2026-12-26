@@ -700,20 +700,26 @@ public enum PrivilegedDeleteEngine {
         return (st.st_mode & S_IFMT) == S_IFREG && st.st_uid == expectedOwnerUID
     }
 
-    /// Writes progress ONLY into the root-owned private `runDir` with a strictly validated UUID filename.
-    /// Never accepts an arbitrary caller-supplied path.
+    /// Writes progress ONLY into the root-owned private `runDir` (`0711`) with a `0600` session-user-owned
+    /// UUID filename so no other local user can list or read filenames (`#14`).
     public static func writeProgress(_ progress: PrivilegedDeleteProgress, context: Context) {
         guard let runID = context.runID else { return }
         guard let dirFD = try? DescriptorFileOps.ensureSecureDirectory(
             path: context.runDir,
             expectedOwnerUID: context.ownerUIDForQuarantine,
-            mode: 0o755,
+            mode: 0o711,
             requireStrictOwnerOnFinal: true
         ) else { return }
         defer { close(dirFD) }
+        _ = fchmod(dirFD, 0o711)
         guard let data = try? JSONEncoder().encode(progress) else { return }
         let filename = "progress-\(runID.uuidString).json"
-        try? DescriptorFileOps.writeAtomic(data: data, filename: filename, inDirectoryFD: dirFD, mode: 0o644)
+        if (try? DescriptorFileOps.writeAtomic(data: data, filename: filename, inDirectoryFD: dirFD, mode: 0o600)) != nil {
+            if geteuid() == 0 {
+                _ = fchownat(dirFD, filename, context.sessionUser.uid, 0, AT_SYMLINK_NOFOLLOW)
+            }
+            _ = fchmodat(dirFD, filename, 0o600, AT_SYMLINK_NOFOLLOW)
+        }
     }
 
     public static func execute(
@@ -750,6 +756,26 @@ public enum PrivilegedDeleteEngine {
         context: Context,
         beforeEachItem: ((Int, String) -> Void)?
     ) -> PrivilegedDeleteResponse {
+        do {
+            return try RootQuarantineStore.withExclusiveLock(
+                quarantineRoot: context.quarantineRoot,
+                expectedOwnerUID: context.ownerUIDForQuarantine
+            ) {
+                executeQuarantineLocked(manifest: manifest, context: context, beforeEachItem: beforeEachItem)
+            }
+        } catch {
+            return PrivilegedDeleteResponse(
+                results: [],
+                fatalError: "Не удалось заблокировать системный карантин: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private static func executeQuarantineLocked(
+        manifest: PrivilegedManifest,
+        context: Context,
+        beforeEachItem: ((Int, String) -> Void)?
+    ) -> PrivilegedDeleteResponse {
         var journal: RootQuarantineJournal
         switch RootQuarantineStore.load(quarantineRoot: context.quarantineRoot) {
         case .empty:
@@ -769,7 +795,7 @@ public enum PrivilegedDeleteEngine {
             quarantineRootFD = try DescriptorFileOps.ensureSecureDirectory(
                 path: context.quarantineRoot,
                 expectedOwnerUID: context.ownerUIDForQuarantine,
-                mode: 0o755,
+                mode: 0o700,
                 requireStrictOwnerOnFinal: true
             )
             batchFD = try DescriptorFileOps.ensureSecureDirectory(
@@ -791,6 +817,10 @@ public enum PrivilegedDeleteEngine {
         var results: [PrivilegedDeleteItemResult] = []
         var quarantinedItems: [QuarantineItemRecord] = []
         var completedBytes: Int64 = 0
+        var batchCommittedToJournal = false
+        let batchSummary = manifest.summary.isEmpty
+            ? "Системный карантин"
+            : manifest.summary
 
         writeProgress(PrivilegedDeleteProgress(
             currentIndex: 0, totalCount: paths.count, currentItemName: "Подготовка карантина...",
@@ -800,16 +830,13 @@ public enum PrivilegedDeleteEngine {
         for (idx, rawPath) in paths.enumerated() {
             beforeEachItem?(idx, rawPath)
             if isCancelled(cancelFilePath: context.cancelFilePath, expectedOwnerUID: context.sessionUser.uid) {
-                if !quarantinedItems.isEmpty {
-                    journal.batches.append(QuarantineBatchRecord(
-                        id: batchID, summary: manifest.summary, ownerUID: context.sessionUser.uid, items: quarantinedItems
-                    ))
-                    try? RootQuarantineStore.save(journal, quarantineRoot: context.quarantineRoot, expectedOwnerUID: context.ownerUIDForQuarantine)
+                if !batchCommittedToJournal {
+                    _ = unlinkat(quarantineRootFD, batchID.uuidString, AT_REMOVEDIR)
                 }
                 return PrivilegedDeleteResponse(
                     results: results,
                     fatalError: "Операция остановлена пользователем (\(idx)/\(paths.count)).",
-                    quarantineBatchID: quarantinedItems.isEmpty ? nil : batchID
+                    quarantineBatchID: batchCommittedToJournal ? batchID : nil
                 )
             }
 
@@ -817,10 +844,10 @@ public enum PrivilegedDeleteEngine {
             do {
                 validatedPath = try context.policy.validateSourcePath(rawPath)
             } catch let err as PrivilegedPolicyError {
-                results.append(PrivilegedDeleteItemResult(originalPath: rawPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: rawPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0, outcome: .failed))
                 continue
             } catch {
-                results.append(PrivilegedDeleteItemResult(originalPath: rawPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: rawPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0, outcome: .failed))
                 continue
             }
 
@@ -842,7 +869,8 @@ public enum PrivilegedDeleteEngine {
                     trashedPath: nil,
                     success: false,
                     error: "Приложение сейчас запущено — автоматическое принудительное завершение отключено. Закройте программу вручную и повторите.",
-                    sizeBytes: 0
+                    sizeBytes: 0,
+                    outcome: .failed
                 ))
                 // Block remaining related files in this batch when the target app is still running (`#02`).
                 for remaining in paths.dropFirst(idx + 1) {
@@ -851,7 +879,8 @@ public enum PrivilegedDeleteEngine {
                         trashedPath: nil,
                         success: false,
                         error: "Отменено: связанное приложение «\(name)» осталось запущено.",
-                        sizeBytes: 0
+                        sizeBytes: 0,
+                        outcome: .failed
                     ))
                 }
                 break
@@ -869,46 +898,107 @@ public enum PrivilegedDeleteEngine {
                 )
                 let relPath = "\(batchID.uuidString)/\(itemFileName)"
                 let fullQuarantinePath = (context.quarantineRoot as NSString).appendingPathComponent(relPath)
-                quarantinedItems.append(QuarantineItemRecord(
+                let record = QuarantineItemRecord(
                     id: itemID,
                     originalPath: validatedPath,
                     quarantineRelativePath: relPath,
                     sizeBytes: size,
                     metadata: metadata
-                ))
-                completedBytes += size
+                )
+
+                // Commit to journal incrementally after each moved item (`#13`).
+                // If saving the journal fails (e.g. ENOSPC), immediately roll back this item via atomic same-volume rename
+                // so no quarantined item is ever orphaned without a durable journal entry!
+                var candidateJournal = journal
+                var candidateItems = quarantinedItems
+                candidateItems.append(record)
+                let batchRecord = QuarantineBatchRecord(
+                    id: batchID,
+                    summary: manifest.summary.isEmpty
+                        ? "Системный карантин (\(RUFormat.items(candidateItems.count)))"
+                        : batchSummary,
+                    ownerUID: context.sessionUser.uid,
+                    items: candidateItems
+                )
+                if let existingIdx = candidateJournal.batches.firstIndex(where: { $0.id == batchID }) {
+                    candidateJournal.batches[existingIdx] = batchRecord
+                } else {
+                    candidateJournal.batches.append(batchRecord)
+                }
+
+                do {
+                    try RootQuarantineStore.save(
+                        candidateJournal,
+                        quarantineRoot: context.quarantineRoot,
+                        expectedOwnerUID: context.ownerUIDForQuarantine
+                    )
+                    journal = candidateJournal
+                    quarantinedItems = candidateItems
+                    batchCommittedToJournal = true
+                    completedBytes += size
+                    results.append(PrivilegedDeleteItemResult(
+                        originalPath: validatedPath,
+                        trashedPath: fullQuarantinePath,
+                        success: true,
+                        error: nil,
+                        sizeBytes: size,
+                        outcome: .quarantined
+                    ))
+                } catch let saveErr {
+                    // Roll back the uncommitted item back to its original path (0 extra disk blocks needed).
+                    let rolledBack: Bool
+                    do {
+                        try DescriptorFileOps.restoreFromQuarantine(
+                            quarantineBatchFD: batchFD,
+                            quarantineItemName: itemFileName,
+                            originalPath: validatedPath,
+                            metadata: metadata,
+                            restoreOwnership: context.restoreOwnership
+                        )
+                        rolledBack = true
+                    } catch {
+                        rolledBack = false
+                    }
+                    let rollbackNote = rolledBack
+                        ? "Файл возвращён на исходное место."
+                        : "Файл остался в каталоге карантина \(batchID.uuidString) — требуется ручная проверка."
+                    let msg = "Не удалось зафиксировать журнал карантина (\(saveErr.localizedDescription)). \(rollbackNote)"
+                    results.append(PrivilegedDeleteItemResult(
+                        originalPath: validatedPath,
+                        trashedPath: nil,
+                        success: false,
+                        error: msg,
+                        sizeBytes: 0,
+                        outcome: .failed
+                    ))
+                    if !batchCommittedToJournal && rolledBack {
+                        _ = unlinkat(quarantineRootFD, batchID.uuidString, AT_REMOVEDIR)
+                    }
+                    return PrivilegedDeleteResponse(
+                        results: results,
+                        fatalError: msg,
+                        quarantineBatchID: batchCommittedToJournal ? batchID : nil
+                    )
+                }
+            } catch DescriptorError.notFound {
+                // Absent target before execution is NEVER counted as quarantined or freed (`#17`).
                 results.append(PrivilegedDeleteItemResult(
                     originalPath: validatedPath,
-                    trashedPath: fullQuarantinePath,
-                    success: true,
+                    trashedPath: nil,
+                    success: false,
                     error: nil,
-                    sizeBytes: size
+                    sizeBytes: 0,
+                    outcome: .absent
                 ))
-            } catch DescriptorError.notFound {
-                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: true, error: nil, sizeBytes: 0))
             } catch let err as DescriptorError {
-                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0, outcome: .failed))
             } catch {
-                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0, outcome: .failed))
             }
         }
 
-        if !quarantinedItems.isEmpty {
-            journal.batches.append(QuarantineBatchRecord(
-                id: batchID,
-                summary: manifest.summary.isEmpty ? "Системный карантин (\(RUFormat.items(quarantinedItems.count)))" : manifest.summary,
-                ownerUID: context.sessionUser.uid,
-                items: quarantinedItems
-            ))
-            do {
-                try RootQuarantineStore.save(journal, quarantineRoot: context.quarantineRoot, expectedOwnerUID: context.ownerUIDForQuarantine)
-            } catch {
-                return PrivilegedDeleteResponse(
-                    results: results,
-                    fatalError: "Файлы перемещены в карантин, но не удалось записать журнал: \(error.localizedDescription)",
-                    quarantineBatchID: batchID
-                )
-            }
+        if !batchCommittedToJournal {
+            _ = unlinkat(quarantineRootFD, batchID.uuidString, AT_REMOVEDIR)
         }
 
         writeProgress(PrivilegedDeleteProgress(
@@ -919,7 +1009,7 @@ public enum PrivilegedDeleteEngine {
         return PrivilegedDeleteResponse(
             results: results,
             fatalError: nil,
-            quarantineBatchID: quarantinedItems.isEmpty ? nil : batchID
+            quarantineBatchID: batchCommittedToJournal ? batchID : nil
         )
     }
 
@@ -991,13 +1081,13 @@ public enum PrivilegedDeleteEngine {
             do {
                 try DescriptorFileOps.removeVerifiedTree(at: validatedPath, expectedIdentity: expectedID)
                 completedBytes += size
-                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: true, error: nil, sizeBytes: size))
+                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: true, error: nil, sizeBytes: size, outcome: .permanentlyDeleted))
             } catch DescriptorError.notFound {
-                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: true, error: nil, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: nil, sizeBytes: 0, outcome: .absent))
             } catch let err as DescriptorError {
-                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0, outcome: .failed))
             } catch {
-                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0, outcome: .failed))
             }
         }
 
@@ -1010,6 +1100,22 @@ public enum PrivilegedDeleteEngine {
     }
 
     private static func executeRestoreQuarantine(
+        manifest: PrivilegedManifest,
+        context: Context
+    ) -> PrivilegedDeleteResponse {
+        do {
+            return try RootQuarantineStore.withExclusiveLock(
+                quarantineRoot: context.quarantineRoot,
+                expectedOwnerUID: context.ownerUIDForQuarantine
+            ) {
+                executeRestoreQuarantineLocked(manifest: manifest, context: context)
+            }
+        } catch {
+            return PrivilegedDeleteResponse(results: [], fatalError: "Не удалось заблокировать журнал карантина: \(error.localizedDescription)")
+        }
+    }
+
+    private static func executeRestoreQuarantineLocked(
         manifest: PrivilegedManifest,
         context: Context
     ) -> PrivilegedDeleteResponse {
@@ -1065,14 +1171,15 @@ public enum PrivilegedDeleteEngine {
                     trashedPath: nil,
                     success: true,
                     error: nil,
-                    sizeBytes: item.sizeBytes
+                    sizeBytes: item.sizeBytes,
+                    outcome: .trashed
                 ))
             } catch let err as DescriptorError {
-                results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0, outcome: .failed))
             } catch let err as PrivilegedPolicyError {
-                results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0, outcome: .failed))
             } catch {
-                results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0, outcome: .failed))
             }
         }
 
@@ -1084,11 +1191,35 @@ public enum PrivilegedDeleteEngine {
             }
         }
 
-        try? RootQuarantineStore.save(journal, quarantineRoot: context.quarantineRoot, expectedOwnerUID: context.ownerUIDForQuarantine)
+        do {
+            try RootQuarantineStore.save(journal, quarantineRoot: context.quarantineRoot, expectedOwnerUID: context.ownerUIDForQuarantine)
+        } catch {
+            return PrivilegedDeleteResponse(
+                results: results,
+                fatalError: "Файлы обработаны, но не удалось обновить журнал карантина: \(error.localizedDescription)",
+                quarantineBatchID: batchID
+            )
+        }
         return PrivilegedDeleteResponse(results: results, fatalError: nil, quarantineBatchID: batchID)
     }
 
     private static func executePurgeQuarantine(
+        manifest: PrivilegedManifest,
+        context: Context
+    ) -> PrivilegedDeleteResponse {
+        do {
+            return try RootQuarantineStore.withExclusiveLock(
+                quarantineRoot: context.quarantineRoot,
+                expectedOwnerUID: context.ownerUIDForQuarantine
+            ) {
+                executePurgeQuarantineLocked(manifest: manifest, context: context)
+            }
+        } catch {
+            return PrivilegedDeleteResponse(results: [], fatalError: "Не удалось заблокировать журнал карантина: \(error.localizedDescription)")
+        }
+    }
+
+    private static func executePurgeQuarantineLocked(
         manifest: PrivilegedManifest,
         context: Context
     ) -> PrivilegedDeleteResponse {
@@ -1131,16 +1262,30 @@ public enum PrivilegedDeleteEngine {
                 for iIdx in journal.batches[bIdx].items.indices where journal.batches[bIdx].items[iIdx].isActive {
                     journal.batches[bIdx].items[iIdx].purgedAt = now
                     let item = journal.batches[bIdx].items[iIdx]
-                    results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: true, error: nil, sizeBytes: item.sizeBytes))
+                    results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: true, error: nil, sizeBytes: item.sizeBytes, outcome: .permanentlyDeleted))
+                }
+            } catch DescriptorError.notFound {
+                for iIdx in journal.batches[bIdx].items.indices where journal.batches[bIdx].items[iIdx].isActive {
+                    journal.batches[bIdx].items[iIdx].purgedAt = now
+                    let item = journal.batches[bIdx].items[iIdx]
+                    results.append(PrivilegedDeleteItemResult(originalPath: item.originalPath, trashedPath: nil, success: false, error: nil, sizeBytes: 0, outcome: .absent))
                 }
             } catch let err as DescriptorError {
-                results.append(PrivilegedDeleteItemResult(originalPath: batchUUID, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: batchUUID, trashedPath: nil, success: false, error: err.localizedDescription, sizeBytes: 0, outcome: .failed))
             } catch {
-                results.append(PrivilegedDeleteItemResult(originalPath: batchUUID, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0))
+                results.append(PrivilegedDeleteItemResult(originalPath: batchUUID, trashedPath: nil, success: false, error: error.localizedDescription, sizeBytes: 0, outcome: .failed))
             }
         }
 
-        try? RootQuarantineStore.save(journal, quarantineRoot: context.quarantineRoot, expectedOwnerUID: context.ownerUIDForQuarantine)
+        do {
+            try RootQuarantineStore.save(journal, quarantineRoot: context.quarantineRoot, expectedOwnerUID: context.ownerUIDForQuarantine)
+        } catch {
+            return PrivilegedDeleteResponse(
+                results: results,
+                fatalError: "Карантин очищен, но не удалось сохранить журнал: \(error.localizedDescription)",
+                quarantineBatchID: manifest.batchID
+            )
+        }
         return PrivilegedDeleteResponse(results: results, fatalError: nil, quarantineBatchID: manifest.batchID)
     }
 

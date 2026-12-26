@@ -61,10 +61,10 @@ struct ReceiptCardView: View {
 
                 Divider()
 
-                if let obs = receipt.primaryObservation, let before = obs.before, let after = obs.after {
-                    VStack(alignment: .leading, spacing: 8) {
+                if !receipt.observations.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("Свободно на томе (\(obs.volumeName))")
+                            Text(receipt.observations.count > 1 ? "Свободно на затронутых томах" : "Свободно на томе")
                                 .font(DesignMetrics.metaFont)
                                 .foregroundStyle(palette.muted)
                             Spacer()
@@ -76,26 +76,44 @@ struct ReceiptCardView: View {
                             }
                         }
 
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(RUFormat.bytes(before))
-                                .font(.system(size: 24, weight: .bold).monospacedDigit())
-                                .foregroundStyle(palette.ink)
-                            Image(systemName: "arrow.right")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.muted)
-                            Text(RUFormat.bytes(after))
-                                .font(.system(size: 24, weight: .bold).monospacedDigit())
-                                .foregroundStyle(palette.ink)
-                            Spacer()
-                            let deltaColor: Color = {
-                                guard let d = obs.delta else { return palette.muted }
-                                if d > 0 { return palette.evidence }
-                                if d < 0 { return palette.review }
-                                return palette.ink
-                            }()
-                            Text(OperationReceipt.formattedSignedDelta(obs.delta))
-                                .font(.system(size: 22, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(deltaColor)
+                        ForEach(Array(receipt.observations.enumerated()), id: \.offset) { _, obs in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(obs.volumeName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.muted)
+                                if let before = obs.before, let after = obs.after {
+                                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                        Text(RUFormat.bytes(before))
+                                            .font(.system(size: 22, weight: .bold).monospacedDigit())
+                                            .foregroundStyle(palette.ink)
+                                        Image(systemName: "arrow.right")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(palette.muted)
+                                        Text(RUFormat.bytes(after))
+                                            .font(.system(size: 22, weight: .bold).monospacedDigit())
+                                            .foregroundStyle(palette.ink)
+                                        Spacer()
+                                        let deltaColor: Color = {
+                                            guard let d = obs.delta else { return palette.muted }
+                                            if d > 0 { return palette.evidence }
+                                            if d < 0 { return palette.review }
+                                            return palette.ink
+                                        }()
+                                        Text(OperationReceipt.formattedSignedDelta(obs.delta))
+                                            .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(deltaColor)
+                                    }
+                                    if let lateAfter = obs.lateAfter, let lateDate = obs.lateMeasuredAt {
+                                        Text("Повторный замер (\(RUFormat.shortDate(lateDate))): \(RUFormat.bytes(lateAfter)) (\(OperationReceipt.formattedSignedDelta(obs.lateDelta)))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(palette.muted)
+                                    }
+                                } else {
+                                    Text("Замер свободного места недоступен (том отключён или UUID не подтверждён)")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.muted)
+                                }
+                            }
                         }
                     }
                 }
@@ -105,10 +123,17 @@ struct ReceiptCardView: View {
                     .foregroundStyle(palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if let opError = receipt.operationError {
+                    Text(opError)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.irreversible)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if !receipt.itemNames.isEmpty {
                     DisclosureGroup(isExpanded: $showItems) {
                         VStack(alignment: .leading, spacing: 4) {
-                            ForEach(receipt.itemNames.prefix(12), id: \.self) { name in
+                            ForEach(Array(receipt.itemNames.prefix(12).enumerated()), id: \.offset) { _, name in
                                 Text("• \(name)")
                                     .font(DesignMetrics.metaFont)
                                     .foregroundStyle(palette.muted)
@@ -131,10 +156,10 @@ struct ReceiptCardView: View {
 
                 if !receipt.errorSamples.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Ошибки (\(receipt.failed)):")
+                        Text("Ошибки (\(max(receipt.failed, receipt.errorSamples.count))):")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(palette.irreversible)
-                        ForEach(receipt.errorSamples.prefix(4), id: \.self) { err in
+                        ForEach(Array(receipt.errorSamples.prefix(4).enumerated()), id: \.offset) { _, err in
                             Text(err)
                                 .font(.caption2)
                                 .foregroundStyle(palette.muted)

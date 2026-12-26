@@ -105,7 +105,8 @@ extension ScannerStore {
 
     private struct ScanResult: Sendable {
         let snapshot: SavedScanSnapshot
-        let history: [ScanHistoryRecord]
+        let sizeIndex: ScanSizeIndex
+        let historyRecord: ScanHistoryRecord
         let growth: [ScanGrowthItem]
     }
 
@@ -113,6 +114,7 @@ extension ScannerStore {
         guard !isScanning else { return }
         let flag = CancelFlag()
         let currentSettings = settings
+        let startMutationVersion = diskMutationVersion
         scanFlag = flag
         isScanning = true
         isStoppingScan = false
@@ -126,7 +128,7 @@ extension ScannerStore {
             let result = Self.performScan(settings: currentSettings, flag: flag) { phase, count, fraction in
                 Task { @MainActor in store.value?.showProgress(phase: phase, count: count, fraction: fraction) }
             }
-            await store.value?.finishScan(result)
+            await store.value?.finishScan(result, startMutationVersion: startMutationVersion)
         }
     }
 
@@ -147,7 +149,7 @@ extension ScannerStore {
         scanProgress = max(scanProgress, fraction)
     }
 
-    private func finishScan(_ result: ScanResult?) {
+    private func finishScan(_ result: ScanResult?, startMutationVersion: Int) {
         scanFlag = nil
         isScanning = false
         isStoppingScan = false
@@ -157,8 +159,42 @@ extension ScannerStore {
             showToast("Сканирование остановлено, прежние результаты сохранены")
             return
         }
+        // Discard stale scan BEFORE saving or publishing if a deletion/Undo mutated files mid-scan (`#25`).
+        guard diskMutationVersion == startMutationVersion else {
+            scanPhase = "Снимок устарел из-за удаления во время скана"
+            scanProgress = 0
+            showToast("Во время сканирования изменялись файлы — устаревший результат отклонён, запустите скан повторно")
+            return
+        }
+
         scanGeneration += 1
         let snapshot = result.snapshot
+        SnapshotWriter.shared.save(snapshot)
+        let sizeIndex = result.sizeIndex
+        let historyRecord = result.historyRecord
+        let replayEnabledNow = settings.storageTimelineEnabled
+        let fdaNow = CleanupService.hasFullDiskAccess()
+        Task.detached(priority: .utility) { [weak self] in
+            ScanGrowth.save(sizeIndex)
+            ScanCacheStore.appendScanHistory(historyRecord)
+            let updatedHistory = ScanCacheStore.loadScanHistory()
+            var updatedTimeline: [StorageTimelineSnapshot]?
+            var updatedRegrowth: RegrowthArchive?
+            if replayEnabledNow, let keyData = StorageTimelineStore.loadOrCreateKey() {
+                let freeBytes = DiskOverview.readCurrentVolume().freeBytes
+                let daySnap = StorageTimeline.buildSnapshot(from: sizeIndex, scopeFDA: fdaNow, freeBytes: freeBytes, keyData: keyData)
+                let archive = StorageTimeline.appending(daySnap, to: StorageTimelineStore.loadArchive())
+                StorageTimelineStore.saveArchive(archive)
+                updatedTimeline = archive.snapshots
+
+                var regrowth = RegrowthStore.load()
+                RegrowthTracker.observeScan(currentSizesByPath: sizeIndex.sizes, at: snapshot.savedAt, into: &regrowth, keyData: keyData)
+                RegrowthStore.save(regrowth)
+                updatedRegrowth = regrowth
+            }
+            await self?.applyPostScanHistory(history: updatedHistory, timeline: updatedTimeline, regrowth: updatedRegrowth)
+        }
+
         apps = snapshot.apps
         clutter = snapshot.clutter
         steamAudit = snapshot.steamAudit
@@ -168,10 +204,7 @@ extension ScannerStore {
         trashBytes = snapshot.trashBytes
         lastScanDuration = snapshot.durationSeconds
         lastScanDate = snapshot.savedAt
-        scanHistory = result.history
         growth = result.growth
-        timelineSnapshots = StorageTimelineStore.loadArchive().snapshots
-        regrowthArchive = RegrowthStore.load()
         loadedFromCache = false
         hasCompletedScan = true
         scanProgress = 1.0
@@ -179,6 +212,20 @@ extension ScannerStore {
         refreshTotals()
         SoundEngine.shared.trigger(.scan, operationID: "scan-\(scanGeneration)", settings: settings)
         showToast(String(format: "Скан завершён за %.1f сек и сохранён", snapshot.durationSeconds))
+    }
+
+    private func applyPostScanHistory(
+        history: [ScanHistoryRecord],
+        timeline: [StorageTimelineSnapshot]?,
+        regrowth: RegrowthArchive?
+    ) {
+        scanHistory = history
+        if let timeline, settings.storageTimelineEnabled {
+            timelineSnapshots = timeline
+        }
+        if let regrowth, settings.storageTimelineEnabled {
+            regrowthArchive = regrowth
+        }
     }
 
     nonisolated private static func performScan(
@@ -226,34 +273,20 @@ extension ScannerStore {
             appInternalAudits: audits,
             trashBytes: trash
         )
-        SnapshotWriter.shared.save(snapshot)
 
         let sizes = ScanSizeIndex(snapshot: snapshot)
         let growth = ScanGrowth.load().map { ScanGrowth.compare(previous: $0, current: sizes) } ?? []
-        ScanGrowth.save(sizes)
-
-        if settings.storageTimelineEnabled, let keyData = StorageTimelineStore.loadOrCreateKey() {
-            let fda = CleanupService.hasFullDiskAccess()
-            let freeBytes = DiskOverview.readCurrentVolume().freeBytes
-            let daySnap = StorageTimeline.buildSnapshot(from: sizes, scopeFDA: fda, freeBytes: freeBytes, keyData: keyData)
-            let updated = StorageTimeline.appending(daySnap, to: StorageTimelineStore.loadArchive())
-            StorageTimelineStore.saveArchive(updated)
-
-            var regrowth = RegrowthStore.load()
-            RegrowthTracker.observeScan(currentSizesByPath: sizes.sizes, at: snapshot.savedAt, into: &regrowth, keyData: keyData)
-            RegrowthStore.save(regrowth)
-        }
 
         let totals = ScanSummary(apps: foundApps, clutter: foundClutter, audits: [], localGames: games)
-        ScanCacheStore.appendScanHistory(ScanHistoryRecord(
+        let historyRecord = ScanHistoryRecord(
             date: snapshot.savedAt,
             durationSeconds: snapshot.durationSeconds,
             appsCount: foundApps.count,
             clutterCount: foundClutter.count,
             reclaimableBytes: (totals.reclaimable[.mustDelete] ?? 0) + (totals.reclaimable[.recommended] ?? 0),
             freeDiskBytes: DiskOverview.readCurrentVolume().freeBytes
-        ))
-        return ScanResult(snapshot: snapshot, history: ScanCacheStore.loadScanHistory(), growth: growth)
+        )
+        return ScanResult(snapshot: snapshot, sizeIndex: sizes, historyRecord: historyRecord, growth: growth)
     }
 
     // MARK: - Partial refreshes
@@ -412,16 +445,40 @@ extension ScannerStore {
     }
 }
 
-/// Writes `last-scan.json` in order: a slow older write can no longer land after a newer one.
-final class SnapshotWriter: Sendable {
+/// Writes `last-scan.json` in strict monotonic order so a slow older write can never land after a newer one (`#25`).
+final class SnapshotWriter: @unchecked Sendable {
     static let shared = SnapshotWriter()
     private let queue = DispatchQueue(label: "com.appcleanerpro.snapshot", qos: .utility)
+    private let lock = NSLock()
+    private var version: Int = 0
 
     func save(_ snapshot: SavedScanSnapshot) {
-        queue.async { ScanCacheStore.save(snapshot) }
+        lock.lock()
+        version += 1
+        let myVersion = version
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = (myVersion == self.version)
+            self.lock.unlock()
+            guard current else { return }
+            ScanCacheStore.save(snapshot)
+        }
     }
 
     func clear() {
-        queue.async { ScanCacheStore.clear() }
+        lock.lock()
+        version += 1
+        let myVersion = version
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = (myVersion == self.version)
+            self.lock.unlock()
+            guard current else { return }
+            ScanCacheStore.clear()
+        }
     }
 }

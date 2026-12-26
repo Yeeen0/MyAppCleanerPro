@@ -45,6 +45,11 @@ public final class ScannerStore {
     public var isStoppingScan: Bool = false
     public var isDeleting: Bool = false
     public var isStoppingDeletion: Bool = false
+    public var isUndoing: Bool = false
+    public var isPurgingQuarantine: Bool = false
+    public var hasLoadedQuarantineBatches: Bool = false
+    /// Unified file-mutation lock across deletion, Undo, quarantine purge, and empty trash (`#12`).
+    public var isMutatingFiles: Bool { isDeleting || isUndoing || isPurgingQuarantine }
     public var deletion = DeletionProgress()
     public var hasCompletedScan: Bool = false
     /// True for the short moment between launch and the saved scan appearing on screen.

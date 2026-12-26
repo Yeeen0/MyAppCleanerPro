@@ -44,8 +44,20 @@ public struct ScanSummary: Equatable, Sendable {
                 )
             } else if !app.relatedFiles.isEmpty {
                 for file in app.relatedFiles where !file.isProtected && file.sizeBytes > 0 {
+                    // #18: For safe/recommended reclaimable totals, count ONLY actually eligible proven, selected,
+                    // non-shared, non-project files so Dashboard never overstates safe cleanup!
+                    let isEligibleForSafeTier = file.isSelected
+                        && file.provenance.isProven
+                        && file.sharedOtherOwners.isEmpty
+                        && !file.riskCategory.isUserProjectOrLibrary
+                    let effectiveCategory: SafetyCategory = {
+                        if (app.category == .mustDelete || app.category == .recommended) && !isEligibleForSafeTier {
+                            return .review
+                        }
+                        return app.category
+                    }()
                     reclaimableContributions.append(
-                        PathContribution(path: file.url.standardizedFileURL.path, sizeBytes: file.sizeBytes, category: app.category)
+                        PathContribution(path: file.url.standardizedFileURL.path, sizeBytes: file.sizeBytes, category: effectiveCategory)
                     )
                 }
             } else if app.totalBytes > 0 {

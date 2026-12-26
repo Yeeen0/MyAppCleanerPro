@@ -60,6 +60,8 @@ public struct DeletionReport: Sendable {
     public fileprivate(set) var quarantineBatchID: UUID? = nil
     public fileprivate(set) var quarantinedCount: Int = 0
     public fileprivate(set) var permanentlyDeletedCount: Int = 0
+    public fileprivate(set) var absentCount: Int = 0
+    public fileprivate(set) var operationError: String? = nil
     public fileprivate(set) var errors: [String] = []
     public fileprivate(set) var stubCount = 0
     public fileprivate(set) var stubBytes: Int64 = 0
@@ -109,6 +111,7 @@ public enum DeletionRunner {
 
         report.removedPaths = Set(local.movedURLs.map { $0.standardizedFileURL.path })
         report.trashed = local.batch?.records ?? []
+        report.absentCount = local.absentURLs.count
         if job.permanent {
             report.permanentlyDeletedCount = local.movedURLs.count
         }
@@ -131,7 +134,8 @@ public enum DeletionRunner {
                     into: &report
                 )
             } else {
-                report.errors.append("Нет прав доступа, а helper-модуль macguard-smc не найден.")
+                report.operationError = "Нет прав доступа, а helper-модуль macguard-smc не найден."
+                report.errors.append(report.operationError!)
             }
         }
         report.wasCancelled = isCancelled()
@@ -139,13 +143,19 @@ public enum DeletionRunner {
 
         if !report.removedPaths.isEmpty {
             let signedDelta = report.volumeObservations.first?.delta
-            let delta: Int64? = job.permanent ? signedDelta.map { max(0, $0) } : nil
+            // Preserve signed volume delta (including negative external writes, `#16`) and record quarantine distinctly!
+            let delta: Int64? = job.permanent ? signedDelta : nil
             report.volumeDeltaBytes = delta
+            let actionKind: CleanupActionKind = {
+                if job.permanent { return .permanentlyDeleted }
+                if report.quarantinedCount > 0 && report.trashed.isEmpty { return .quarantined }
+                return .movedToTrash
+            }()
             CleanupService.appendHistory(CleanupHistoryEntry(
                 itemCount: report.removedPaths.count,
                 freedBytes: report.freedBytes,
                 summary: job.summary,
-                actionKind: job.permanent ? .permanentlyDeleted : .movedToTrash,
+                actionKind: actionKind,
                 volumeDeltaBytes: delta
             ))
         }
@@ -174,22 +184,35 @@ public enum DeletionRunner {
             helperPath: helper, manifest: manifest, isCancelled: isCancelled, onProgress: onProgress
         )
         // Stopping on request is not an error worth an alert.
-        if let fatal = response.fatalError, !isCancelled() { report.errors.append(fatal) }
+        if let fatal = response.fatalError, !isCancelled() {
+            report.operationError = fatal
+            report.errors.append(fatal)
+        }
         if let batchID = response.quarantineBatchID {
             report.quarantineBatchID = batchID
         }
         for result in response.results {
             let original = URL(fileURLWithPath: result.originalPath)
-            if result.success {
+            switch result.outcome {
+            case .absent:
+                report.absentCount += 1
+            case .quarantined:
                 report.removedPaths.insert(original.standardizedFileURL.path)
                 report.freedBytes += result.sizeBytes
-                if job.permanent {
-                    report.permanentlyDeletedCount += 1
-                } else {
-                    report.quarantinedCount += 1
+                report.quarantinedCount += 1
+            case .permanentlyDeleted:
+                report.removedPaths.insert(original.standardizedFileURL.path)
+                report.freedBytes += result.sizeBytes
+                report.permanentlyDeletedCount += 1
+            case .trashed:
+                report.removedPaths.insert(original.standardizedFileURL.path)
+                report.freedBytes += result.sizeBytes
+            case .skipped:
+                report.stubCount += 1
+            case .failed, .pending:
+                if let error = result.error {
+                    report.errors.append("\(original.lastPathComponent): \(error)")
                 }
-            } else if let error = result.error {
-                report.errors.append("\(original.lastPathComponent): \(error)")
             }
         }
     }

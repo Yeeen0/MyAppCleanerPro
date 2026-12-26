@@ -22,23 +22,103 @@ struct UndoStateDelta: Sendable {
 /// One undoable deletion (standard ~/.Trash batch and/or private root quarantine batch).
 public struct UndoEntry: Identifiable, Sendable {
     public let id: UUID
+    public let planID: UUID?
+    public let date: Date
     public let summary: String
     public let batch: TrashBatch?
     public let quarantineBatchID: UUID?
     let generation: Int
     let delta: UndoStateDelta?
 
-    public var isRestorable: Bool {
-        if let batch, batch.records.contains(where: {
+    init(
+        id: UUID,
+        planID: UUID? = nil,
+        date: Date = Date(),
+        summary: String,
+        batch: TrashBatch?,
+        quarantineBatchID: UUID?,
+        generation: Int,
+        delta: UndoStateDelta?
+    ) {
+        self.id = id
+        self.planID = planID
+        self.date = date
+        self.summary = summary
+        self.batch = batch
+        self.quarantineBatchID = quarantineBatchID
+        self.generation = generation
+        self.delta = delta
+    }
+
+    public var isTrashRestorable: Bool {
+        guard let batch else { return false }
+        return batch.records.contains {
             MetadataHelper.entryExists(atPath: $0.trashedURL.path)
                 && !MetadataHelper.entryExists(atPath: $0.originalURL.path)
-        }) {
-            return true
         }
-        if quarantineBatchID != nil {
-            return true
+    }
+
+    public var isRestorable: Bool {
+        isTrashRestorable || quarantineBatchID != nil
+    }
+
+    public func isRestorable(activeQuarantineIDs: Set<UUID>, hasLoadedQuarantine: Bool) -> Bool {
+        if isTrashRestorable { return true }
+        guard let qID = quarantineBatchID else { return false }
+        if !hasLoadedQuarantine { return true }
+        return activeQuarantineIDs.contains(qID)
+    }
+}
+
+/// Combines persisted Trash+Quarantine entries with live root quarantine records into a single
+/// chronologically ordered Undo stack (`#11`) so mixed Trash+Quarantine survives restarts as ONE command.
+public enum UndoStackMerger {
+    public static func merge(
+        persisted: [PersistedTrashUndoEntry],
+        quarantine: [QuarantineBatchRecord],
+        maxEntries: Int = 20
+    ) -> [UndoEntry] {
+        let activeQIDs = Set(quarantine.filter { !$0.activeItems.isEmpty }.map(\.id))
+        var linkedQIDs = Set<UUID>()
+        var combined: [UndoEntry] = []
+
+        for entry in persisted {
+            if let qID = entry.quarantineBatchID {
+                linkedQIDs.insert(qID)
+            }
+            let liveBatch = entry.isTrashRestorable ? entry.toTrashBatch() : nil
+            let liveQID = entry.quarantineBatchID.flatMap { activeQIDs.contains($0) ? $0 : nil }
+            guard liveBatch != nil || liveQID != nil else { continue }
+            combined.append(UndoEntry(
+                id: entry.id,
+                planID: entry.planID,
+                date: entry.date,
+                summary: entry.summary,
+                batch: liveBatch,
+                quarantineBatchID: liveQID,
+                generation: -1,
+                delta: nil
+            ))
         }
-        return false
+
+        for qBatch in quarantine where !qBatch.activeItems.isEmpty && !linkedQIDs.contains(qBatch.id) {
+            combined.append(UndoEntry(
+                id: qBatch.id,
+                planID: nil,
+                date: qBatch.createdAt,
+                summary: qBatch.summary,
+                batch: nil,
+                quarantineBatchID: qBatch.id,
+                generation: -1,
+                delta: nil
+            ))
+        }
+
+        combined.sort { lhs, rhs in
+            if lhs.date != rhs.date { return lhs.date < rhs.date }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        return Array(combined.suffix(maxEntries))
     }
 }
 
@@ -52,8 +132,8 @@ extension ScannerStore {
 
     /// Executes one or more strictly separated `DeletionPlan` snapshots in sequence (e.g., Trash vs ~/.Trash permanent).
     public func executePlans(_ rawPlans: [DeletionPlan]) {
-        guard !isDeleting else {
-            showToast("Удаление уже выполняется. Дождитесь завершения или нажмите «Остановить».")
+        guard !isMutatingFiles else {
+            showToast("Операция с файлами уже выполняется. Дождитесь завершения или нажмите «Остановить».")
             return
         }
         let plans = rawPlans.filter { !$0.isEmpty }
@@ -177,7 +257,8 @@ extension ScannerStore {
         var newReceipts: [OperationReceipt] = []
 
         for (report, job) in runs {
-            let trashBatch = report.trashed.isEmpty ? nil : TrashBatch(summary: job.summary, records: report.trashed)
+            let now = Date()
+            let trashBatch = report.trashed.isEmpty ? nil : TrashBatch(date: now, summary: job.summary, records: report.trashed)
             var linkedUndoID: UUID? = nil
             if trashBatch != nil || report.quarantineBatchID != nil {
                 let delta = captureUndoDelta(for: report.removedPaths)
@@ -185,6 +266,8 @@ extension ScannerStore {
                 linkedUndoID = entryID
                 undoStack.append(UndoEntry(
                     id: entryID,
+                    planID: job.plan?.id,
+                    date: now,
                     summary: job.summary,
                     batch: trashBatch,
                     quarantineBatchID: report.quarantineBatchID,
@@ -196,7 +279,10 @@ extension ScannerStore {
 
             let targetCount = job.targets.count
             let succeeded = report.trashed.count + report.quarantinedCount + report.permanentlyDeletedCount
-            let remaining = max(0, targetCount - succeeded - report.errors.count)
+            let itemErrorsCount = report.operationError != nil
+                ? max(0, report.errors.count - 1)
+                : report.errors.count
+            let remaining = max(0, targetCount - succeeded - report.absentCount - report.stubCount - itemErrorsCount)
             let itemNames = report.removedPaths.map { URL(fileURLWithPath: $0).lastPathComponent }.sorted()
             let receipt = OperationReceipt(
                 planID: job.plan?.id ?? UUID(),
@@ -206,13 +292,15 @@ extension ScannerStore {
                 movedToTrash: report.trashed.count,
                 quarantined: report.quarantinedCount,
                 permanentlyDeleted: report.permanentlyDeletedCount,
-                failed: report.errors.count,
+                absentCount: report.absentCount,
+                failed: itemErrorsCount,
                 skipped: report.stubCount,
                 remaining: remaining,
                 processedAllocatedBytes: report.freedBytes,
                 observations: report.volumeObservations,
                 cancelled: report.wasCancelled,
                 needsFDA: report.needsFDA,
+                operationError: report.operationError,
                 itemNames: itemNames,
                 errorSamples: Array(report.errors.prefix(8))
             )
@@ -223,11 +311,15 @@ extension ScannerStore {
             anyNeedsFDA = anyNeedsFDA || report.needsFDA
         }
 
+        // After any permanent deletion (including emptyTrash), prune Undo Trash records whose trashed file is gone (`#12`).
+        if runs.contains(where: { $0.1.permanent && $0.0.permanentlyDeletedCount > 0 }) {
+            pruneVanishedTrashUndoRecords()
+        }
+
         if !newReceipts.isEmpty {
             receipts.insert(contentsOf: newReceipts.reversed(), at: 0)
             if receipts.count > 40 { receipts = Array(receipts.prefix(40)) }
-            let toSave = receipts
-            Task.detached(priority: .utility) { OperationReceiptStore.save(toSave) }
+            OperationReceiptStore.saveSerialized(receipts)
             if let mostRecent = newReceipts.last {
                 latestReceipt = mostRecent
                 scheduleSinglePostOpResample(for: mostRecent)
@@ -239,9 +331,13 @@ extension ScannerStore {
         removeFromState(allRemoved)
         history = CleanupService.loadHistory()
         if !allRemoved.isEmpty {
-            let cue: SoundCueKind = runs.contains(where: { $0.1.permanent && $0.0.permanentlyDeletedCount > 0 }) ? .delete : .trash
-            let opID = newReceipts.last?.planID.uuidString ?? UUID().uuidString
-            SoundEngine.shared.trigger(cue, operationID: opID, settings: settings)
+            let anyFailed = !allErrors.isEmpty
+            let anyCancelled = runs.contains(where: { $0.0.wasCancelled })
+            if !anyFailed && !anyCancelled {
+                let cue: SoundCueKind = runs.contains(where: { $0.1.permanent && $0.0.permanentlyDeletedCount > 0 }) ? .delete : .trash
+                let opID = newReceipts.last?.planID.uuidString ?? UUID().uuidString
+                SoundEngine.shared.trigger(cue, operationID: opID, settings: settings)
+            }
 
             if settings.storageTimelineEnabled {
                 let cleanedPairs: [(path: String, bytes: Int64)] = runs.flatMap { report, job in
@@ -276,31 +372,41 @@ extension ScannerStore {
         }
     }
 
+    private var activeQuarantineIDs: Set<UUID> {
+        Set(quarantineBatches.filter { !$0.activeItems.isEmpty }.map(\.id))
+    }
+
+    func isEntryRestorable(_ entry: UndoEntry) -> Bool {
+        entry.isRestorable(activeQuarantineIDs: activeQuarantineIDs, hasLoadedQuarantine: hasLoadedQuarantineBatches)
+    }
+
     public var topRestorableUndoID: UUID? {
-        undoStack.last(where: \.isRestorable)?.id
+        undoStack.last(where: { isEntryRestorable($0) })?.id
     }
 
     public func canUndoReceipt(_ receipt: OperationReceipt) -> Bool {
-        guard !isDeleting, let undoID = receipt.undoEntryID else { return false }
+        guard !isMutatingFiles, let undoID = receipt.undoEntryID else { return false }
         return topRestorableUndoID == undoID
     }
 
     public func undoReceipt(_ receipt: OperationReceipt) {
-        guard canUndoReceipt(receipt) else {
-            showToast("Эта операция больше не на вершине стека возврата")
+        guard let undoID = receipt.undoEntryID else {
+            showToast("Эта операция не поддерживает возврат")
             return
         }
         latestReceipt = nil
         presentedReceipt = nil
-        undoLastDeletion()
+        undoLastDeletion(expectedID: undoID)
     }
 
     public func resampleReceipt(_ receipt: OperationReceipt) {
+        guard !isMutatingFiles else { return }
         let obs = receipt.observations
         let receiptID = receipt.id
+        let expectedMutation = diskMutationVersion
         Task.detached(priority: .utility) { [weak self] in
             let updated = VolumeSampler.resample(observations: obs)
-            await self?.applyResampledObservations(updated, forReceiptID: receiptID)
+            await self?.applyResampledObservations(updated, forReceiptID: receiptID, expectedMutationVersion: expectedMutation)
         }
     }
 
@@ -308,20 +414,22 @@ extension ScannerStore {
         receiptResampleTask?.cancel()
         let obs = receipt.observations
         let receiptID = receipt.id
+        let expectedMutation = diskMutationVersion
         receiptResampleTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard !Task.isCancelled else { return }
             let updated = await Task.detached(priority: .utility) { VolumeSampler.resample(observations: obs) }.value
             guard !Task.isCancelled else { return }
-            self?.applyResampledObservations(updated, forReceiptID: receiptID)
+            self?.applyResampledObservations(updated, forReceiptID: receiptID, expectedMutationVersion: expectedMutation)
         }
     }
 
-    private func applyResampledObservations(_ updated: [VolumeObservation], forReceiptID id: UUID) {
+    private func applyResampledObservations(_ updated: [VolumeObservation], forReceiptID id: UUID, expectedMutationVersion: Int) {
+        // Never contaminate a prior receipt after an Undo, Purge, or subsequent deletion (`#16`).
+        guard diskMutationVersion == expectedMutationVersion, !isMutatingFiles else { return }
         if let idx = receipts.firstIndex(where: { $0.id == id }) {
             receipts[idx] = receipts[idx].withUpdatedObservations(updated)
-            let toSave = receipts
-            Task.detached(priority: .utility) { OperationReceiptStore.save(toSave) }
+            OperationReceiptStore.saveSerialized(receipts)
         }
         if latestReceipt?.id == id {
             latestReceipt = latestReceipt?.withUpdatedObservations(updated)
@@ -497,13 +605,15 @@ extension ScannerStore {
 
     // MARK: - Persistent Undo & Root Quarantine
 
-    public var canUndo: Bool { undoStack.contains(where: \.isRestorable) && !isDeleting }
+    public var canUndo: Bool {
+        !isMutatingFiles && undoStack.contains(where: { isEntryRestorable($0) })
+    }
 
     func loadPersistedUndoAndQuarantine() {
         Task.detached(priority: .utility) { [weak self] in
             let persistedTrash = UserUndoJournalStore.load()
             let quarantineLoaded: [QuarantineBatchRecord]
-            switch RootQuarantineStore.load() {
+            switch RootQuarantineStore.loadForCurrentUser() {
             case .loaded(let journal):
                 let uid = getuid()
                 quarantineLoaded = journal.batches.filter { $0.ownerUID == uid && !$0.activeItems.isEmpty }
@@ -516,44 +626,61 @@ extension ScannerStore {
 
     private func applyPersistedUndo(trashEntries: [PersistedTrashUndoEntry], quarantine: [QuarantineBatchRecord]) {
         quarantineBatches = quarantine
-        guard undoStack.isEmpty else { return }
-        var restored: [UndoEntry] = trashEntries.map { entry in
-            UndoEntry(
-                id: entry.id,
-                summary: entry.summary,
-                batch: entry.toTrashBatch(),
-                quarantineBatchID: nil,
-                generation: -1,
-                delta: nil
-            )
+        hasLoadedQuarantineBatches = true
+        let loadedMerged = UndoStackMerger.merge(persisted: trashEntries, quarantine: quarantine)
+        if undoStack.isEmpty {
+            undoStack = loadedMerged
+        } else {
+            // Preserve any new Undo entries created during the brief startup load window.
+            let existingIDs = Set(undoStack.map(\.id))
+            let combined = (loadedMerged.filter { !existingIDs.contains($0.id) } + undoStack)
+                .sorted { $0.date < $1.date }
+            undoStack = Array(combined.suffix(20))
         }
-        for qBatch in quarantine {
-            restored.append(UndoEntry(
-                id: qBatch.id,
-                summary: qBatch.summary,
-                batch: nil,
-                quarantineBatchID: qBatch.id,
-                generation: -1,
-                delta: nil
-            ))
-        }
-        undoStack = Array(restored.suffix(20))
     }
 
     func persistUndoJournal() {
         let persisted = undoStack.compactMap { entry -> PersistedTrashUndoEntry? in
-            guard let batch = entry.batch else { return nil }
-            return PersistedTrashUndoEntry(id: batch.id, date: batch.date, summary: batch.summary, records: batch.records)
+            let recs = entry.batch?.records ?? []
+            guard !recs.isEmpty || entry.quarantineBatchID != nil else { return nil }
+            return PersistedTrashUndoEntry(
+                id: entry.id,
+                planID: entry.planID,
+                date: entry.date,
+                summary: entry.summary,
+                records: recs,
+                quarantineBatchID: entry.quarantineBatchID
+            )
         }
-        Task.detached(priority: .utility) {
-            UserUndoJournalStore.save(persisted)
+        UserUndoJournalStore.saveSerialized(persisted)
+    }
+
+    private func pruneVanishedTrashUndoRecords() {
+        undoStack = undoStack.compactMap { entry in
+            let survivingRecords = entry.batch?.records.filter {
+                MetadataHelper.entryExists(atPath: $0.trashedURL.path)
+            } ?? []
+            let nextBatch = survivingRecords.isEmpty
+                ? nil
+                : TrashBatch(id: entry.id, date: entry.date, summary: entry.summary, records: survivingRecords)
+            guard nextBatch != nil || entry.quarantineBatchID != nil else { return nil }
+            return UndoEntry(
+                id: entry.id,
+                planID: entry.planID,
+                date: entry.date,
+                summary: entry.summary,
+                batch: nextBatch,
+                quarantineBatchID: entry.quarantineBatchID,
+                generation: entry.generation,
+                delta: entry.delta
+            )
         }
     }
 
     public func refreshQuarantineBatches() {
         Task.detached(priority: .utility) { [weak self] in
             let batches: [QuarantineBatchRecord]
-            switch RootQuarantineStore.load() {
+            switch RootQuarantineStore.loadForCurrentUser() {
             case .loaded(let journal):
                 let uid = getuid()
                 batches = journal.batches.filter { $0.ownerUID == uid && !$0.activeItems.isEmpty }
@@ -566,25 +693,65 @@ extension ScannerStore {
 
     private func applyQuarantineBatches(_ batches: [QuarantineBatchRecord]) {
         quarantineBatches = batches
+        hasLoadedQuarantineBatches = true
+        // Drop quarantine links from Undo entries whose quarantine batch is no longer active.
+        let activeIDs = Set(batches.map(\.id))
+        var changed = false
+        undoStack = undoStack.compactMap { entry in
+            guard let qID = entry.quarantineBatchID, !activeIDs.contains(qID) else { return entry }
+            changed = true
+            guard entry.isTrashRestorable else { return nil }
+            return UndoEntry(
+                id: entry.id,
+                planID: entry.planID,
+                date: entry.date,
+                summary: entry.summary,
+                batch: entry.batch,
+                quarantineBatchID: nil,
+                generation: entry.generation,
+                delta: entry.delta
+            )
+        }
+        if changed { persistUndoJournal() }
     }
 
-    public func undoLastDeletion() {
-        guard !isDeleting else { return }
-        while let last = undoStack.last, !last.isRestorable {
+    private struct DetailedUndoOutcome: Sendable {
+        let combined: UndoOutcome
+        let remainingTrashRecords: [TrashedFileRecord]
+        let remainingQuarantineID: UUID?
+    }
+
+    public func undoLastDeletion(expectedID: UUID? = nil) {
+        guard !isMutatingFiles else {
+            showToast("Операция уже выполняется. Дождитесь завершения.")
+            return
+        }
+        while let last = undoStack.last, !isEntryRestorable(last) {
             undoStack.removeLast()
         }
-        guard let entry = undoStack.popLast() else {
+        guard let entry = undoStack.last else {
             persistUndoJournal()
             showToast("Нет доступных для восстановления файлов")
             return
         }
-        persistUndoJournal()
+        if let expectedID, entry.id != expectedID {
+            showToast("Эта операция больше не на вершине стека возврата")
+            return
+        }
+
+        // Reserve (do NOT pop!) until actual outcome is known so cancel / partial failure retains retryability (`#12`).
+        isUndoing = true
+        receiptResampleTask?.cancel()
+        receiptResampleTask = nil
         let helperPath = HelperLocator.path()
+
         Task.detached(priority: .userInitiated) { [weak self] in
             var restoredCount = 0
             var restoredBytes: Int64 = 0
             var failed: [(url: URL, reason: String)] = []
             var restoredURLs: [URL] = []
+            var remainingTrashRecords: [TrashedFileRecord] = []
+            var remainingQuarantineID: UUID? = entry.quarantineBatchID
 
             if let batch = entry.batch {
                 // SoundEngine triggers a single unified `.undo` cue in `finishUndo` for Trash + Quarantine.
@@ -593,6 +760,11 @@ extension ScannerStore {
                 restoredBytes += outcome.restoredBytes
                 failed.append(contentsOf: outcome.failed)
                 restoredURLs.append(contentsOf: outcome.restoredURLs)
+                let restoredOrigSet = Set(outcome.restoredURLs.map { $0.standardizedFileURL.path })
+                remainingTrashRecords = batch.records.filter { rec in
+                    !restoredOrigSet.contains(rec.originalURL.standardizedFileURL.path)
+                        && MetadataHelper.entryExists(atPath: rec.trashedURL.path)
+                }
             }
 
             if let qBatchID = entry.quarantineBatchID {
@@ -603,6 +775,7 @@ extension ScannerStore {
                         summary: "Восстановление из системного карантина"
                     )
                     let resp = CleanupService.runPrivilegedOperation(helperPath: helperPath, manifest: manifest)
+                    var anyQuarantineFailure = (resp.fatalError != nil)
                     if let fatal = resp.fatalError {
                         failed.append((URL(fileURLWithPath: AppPaths.quarantineDir), fatal))
                     }
@@ -613,26 +786,42 @@ extension ScannerStore {
                             restoredBytes += r.sizeBytes
                             restoredURLs.append(url)
                         } else {
+                            anyQuarantineFailure = true
                             failed.append((url, r.error ?? "Не удалось восстановить из карантина"))
                         }
+                    }
+                    // Keep quarantine ID for retry if the batch still has active items or failed/was cancelled.
+                    if !anyQuarantineFailure {
+                        remainingQuarantineID = nil
+                    } else if case .loaded(let j) = RootQuarantineStore.loadForCurrentUser(),
+                              let b = j.batches.first(where: { $0.id == qBatchID }),
+                              b.activeItems.isEmpty {
+                        remainingQuarantineID = nil
                     }
                 } else {
                     failed.append((URL(fileURLWithPath: AppPaths.quarantineDir), "Helper macguard-smc не найден"))
                 }
             }
 
-            let combined = UndoOutcome(
-                restoredCount: restoredCount,
-                restoredBytes: restoredBytes,
-                failed: failed,
-                restoredURLs: restoredURLs
+            let detailed = DetailedUndoOutcome(
+                combined: UndoOutcome(
+                    restoredCount: restoredCount,
+                    restoredBytes: restoredBytes,
+                    failed: failed,
+                    restoredURLs: restoredURLs
+                ),
+                remainingTrashRecords: remainingTrashRecords,
+                remainingQuarantineID: remainingQuarantineID
             )
-            await self?.finishUndo(combined, entry: entry)
+            await self?.finishUndo(detailed, entry: entry)
         }
     }
 
     public func purgeQuarantineBatch(_ batchID: UUID) {
-        guard !isDeleting, let helperPath = HelperLocator.path() else { return }
+        guard !isMutatingFiles, let helperPath = HelperLocator.path() else { return }
+        isPurgingQuarantine = true
+        receiptResampleTask?.cancel()
+        receiptResampleTask = nil
         Task.detached(priority: .userInitiated) { [weak self] in
             let manifest = PrivilegedManifest(
                 operation: .purgeQuarantine,
@@ -645,6 +834,8 @@ extension ScannerStore {
     }
 
     private func finishQuarantinePurge(_ resp: PrivilegedDeleteResponse) {
+        isPurgingQuarantine = false
+        diskMutationVersion += 1
         refreshQuarantineBatches()
         if let fatal = resp.fatalError {
             lastTrashError = fatal
@@ -654,67 +845,119 @@ extension ScannerStore {
         }
     }
 
-    private func finishUndo(_ outcome: UndoOutcome, entry: UndoEntry) {
+    private func finishUndo(_ detailed: DetailedUndoOutcome, entry: UndoEntry) {
+        isUndoing = false
+        let outcome = detailed.combined
+
+        // Update reserved Undo entry in place: remove only if everything was restored; otherwise keep remainder (`#12`).
+        if let idx = undoStack.firstIndex(where: { $0.id == entry.id }) {
+            let nextBatch: TrashBatch? = detailed.remainingTrashRecords.isEmpty
+                ? nil
+                : TrashBatch(id: entry.id, date: entry.date, summary: entry.summary, records: detailed.remainingTrashRecords)
+            if nextBatch == nil && detailed.remainingQuarantineID == nil {
+                undoStack.remove(at: idx)
+            } else {
+                undoStack[idx] = UndoEntry(
+                    id: entry.id,
+                    planID: entry.planID,
+                    date: entry.date,
+                    summary: entry.summary,
+                    batch: nextBatch,
+                    quarantineBatchID: detailed.remainingQuarantineID,
+                    generation: entry.generation,
+                    delta: entry.delta
+                )
+            }
+        }
+        persistUndoJournal()
         refreshQuarantineBatches()
+
         if !outcome.failed.isEmpty {
             lastTrashError = outcome.failed.map { "\($0.url.lastPathComponent): \($0.reason)" }.joined(separator: "\n")
         }
         guard outcome.restoredCount > 0 else {
-            showToast("Не удалось восстановить файлы")
+            showToast(detailed.remainingTrashRecords.isEmpty && detailed.remainingQuarantineID == nil
+                      ? "Не удалось восстановить файлы"
+                      : "Восстановление отменено или не завершено — повтор ⌘Z сохранён")
             return
         }
-        SoundEngine.shared.trigger(.undo, operationID: entry.id.uuidString, settings: settings)
-        for url in outcome.restoredURLs {
-            let std = url.standardizedFileURL.path
-            DirectorySizeCache.shared.invalidate(path: std)
-            diskExplorerCache.invalidate(path: std)
+        SoundEngine.shared.trigger(.undo, operationID: "\(entry.id.uuidString)-\(outcome.restoredCount)", settings: settings)
+        let restoredPathSet = Set(outcome.restoredURLs.map { $0.standardizedFileURL.path })
+        for path in restoredPathSet {
+            DirectorySizeCache.shared.invalidate(path: path)
+            diskExplorerCache.invalidate(path: path)
         }
         diskMutationVersion += 1
 
-        // Re-apply the compact transaction delta unless a newer scan has replaced the lists meanwhile.
+        // Re-apply ONLY items whose URLs were actually restored in `outcome.restoredURLs` (`#12`)!
         if entry.generation == scanGeneration, let delta = entry.delta {
             var existingAppIDs = Set(apps.map(\.id))
-            for restoredApp in delta.removedApps where existingAppIDs.insert(restoredApp.id).inserted {
-                apps.append(restoredApp)
+            for restoredApp in delta.removedApps
+            where restoredPathSet.contains(restoredApp.url.standardizedFileURL.path) && existingAppIDs.insert(restoredApp.id).inserted {
+                let liveFiles = restoredApp.relatedFiles.filter {
+                    restoredPathSet.contains($0.url.standardizedFileURL.path) || MetadataHelper.entryExists(atPath: $0.url.path)
+                }
+                apps.append(restoredApp.replacingFiles(liveFiles))
             }
             let modifiedByID = Dictionary(uniqueKeysWithValues: delta.modifiedAppsBefore.map { ($0.id, $0) })
-            apps = apps.map { modifiedByID[$0.id] ?? $0 }
+            apps = apps.map { currentApp in
+                guard let beforeApp = modifiedByID[currentApp.id] else { return currentApp }
+                var knownPaths = Set(currentApp.relatedFiles.map { $0.url.standardizedFileURL.path })
+                let readded = beforeApp.relatedFiles.filter {
+                    let p = $0.url.standardizedFileURL.path
+                    return restoredPathSet.contains(p) && knownPaths.insert(p).inserted
+                }
+                guard !readded.isEmpty else { return currentApp }
+                return currentApp.replacingFiles(currentApp.relatedFiles + readded)
+            }
 
             var existingClutterIDs = Set(clutter.map(\.id))
-            for item in delta.removedClutter where existingClutterIDs.insert(item.id).inserted {
+            for item in delta.removedClutter
+            where restoredPathSet.contains(item.url.standardizedFileURL.path) && existingClutterIDs.insert(item.id).inserted {
                 clutter.append(item)
             }
             clutter = DuplicateGroupReconciler.normalized(clutter)
 
             var existingHiddenIDs = Set(hiddenHeavyItems.map(\.id))
-            let hiddenRestoreByID = Dictionary(uniqueKeysWithValues: delta.removedHidden.map { ($0.id, $0) })
-            hiddenHeavyItems = hiddenHeavyItems.map { hiddenRestoreByID[$0.id] ?? $0 }
-            for item in delta.removedHidden where existingHiddenIDs.insert(item.id).inserted {
+            for item in delta.removedHidden
+            where restoredPathSet.contains(item.url.standardizedFileURL.path) && existingHiddenIDs.insert(item.id).inserted {
                 hiddenHeavyItems.append(item)
             }
 
             var existingGameIDs = Set(localGames.map(\.id))
-            let gameRestoreByID = Dictionary(uniqueKeysWithValues: delta.removedLocalGames.map { ($0.id, $0) })
-            localGames = localGames.map { gameRestoreByID[$0.id] ?? $0 }
-            for game in delta.removedLocalGames where existingGameIDs.insert(game.id).inserted {
+            for game in delta.removedLocalGames
+            where restoredPathSet.contains(game.url.standardizedFileURL.path) && existingGameIDs.insert(game.id).inserted {
                 localGames.append(game)
             }
 
-            let auditRestoreByID = Dictionary(uniqueKeysWithValues: delta.modifiedAuditsBefore.map { ($0.id, $0) })
-            var existingAuditIDs = Set(appInternalAudits.map(\.id))
-            appInternalAudits = appInternalAudits.map { auditRestoreByID[$0.id] ?? $0 }
-            for group in delta.modifiedAuditsBefore where existingAuditIDs.insert(group.id).inserted {
-                appInternalAudits.append(group)
+            for beforeGroup in delta.modifiedAuditsBefore {
+                let restoredItems = beforeGroup.items.filter { restoredPathSet.contains($0.url.standardizedFileURL.path) }
+                guard !restoredItems.isEmpty else { continue }
+                if let idx = appInternalAudits.firstIndex(where: { $0.id == beforeGroup.id }) {
+                    var known = Set(appInternalAudits[idx].items.map { $0.url.standardizedFileURL.path })
+                    let merged = appInternalAudits[idx].items + restoredItems.filter { known.insert($0.url.standardizedFileURL.path).inserted }
+                    appInternalAudits[idx] = AppInternalAuditGroup(
+                        appName: beforeGroup.appName, appBundlePath: beforeGroup.appBundlePath,
+                        rootPaths: beforeGroup.rootPaths, items: merged
+                    )
+                } else {
+                    appInternalAudits.append(AppInternalAuditGroup(
+                        appName: beforeGroup.appName, appBundlePath: beforeGroup.appBundlePath,
+                        rootPaths: beforeGroup.rootPaths, items: restoredItems
+                    ))
+                }
             }
 
             var steamGames = steamAudit.games
             var existingSteamIDs = Set(steamGames.map(\.id))
-            for g in delta.removedSteamGames where existingSteamIDs.insert(g.id).inserted {
+            for g in delta.removedSteamGames
+            where restoredPathSet.contains(g.gameURL.standardizedFileURL.path) && existingSteamIDs.insert(g.id).inserted {
                 steamGames.append(g)
             }
             var steamInternals = steamAudit.internalCleanableFolders
             var existingSteamIntIDs = Set(steamInternals.map(\.id))
-            for i in delta.removedSteamInternals where existingSteamIntIDs.insert(i.id).inserted {
+            for i in delta.removedSteamInternals
+            where restoredPathSet.contains(i.url.standardizedFileURL.path) && existingSteamIntIDs.insert(i.id).inserted {
                 steamInternals.append(i)
             }
             steamAudit = SteamAuditResult(
@@ -724,15 +967,16 @@ extension ScannerStore {
                 internalCleanableFolders: steamInternals
             )
 
-            let missing = Set(outcome.failed.map { $0.url.standardizedFileURL.path }.filter { !MetadataHelper.entryExists(atPath: $0) })
             refreshTotals()
             refreshTrashSize()
             persistCurrentScanSnapshot()
-            if !missing.isEmpty { removeFromState(missing) }
         } else {
             refreshTrashSize()
         }
-        showToast("Восстановлено: \(RUFormat.items(outcome.restoredCount)) (\(RUFormat.bytes(outcome.restoredBytes)))")
+        let remainderNote = (!detailed.remainingTrashRecords.isEmpty || detailed.remainingQuarantineID != nil)
+            ? " (часть осталась для повтора ⌘Z)"
+            : ""
+        showToast("Восстановлено: \(RUFormat.items(outcome.restoredCount)) (\(RUFormat.bytes(outcome.restoredBytes)))\(remainderNote)")
     }
 
     // MARK: - What can be deleted
@@ -784,6 +1028,10 @@ extension ScannerStore {
     }
 
     public func emptyTrash() {
+        guard !isMutatingFiles else {
+            showToast("Операция уже выполняется. Дождитесь завершения.")
+            return
+        }
         Task.detached(priority: .userInitiated) { [weak self] in
             let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
             let children = (try? FileManager.default.contentsOfDirectory(at: trash, includingPropertiesForKeys: nil)) ?? []
@@ -795,13 +1043,12 @@ extension ScannerStore {
     }
 
     private func emptyTrash(_ targets: [DeletionJob.Target]) {
+        guard !isMutatingFiles else { return }
         guard !targets.isEmpty else {
             showToast("Корзина уже пуста")
             return
         }
-        // Whatever was waiting in ~/.Trash can no longer be restored; keep root quarantine entries intact.
-        undoStack.removeAll { $0.quarantineBatchID == nil }
-        persistUndoJournal()
+        // Do NOT clear Trash Undo entries before deletion completes (`#12`): `finishDeletions` prunes only actually deleted records.
         delete(targets, summary: "Очистка Корзины", permanent: true, quitRunning: false)
     }
 
