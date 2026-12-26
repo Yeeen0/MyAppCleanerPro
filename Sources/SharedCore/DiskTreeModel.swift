@@ -75,6 +75,76 @@ public struct DiskTreeNode: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Accuracy provenance of a directory or file measurement (`P1.2`).
+public enum MeasureQuality: String, Codable, Equatable, Sendable {
+    case privateComplete
+    case partial
+    case allocatedFallback
+    case unknown
+
+    public var label: String {
+        switch self {
+        case .privateComplete: return "Точно (APFS private)"
+        case .partial: return "Часть файлов без оценки"
+        case .allocatedFallback: return "По занятым блокам"
+        case .unknown: return "Не уточнено"
+        }
+    }
+}
+
+/// Complete scan output for a single directory, preserving full totals even when visible nodes are truncated to `maxChildren`.
+public struct DiskTreeScanResult: Sendable {
+    public let nodes: [DiskTreeNode]
+    public let totalFolderBytes: Int64
+    public let tailCount: Int
+    public let tailBytes: Int64
+    public let unreadableCount: Int
+    public let isRootUnreadable: Bool
+
+    public init(
+        nodes: [DiskTreeNode],
+        totalFolderBytes: Int64,
+        tailCount: Int,
+        tailBytes: Int64,
+        unreadableCount: Int,
+        isRootUnreadable: Bool
+    ) {
+        self.nodes = nodes
+        self.totalFolderBytes = totalFolderBytes
+        self.tailCount = tailCount
+        self.tailBytes = tailBytes
+        self.unreadableCount = unreadableCount
+        self.isRootUnreadable = isRootUnreadable
+    }
+
+    public static let empty = DiskTreeScanResult(
+        nodes: [], totalFolderBytes: 0, tailCount: 0, tailBytes: 0, unreadableCount: 0, isRootUnreadable: false
+    )
+}
+
+/// Signature v4.0 "Срез" comparison data for one directory node between a baseline date and now.
+public struct DiskSliceComparison: Equatable, Sendable {
+    public let path: String
+    public let beforeBytes: Int64
+    public let afterBytes: Int64
+    public let baselineLabel: String
+
+    public init(path: String, beforeBytes: Int64, afterBytes: Int64, baselineLabel: String) {
+        self.path = path
+        self.beforeBytes = beforeBytes
+        self.afterBytes = afterBytes
+        self.baselineLabel = baselineLabel
+    }
+
+    public var deltaBytes: Int64 { afterBytes - beforeBytes }
+    public var isGrowth: Bool { afterBytes > beforeBytes && beforeBytes > 0 }
+    /// Ratio `before / after` in `(0, 1)` where the cut line sits when the folder grew.
+    public var cutRatio: Double? {
+        guard isGrowth, afterBytes > 0 else { return nil }
+        return min(0.95, max(0.05, Double(beforeBytes) / Double(afterBytes)))
+    }
+}
+
 /// Scans a directory into `DiskTreeNode`s using an isolated bounded `DirectorySizeCache`,
 /// respecting symlink safety, volume boundaries (`FTS_XDEV`), `SF_DATALESS`, and unreadable directories.
 public enum DiskTreeScanner {
@@ -90,6 +160,27 @@ public enum DiskTreeScanner {
         cache: DirectorySizeCache? = nil,
         isCancelled: (@Sendable () -> Bool)? = nil
     ) -> (nodes: [DiskTreeNode], isRootUnreadable: Bool) {
+        let detailed = scanDetailed(
+            at: dirURL,
+            includeHidden: includeHidden,
+            maxChildren: maxChildren,
+            populateSubchildren: populateSubchildren,
+            cache: cache,
+            isCancelled: isCancelled
+        )
+        return (detailed.nodes, detailed.isRootUnreadable)
+    }
+
+    /// Scans all immediate children and returns BOTH top `maxChildren` nodes AND exact overflow totals (`tailCount`, `tailBytes`)
+    /// so headers and "Прочее" never silently omit entries past item #120.
+    public static func scanDetailed(
+        at dirURL: URL,
+        includeHidden: Bool = true,
+        maxChildren: Int = 120,
+        populateSubchildren: Bool = true,
+        cache: DirectorySizeCache? = nil,
+        isCancelled: (@Sendable () -> Bool)? = nil
+    ) -> DiskTreeScanResult {
         let fm = FileManager.default
         let stdDir = dirURL.standardizedFileURL
         var opts: FileManager.DirectoryEnumerationOptions = []
@@ -101,7 +192,9 @@ public enum DiskTreeScanner {
             options: opts
         ) else {
             let unreadable = access(stdDir.path, R_OK) != 0
-            return ([], unreadable)
+            return DiskTreeScanResult(
+                nodes: [], totalFolderBytes: 0, tailCount: 0, tailBytes: 0, unreadableCount: 0, isRootUnreadable: unreadable
+            )
         }
 
         let isRootDir = stdDir.path == "/"
@@ -146,18 +239,22 @@ public enum DiskTreeScanner {
             )
         }.compactMap { $0 }
 
-        if isCancelled?() == true { return ([], false) }
+        if isCancelled?() == true { return .empty }
 
         let totalBytes = entries.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+        let unreadableCount = entries.filter(\.isUnreadable).count
         let denom = max(1.0, Double(totalBytes))
-        let sorted = Array(entries.sorted {
+        let allSorted = entries.sorted {
             if $0.allocatedBytes != $1.allocatedBytes { return $0.allocatedBytes > $1.allocatedBytes }
             if $0.isUnreadable != $1.isUnreadable { return $0.isUnreadable }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }.prefix(maxChildren))
+        }
+        let visibleSlice = Array(allSorted.prefix(maxChildren))
+        let overflowSlice = allSorted.count > maxChildren ? Array(allSorted.dropFirst(maxChildren)) : []
+        let tailBytes = overflowSlice.reduce(Int64(0)) { $0 + $1.allocatedBytes }
 
         // Populate Spotlight age and 2nd-level Sunburst children ONLY for top entries using cached subtotals.
-        let enriched = sorted.enumerated().map { idx, node -> DiskTreeNode in
+        let enriched = visibleSlice.enumerated().map { idx, node -> DiskTreeNode in
             let pct = (Double(node.allocatedBytes) / denom) * 100.0
             let age = MetadataHelper.readMetadata(url: node.url).ageDays
             var subchildren: [DiskTreeNode] = []
@@ -180,7 +277,14 @@ public enum DiskTreeScanner {
                 children: subchildren
             )
         }
-        return (enriched, false)
+        return DiskTreeScanResult(
+            nodes: enriched,
+            totalFolderBytes: totalBytes,
+            tailCount: overflowSlice.count,
+            tailBytes: tailBytes,
+            unreadableCount: unreadableCount,
+            isRootUnreadable: false
+        )
     }
 
     /// Reads 2nd-level children for Sunburst outer ring without triggering deep re-walks:

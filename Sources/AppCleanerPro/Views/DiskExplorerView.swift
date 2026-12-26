@@ -13,6 +13,10 @@ struct DiskExplorerView: View {
 
     @State private var currentURL: URL = FileManager.default.homeDirectoryForCurrentUser
     @State private var nodes: [DiskTreeNode] = []
+    @State private var fullFolderBytes: Int64 = 0
+    @State private var overflowTailCount: Int = 0
+    @State private var overflowTailBytes: Int64 = 0
+    @State private var showSliceComparison: Bool = true
     @State private var treeVersion: Int = 0
     @State private var isRootUnreadable: Bool = false
     @State private var isLoading: Bool = false
@@ -23,7 +27,7 @@ struct DiskExplorerView: View {
     @State private var showOtherExpanded: Bool = false
     @State private var hasGamesFolder: Bool = false
     @State private var backStack: [URL] = []
-    @State private var folderCache: [String: (nodes: [DiskTreeNode], unreadable: Bool)] = [:]
+    @State private var folderCache: [String: DiskTreeScanResult] = [:]
     @State private var folderCacheOrder: [String] = []
     @State private var activeLoad: CancelFlag?
     @State private var lastLoadedURL: URL?
@@ -82,10 +86,27 @@ struct DiskExplorerView: View {
         return (primary, other)
     }
 
+    private var activeSliceComparisons: [String: DiskSliceComparison] {
+        var map: [String: DiskSliceComparison] = [:]
+        for g in store.growth {
+            let std = URL(fileURLWithPath: g.path).standardizedFileURL.path
+            let before = max(0, g.currentBytes - g.deltaBytes)
+            if before > 0 && g.currentBytes > before {
+                map[std] = DiskSliceComparison(
+                    path: std,
+                    beforeBytes: before,
+                    afterBytes: g.currentBytes,
+                    baselineLabel: "прошлый скан"
+                )
+            }
+        }
+        return map
+    }
+
     var body: some View {
         let visible = displayedNodes
-        let folderTotalBytes = nodes.reduce(Int64(0)) { $0 + $1.allocatedBytes }
         let visibleTotalBytes = visible.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+        let folderTotalBytes = max(fullFolderBytes, nodes.reduce(Int64(0)) { $0 + $1.allocatedBytes })
         let isSearching = !trimmedSearch.isEmpty
 
         VStack(spacing: 0) {
@@ -161,6 +182,8 @@ struct DiskExplorerView: View {
                                 nodes: visible,
                                 treeVersion: treeVersion,
                                 filterKey: trimmedSearch,
+                                comparisons: activeSliceComparisons,
+                                showSliceOverlay: showSliceComparison,
                                 isInBasket: { store.isInBasket($0.url) },
                                 onOpen: { openNode($0) },
                                 onToggleBasket: { handleToggleBasket($0) },
@@ -170,11 +193,13 @@ struct DiskExplorerView: View {
                         case .sunburst:
                             SunburstView(
                                 rootTitle: currentURL.path == "/" ? "Mac" : currentURL.lastPathComponent,
-                                totalBytes: visibleTotalBytes,
+                                totalBytes: isSearching ? visibleTotalBytes : max(fullFolderBytes, visibleTotalBytes),
                                 canGoUp: !isAtRoot,
                                 nodes: visible,
                                 treeVersion: treeVersion,
                                 filterKey: trimmedSearch,
+                                comparisons: activeSliceComparisons,
+                                showSliceOverlay: showSliceComparison,
                                 isInBasket: { store.isInBasket($0.url) },
                                 onGoUp: { goUp() },
                                 onOpen: { openNode($0) },
@@ -258,12 +283,27 @@ struct DiskExplorerView: View {
                             if !split.other.isEmpty {
                                 otherGroupRow(otherNodes: split.other, visibleTotalBytes: visibleTotalBytes, isSearching: isSearching)
                             }
+                            if !isSearching && overflowTailCount > 0 {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "ellipsis.circle")
+                                        .foregroundStyle(.secondary)
+                                    Text("Ещё \(RUFormat.items(overflowTailCount)) за пределами топ-120")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(RUFormat.bytes(overflowTailBytes))
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(10)
+                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                            }
                         }
                         .padding(12)
                     }
                 }
             }
-            .frame(minWidth: 320, idealWidth: 380, maxWidth: 460, maxHeight: .infinity)
+            .frame(minWidth: 300, idealWidth: 340, maxWidth: 440, maxHeight: .infinity)
         }
     }
 
@@ -513,7 +553,10 @@ struct DiskExplorerView: View {
                     let key = cacheKey(for: prev, includeHidden: includeHidden)
                     if let cached = folderCache[key] {
                         nodes = cached.nodes
-                        isRootUnreadable = cached.unreadable
+                        fullFolderBytes = cached.totalFolderBytes
+                        overflowTailCount = cached.tailCount
+                        overflowTailBytes = cached.tailBytes
+                        isRootUnreadable = cached.isRootUnreadable
                         treeVersion += 1
                     }
                 } else if let last = lastLoadedURL, last.path != currentURL.path {
@@ -526,13 +569,18 @@ struct DiskExplorerView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: isRootUnreadable ? "lock.slash" : "folder")
-                .font(.system(size: 40))
-                .foregroundStyle(isRootUnreadable ? .orange : .secondary)
+        VStack(spacing: 14) {
+            if isRootUnreadable {
+                Image(systemName: "lock.slash")
+                    .font(.system(size: 38))
+                    .foregroundStyle(.orange)
+            } else {
+                AppArtworkView(id: "03-MapBlank", fallbackSymbol: "folder", size: 96)
+            }
             Text(isRootUnreadable
                  ? "Нет прав доступа к этой папке (не равно 0 Б)"
                  : "Папка пуста")
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
             if isRootUnreadable && !store.hasFullDiskAccess {
                 Button("Открыть «Доступ к диску»") { SystemSettings.openFullDiskAccess() }
@@ -547,18 +595,18 @@ struct DiskExplorerView: View {
         let onlyTrash = basketContainsTrashItems && !basketContainsNormalItems
         let isMixed = basketContainsTrashItems && basketContainsNormalItems
         let actionLabel = onlyTrash
-            ? "Удалить навсегда"
-            : (isMixed ? "Выполнить раздельно" : "В Корзину")
-        let actionIcon = onlyTrash ? "flame.fill" : "trash.fill"
-        return VStack(spacing: 0) {
-            Divider()
+            ? "Удалить навсегда…"
+            : (isMixed ? "Проверить раздельно…" : "Проверить…")
+        return FloatingGlassSurface(cornerRadius: 18, paddingHorizontal: 18, paddingVertical: 11) {
             HStack(spacing: 12) {
-                Image(systemName: "basket.fill").foregroundStyle(.red)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Корзина сбора: \(RUFormat.items(store.basket.count)) · \(RUFormat.bytes(store.basketBytes))")
+                Image(systemName: "tray.full")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("В подборке \(RUFormat.items(store.basket.count))")
                         .font(.subheadline.weight(.semibold))
-                    Text(store.basket.map(\.title).joined(separator: ", "))
-                        .font(.caption2)
+                    Text("\(RUFormat.bytes(store.basketBytes)) · Файлы остаются на месте")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -570,9 +618,11 @@ struct DiskExplorerView: View {
                         }
                     }
                 }
-                .frame(width: 100)
+                .frame(width: 96)
                 Button("Очистить") { store.basket.removeAll() }
-                Button(role: .destructive) {
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button {
                     let split = DeletionPlan.splitBasketByTrash(
                         store.basket.map { (url: $0.url, title: $0.title, kindLabel: $0.kindLabel, sizeBytes: $0.sizeBytes) },
                         trashDirectory: home.appendingPathComponent(".Trash")
@@ -584,16 +634,17 @@ struct DiskExplorerView: View {
                         )
                     }
                 } label: {
-                    Label(actionLabel, systemImage: actionIcon)
+                    Text(actionLabel)
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .tint(onlyTrash ? .red : .blue)
+                .controlSize(.regular)
                 .disabled(store.isDeleting)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(.regularMaterial)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     // MARK: - Navigation & Loading
@@ -654,7 +705,10 @@ struct DiskExplorerView: View {
 
         if !forceRefresh, let cached = folderCache[key] {
             nodes = cached.nodes
-            isRootUnreadable = cached.unreadable
+            fullFolderBytes = cached.totalFolderBytes
+            overflowTailCount = cached.tailCount
+            overflowTailBytes = cached.tailBytes
+            isRootUnreadable = cached.isRootUnreadable
             lastLoadedURL = stdTarget
             treeVersion += 1
             isLoading = false
@@ -666,7 +720,7 @@ struct DiskExplorerView: View {
         activeLoad = flag
         if !quietly { isLoading = true }
         Task.detached(priority: .userInitiated) {
-            let scanned = DiskTreeScanner.scan(
+            let scanned = DiskTreeScanner.scanDetailed(
                 at: stdTarget,
                 includeHidden: showHidden,
                 maxChildren: 120,
@@ -676,7 +730,7 @@ struct DiskExplorerView: View {
             )
             await MainActor.run {
                 guard !flag.isCancelled else { return }
-                folderCache[key] = (scanned.nodes, scanned.isRootUnreadable)
+                folderCache[key] = scanned
                 folderCacheOrder.removeAll { $0 == key }
                 folderCacheOrder.append(key)
                 while folderCacheOrder.count > 40 {
@@ -684,6 +738,9 @@ struct DiskExplorerView: View {
                     folderCache.removeValue(forKey: evicted)
                 }
                 nodes = scanned.nodes
+                fullFolderBytes = scanned.totalFolderBytes
+                overflowTailCount = scanned.tailCount
+                overflowTailBytes = scanned.tailBytes
                 isRootUnreadable = scanned.isRootUnreadable
                 lastLoadedURL = stdTarget
                 treeVersion += 1

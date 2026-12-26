@@ -21,15 +21,15 @@ enum DiskItemKind: CaseIterable {
 
     var color: Color {
         switch self {
-        case .application: return .blue
-        case .games: return .green
-        case .cache: return .orange
-        case .media: return .pink
-        case .developer: return .purple
-        case .archive: return .brown
-        case .hidden: return .gray
-        case .folder: return .teal
-        case .file: return .indigo
+        case .application: return Color(srgbHex: 0x2265CC)
+        case .games: return Color(srgbHex: 0x48B4AE)
+        case .cache: return Color(srgbHex: 0x6DA4EF)
+        case .media: return Color(srgbHex: 0x9C93DA)
+        case .developer: return Color(srgbHex: 0x306BCD)
+        case .archive: return Color(srgbHex: 0x77ACF3)
+        case .hidden: return Color(srgbHex: 0xA1AEC3)
+        case .folder: return Color(srgbHex: 0x59C6B8)
+        case .file: return Color(srgbHex: 0x8F9BB0)
         }
     }
 
@@ -95,6 +95,8 @@ struct TreemapView: View {
     let nodes: [DiskTreeNode]
     let treeVersion: Int
     let filterKey: String
+    var comparisons: [String: DiskSliceComparison] = [:]
+    var showSliceOverlay: Bool = false
     let isInBasket: (DiskTreeNode) -> Bool
     let onOpen: (DiskTreeNode) -> Void
     let onToggleBasket: (DiskTreeNode) -> Void
@@ -178,8 +180,41 @@ struct TreemapView: View {
 
         let fillOpacity: Double = isOther
             ? (isHovered ? 0.55 : 0.35)
-            : (isHovered ? 0.96 : 0.78)
+            : (isHovered ? 0.96 : 0.84)
         context.fill(shape, with: .color(baseColor.opacity(fillOpacity)))
+
+        // Signature v4.0 "Срез" overlay: horizontal cut line at `before / after` height + 45° diagonal hatching below
+        if showSliceOverlay, case .node(let node) = tile.kind,
+           let comp = comparisons[node.url.standardizedFileURL.path],
+           let ratio = comp.cutRatio,
+           frame.width >= 60, frame.height >= 44 {
+            let cutY = frame.minY + frame.height * CGFloat(ratio)
+            let growthRect = CGRect(x: frame.minX, y: cutY, width: frame.width, height: frame.maxY - cutY)
+            context.drawLayer { layer in
+                layer.clip(to: shape)
+                layer.clip(to: Path(growthRect))
+                var hatch = Path()
+                let step: CGFloat = 7
+                var x = growthRect.minX - growthRect.height
+                while x < growthRect.maxX + growthRect.height {
+                    hatch.move(to: CGPoint(x: x, y: growthRect.maxY))
+                    hatch.addLine(to: CGPoint(x: x + growthRect.height, y: growthRect.minY))
+                    x += step
+                }
+                layer.stroke(hatch, with: .color(Color.white.opacity(0.24)), lineWidth: 1)
+            }
+            var cutLine = Path()
+            cutLine.move(to: CGPoint(x: frame.minX + 1, y: cutY))
+            cutLine.addLine(to: CGPoint(x: frame.maxX - 1, y: cutY))
+            context.stroke(cutLine, with: .color(Color.white.opacity(0.92)), lineWidth: 1.5)
+
+            if frame.width >= 96, growthRect.height >= 26 {
+                let deltaText = Text("+\(RUFormat.bytes(comp.deltaBytes))")
+                    .font(.system(size: 13, weight: .bold).monospacedDigit())
+                    .foregroundColor(.white)
+                context.draw(deltaText, at: CGPoint(x: frame.minX + 10, y: cutY + 14), anchor: .leading)
+            }
+        }
 
         if isOther {
             context.stroke(

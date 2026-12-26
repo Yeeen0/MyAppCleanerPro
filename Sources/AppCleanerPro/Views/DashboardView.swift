@@ -1,65 +1,69 @@
 import SwiftUI
-import Charts
 import AppKit
 import SharedCore
 
+/// AppCleaner Pro v4.0 Overview matching Astra's `Overview-Dark.png` / `Overview-Light.png`:
+/// one calm free-space hero metric, single primary CTA («Мне нужно место…»), honest volume capacity bar,
+/// «Что выросло» list jumping straight into the Disk Map Slice, and one recovery-cost card («Можно пересобрать»).
 struct DashboardView: View {
     @Bindable var store: ScannerStore
     var battery: BatteryService
     var memory: MemoryService
+
     @State private var showEmptyTrashConfirm: Bool = false
     @State private var showTrashInspector: Bool = false
     @State private var showNeedSpacePlanner: Bool = false
 
-    private var chartCategories: [(category: SafetyCategory, bytes: Int64)] {
-        [SafetyCategory.mustDelete, .recommended, .review]
-            .map { ($0, store.categoryBytes($0)) }
-            .filter { $0.1 > 0 }
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var rebuildableItems: [CleanupPlanCandidate] {
+        CleanupPlanner.buildPlan(
+            targetBytes: Int64.max / 2,
+            apps: store.apps,
+            clutter: store.clutter,
+            audits: store.appInternalAudits,
+            localGames: store.localGames,
+            unusedThresholdDays: store.settings.unusedAppDaysThreshold
+        ).candidates.filter { $0.tier != .manualPersonalData }
     }
 
-    private var topSpaceHogs: [InstalledAppItem] {
-        Array(store.apps.filter { !$0.isSystemApp }.sorted { $0.totalBytes > $1.totalBytes }.prefix(8))
+    private var rebuildableBytes: Int64 {
+        rebuildableItems.reduce(0) { $0 + $1.sizeBytes }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                headerBanner
+        let palette = AppPalette.resolve(scheme: scheme, contrast: contrast)
 
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
                 if !store.hasFullDiskAccess {
-                    fdaBanner
+                    fdaBanner(palette: palette)
                 }
+
+                heroVolumeSection(palette: palette)
 
                 if store.isScanning {
                     ScanProgressCard(store: store)
                 }
 
-                storageHeroCard
-
-                kpiRow
-
                 if store.hasCompletedScan {
-                    chartsRow
-                    smartInsightsSection
-                    if !store.growth.isEmpty { growthCard }
+                    HStack(alignment: .top, spacing: 22) {
+                        growthSection(palette: palette)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        rebuildableCard(palette: palette)
+                            .frame(width: 310)
+                    }
                 } else if !store.isScanning && !store.isLoadingSavedScan {
-                    emptyScanCallout
+                    emptyScanCallout(palette: palette)
                 }
 
-                if battery.snapshot != nil {
-                    batterySummaryCard
-                }
-                quickSystemRow
+                footerRow(palette: palette)
             }
-            .padding(20)
-        }
-        .onAppear {
-            battery.beginLiveUpdates()
-            memory.beginLiveStats()
-        }
-        .onDisappear {
-            battery.endLiveUpdates()
-            memory.endLiveStats()
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .frame(maxWidth: 1200, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .sheet(isPresented: $store.showSafeCleanupConfirm) {
             SafeCleanupConfirmSheet(store: store)
@@ -80,531 +84,341 @@ struct DashboardView: View {
         }
     }
 
-    private var headerBanner: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Обзор Mac")
-                    .font(.system(size: 28, weight: .bold))
-                HStack(spacing: 8) {
-                    if let last = store.lastScanDate {
-                        let durText = store.lastScanDuration.map { String(format: " · за %.1f сек", $0) } ?? ""
-                        Text("\(store.loadedFromCache ? "Сохранённый скан" : "Проверено"): \(RUFormat.relativeTimestamp(last))\(durText)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Нажмите «Полное сканирование», чтобы проанализировать все приложения и файлы.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    if store.scanHistory.count >= 2 {
-                        let delta = store.scanHistory[0].freeDiskBytes - store.scanHistory[1].freeDiskBytes
-                        if abs(delta) >= 50_000_000 {
-                            let label = delta > 0
-                                ? "+\(RUFormat.bytes(delta)) свободно"
-                                : "−\(RUFormat.bytes(-delta)) свободно"
-                            Text(label)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .foregroundStyle(delta > 0 ? .green : .orange)
-                                .background((delta > 0 ? Color.green : Color.orange).opacity(0.14), in: Capsule())
-                        }
-                    }
+    // MARK: - Hero Volume Section
+
+    private func heroVolumeSection(palette: AppPalette) -> some View {
+        let ov = store.diskOverview
+        let total = max(1.0, Double(ov.totalBytes))
+        let usedFraction = min(1.0, max(0.0, Double(ov.usedBytes) / total))
+
+        return VStack(alignment: .leading, spacing: 16) {
+            Text("\(ov.volumeName)  /  APFS")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(palette.muted)
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                if ov.totalBytes > 0 {
+                    Text(RUFormat.bytes(ov.freeBytes))
+                        .font(DesignMetrics.heroNumberFont)
+                        .foregroundStyle(palette.ink)
+                    Text("свободно")
+                        .font(.system(size: 20, weight: .regular))
+                        .foregroundStyle(palette.muted)
+                } else {
+                    Text("Не удалось измерить том")
+                        .font(.title.weight(.semibold))
+                        .foregroundStyle(palette.muted)
                 }
-            }
-            Spacer()
-            if store.isScanning {
-                Button(role: .cancel) {
-                    store.cancelScan()
-                } label: {
-                    Label("Остановить", systemImage: "stop.circle.fill")
-                }
-                .controlSize(.large)
-                .disabled(store.isStoppingScan)
-            } else {
+
+                Spacer()
+
                 Button {
-                    store.startFullScan()
+                    showNeedSpacePlanner = true
                 } label: {
-                    Label(store.hasCompletedScan ? "Пересканировать" : "Полное сканирование", systemImage: "magnifyingglass.circle.fill")
+                    Text("Мне нужно место…")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(palette.actionFill)
                 .controlSize(.large)
+                .disabled(!store.hasCompletedScan && store.apps.isEmpty)
             }
-        }
-    }
 
-    private var fdaBanner: some View {
-        CardSurface(padding: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                    .font(.title2)
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Рекомендуется «Доступ к диску» (Full Disk Access)")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Чтобы видеть абсолютно все системные кэши, контейнеры и остатки в ~/Library, разрешите доступ в Настройках macOS.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            if let important = ov.importantAvailableBytes, important > ov.freeBytes + 500_000_000 {
+                Text("Доступно macOS для важных операций (с очищаемым кэшем): \(RUFormat.bytes(important))")
+                    .font(DesignMetrics.metaFont.monospacedDigit())
+                    .foregroundStyle(palette.muted)
+            }
+
+            // Honest volume bar: Occupied (cobalt) vs Free (hatched architectural fill)
+            GeometryReader { geo in
+                let w = geo.size.width
+                let usedW = max(12, w * usedFraction)
+                let freeW = max(0, w - usedW - 4)
+
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(palette.actionFill)
+                        .frame(width: usedW)
+
+                    if freeW > 4 {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.panel)
+                            Canvas { ctx, size in
+                                var lines = Path()
+                                var x: CGFloat = 10
+                                while x < size.width - 8 {
+                                    lines.move(to: CGPoint(x: x, y: 12))
+                                    lines.addLine(to: CGPoint(x: x, y: size.height - 12))
+                                    x += 10
+                                }
+                                ctx.stroke(lines, with: .color(palette.hairline), lineWidth: 1.5)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(palette.hairline, lineWidth: 0.8)
+                        )
+                        .frame(width: freeW)
+                    }
+                }
+            }
+            .frame(height: 52)
+
+            // Honest 2-column legend + Trash quick indicator
+            HStack(spacing: 28) {
+                legendItem("Занято на томе", value: RUFormat.bytes(ov.usedBytes), color: palette.actionFill, palette: palette)
+                legendItem("Свободно", value: RUFormat.bytes(ov.freeBytes), color: palette.hairline, palette: palette)
+                if store.hasCompletedScan {
+                    legendItem("Безопасно к очистке", value: RUFormat.bytes(ov.totalReclaimableBytes), color: palette.evidence, palette: palette)
+                }
+                if store.trashBytes > 0 {
+                    Button {
+                        showTrashInspector = true
+                    } label: {
+                        legendItem("В Корзине", value: RUFormat.bytes(store.trashBytes), color: palette.review, palette: palette)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Открыть состав Корзины macOS")
                 }
                 Spacer()
-                Button("Открыть настройки") {
-                    SystemSettings.openFullDiskAccess()
-                }
-                .controlSize(.small)
             }
         }
     }
 
-    /// What has grown since the previous scan. Answers the usual question "where did the space go?".
-    private var growthCard: some View {
-        CardSurface {
-            VStack(alignment: .leading, spacing: 10) {
-                Label("Что выросло с прошлого скана", systemImage: "chart.line.uptrend.xyaxis")
-                    .font(.headline)
-                ForEach(store.growth) { item in
-                    HStack(spacing: 10) {
-                        FileIconView(path: item.path, size: 22)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                            Text(item.path).font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text("+\(RUFormat.bytes(item.deltaBytes))")
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.orange)
-                            Text("сейчас \(RUFormat.bytes(item.currentBytes))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+    private func legendItem(_ title: String, value: String, color: Color, palette: AppPalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(title).font(DesignMetrics.metaFont).foregroundStyle(palette.muted)
+            }
+            Text(value)
+                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                .foregroundStyle(palette.ink)
+        }
+    }
+
+    // MARK: - Growth Section ("Что выросло")
+
+    private func growthSection(palette: AppPalette) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Что выросло")
+                    .font(DesignMetrics.sectionTitleFont)
+                    .foregroundStyle(palette.ink)
+                Spacer()
+                Text(store.scanHistory.count >= 2 ? "С прошлого скана" : "После 2-го скана")
+                    .font(DesignMetrics.metaFont)
+                    .foregroundStyle(palette.muted)
+            }
+
+            if store.growth.isEmpty {
+                CardSurface(padding: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(store.scanHistory.count < 2
+                             ? "Сравнение появится после следующей проверки"
+                             : "Заметного роста папок с прошлого скана не найдено")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(palette.ink)
+                        Text("Мы сравниваем реальный размер папок между сканированиями и отмечаем рост от 100 МБ.")
+                            .font(DesignMetrics.metaFont)
+                            .foregroundStyle(palette.muted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                let maxDelta = max(Int64(1), store.growth.map(\.deltaBytes).max() ?? 1)
+                VStack(spacing: 0) {
+                    ForEach(Array(store.growth.prefix(5).enumerated()), id: \.element.id) { idx, item in
                         Button {
                             let target = URL(fileURLWithPath: item.path)
-                            let dir = isDirectoryAtPath(target) ? target : target.deletingLastPathComponent()
+                            let dir = isDirectoryAtPath(target) ? target.deletingLastPathComponent() : target.deletingLastPathComponent()
                             store.diskExplorerTargetURL = dir
                             store.selectedDestination = .diskExplorer
                         } label: {
-                            Label("Карта диска", systemImage: "square.grid.3x3.topleft.filled")
+                            HStack(spacing: 12) {
+                                FileIconView(path: item.path, size: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(DesignMetrics.rowTitleFont)
+                                        .foregroundStyle(palette.ink)
+                                        .lineLimit(1)
+                                    Text(item.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))
+                                        .font(DesignMetrics.metaFont)
+                                        .foregroundStyle(palette.muted)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+
+                                // Proportional cobalt mini-bar
+                                GeometryReader { barGeo in
+                                    let ratio = min(1.0, max(0.08, Double(item.deltaBytes) / Double(maxDelta)))
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(palette.hairline.opacity(0.65))
+                                        Capsule().fill(palette.actionFill).frame(width: barGeo.size.width * ratio)
+                                    }
+                                }
+                                .frame(width: 96, height: 5)
+
+                                Text("+\(RUFormat.bytes(item.deltaBytes))")
+                                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(palette.ink)
+                                    .frame(width: 82, alignment: .trailing)
+                            }
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
                         }
-                        .controlSize(.small)
-                        .help("Открыть эту папку на Карте диска")
-                        Button { revealInFinder(URL(fileURLWithPath: item.path)) } label: { Image(systemName: "folder") }
-                            .controlSize(.small)
-                            .help("Показать в Finder")
+                        .buttonStyle(.plain)
+                        .help("Открыть участок роста на Карте диска со Срезом")
+
+                        if idx < min(5, store.growth.count) - 1 {
+                            Divider().opacity(0.6)
+                        }
                     }
                 }
+
+                Button {
+                    store.selectedDestination = .diskExplorer
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("Открыть историю на карте")
+                        Image(systemName: "arrow.right")
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(palette.actionInk)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
             }
         }
     }
 
-    private var storageHeroCard: some View {
-        let ov = store.diskOverview
-        let total = max(1.0, Double(ov.totalBytes))
-        let usedFraction = Double(ov.usedBytes) / total
-        let mustFraction = Double(ov.reclaimableMustDeleteBytes) / total
-        let recFraction = Double(ov.reclaimableRecommendedBytes) / total
+    // MARK: - Single Recovery-Cost Proposal Card ("Можно пересобрать")
 
-        return CardSurface {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("Хранилище Mac", systemImage: "internaldrive.fill")
-                        .font(.headline)
-                    Spacer()
-                    if store.hasCompletedScan {
-                        Button {
-                            showNeedSpacePlanner = true
-                        } label: {
-                            Label("Мне нужно N ГБ…", systemImage: "wand.and.stars")
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
-                    }
-                    Text("Свободно \(RUFormat.systemBytes(ov.freeBytes)) из \(RUFormat.systemBytes(ov.totalBytes))")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
+    private func rebuildableCard(palette: AppPalette) -> some View {
+        let count = rebuildableItems.count
+        let bytes = rebuildableBytes
 
-                GeometryReader { geo in
-                    let w = geo.size.width
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.15))
-                        HStack(spacing: 1) {
-                            let usedOther = max(0.0, usedFraction - mustFraction - recFraction)
-                            Rectangle().fill(Color.blue.opacity(0.7)).frame(width: max(0, w * usedOther))
-                            if recFraction > 0 {
-                                Rectangle().fill(Color.orange).frame(width: max(4, w * recFraction))
-                            }
-                            if mustFraction > 0 {
-                                Rectangle().fill(Color.red).frame(width: max(4, w * mustFraction))
-                            }
-                        }
-                        .clipShape(Capsule())
-                    }
-                }
-                .frame(height: 16)
-
-                FlowLayout(spacing: 14) {
-                    legendDot(.blue.opacity(0.7), "Занято: \(RUFormat.systemBytes(ov.usedBytes))")
-                    legendDot(.red, "Обязательно удалить: \(RUFormat.bytes(ov.reclaimableMustDeleteBytes))")
-                    legendDot(.orange, "Рекомендую: \(RUFormat.bytes(ov.reclaimableRecommendedBytes))")
-                    legendDot(.secondary.opacity(0.3), "Свободно: \(RUFormat.systemBytes(ov.freeBytes))")
-                }
-                .font(.caption)
-            }
-        }
-    }
-
-    private func legendDot(_ color: Color, _ text: String) -> some View {
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 8, height: 8)
-            Text(text).foregroundStyle(.secondary)
-        }
-    }
-
-    private var kpiRow: some View {
-        let ov = store.diskOverview
-        return LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-            kpiCard(
-                title: "Обязательно удалить",
-                value: RUFormat.bytes(ov.reclaimableMustDeleteBytes),
-                subtitle: "\(store.categoryCount(.mustDelete)) объектов",
-                icon: "flame.fill",
-                color: .red
-            ) { store.selectedDestination = .category(.mustDelete) }
-
-            kpiCard(
-                title: "Рекомендую убрать",
-                value: RUFormat.bytes(ov.reclaimableRecommendedBytes),
-                subtitle: "\(store.categoryCount(.recommended)) объектов",
-                icon: "sparkles",
-                color: .orange
-            ) { store.selectedDestination = .category(.recommended) }
-
-            kpiCard(
-                title: "Найдено приложений",
-                value: "\(store.apps.count)",
-                subtitle: "\(store.apps.filter { !$0.isProtected }.count) сторонних",
-                icon: "square.grid.2x2.fill",
-                color: .blue
-            ) { store.selectedDestination = .apps }
-
-            let historySubtitle: String = {
-                let permCount = store.historyTotals.permanentCount
-                let trashed = store.totalMovedToTrashAllTime
-                if trashed > 0 {
-                    return "В Корзину: \(RUFormat.bytes(trashed))"
-                }
-                return "\(permCount > 0 ? permCount : store.history.count) очисток"
-            }()
-
-            kpiCard(
-                title: "Освобождено на диске",
-                value: RUFormat.bytes(store.totalFreedAllTime),
-                subtitle: historySubtitle,
-                icon: "leaf.fill",
-                color: .green
-            ) {}
-        }
-    }
-
-    private func kpiCard(title: String, value: String, subtitle: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            CardSurface(padding: 14) {
-                VStack(alignment: .leading, spacing: 8) {
+        return CardSurface(padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                if count == 0 {
                     HStack {
-                        Image(systemName: icon)
-                            .foregroundStyle(color)
-                            .font(.system(size: 15, weight: .semibold))
+                        Spacer()
+                        AppArtworkView(id: "16-ZeroClutter", fallbackSymbol: "checkmark.circle", size: 84)
                         Spacer()
                     }
-                    Text(value)
-                        .font(.system(size: 22, weight: .bold, design: .rounded))
-                        .foregroundStyle(.primary)
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var chartsRow: some View {
-        HStack(alignment: .top, spacing: 14) {
-            CardSurface {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Что можно освободить")
+                    Text("Всё чисто")
                         .font(.headline)
-                    if chartCategories.isEmpty {
-                        Text("Диск выглядит чисто!")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 180)
-                    } else {
-                        Chart(chartCategories, id: \.category) { entry in
-                            SectorMark(
-                                angle: .value("Размер", entry.bytes),
-                                innerRadius: .ratio(0.6),
-                                angularInset: 2
-                            )
-                            .cornerRadius(4)
-                            .foregroundStyle(entry.category.color)
-                        }
-                        .frame(height: 180)
+                        .foregroundStyle(palette.ink)
+                    Text("Автоматически пересобираемых кэшей и установочных хвостов не найдено.")
+                        .font(DesignMetrics.metaFont)
+                        .foregroundStyle(palette.muted)
+                } else {
+                    Image(systemName: "arrow.counterclockwise.circle")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(palette.evidence)
 
-                        VStack(spacing: 6) {
-                            ForEach(chartCategories, id: \.category) { entry in
-                                HStack {
-                                    Circle().fill(entry.category.color).frame(width: 8, height: 8)
-                                    Text(entry.category.shortTitle).font(.caption)
-                                    Spacer()
-                                    Text(RUFormat.bytes(entry.bytes)).font(.caption.weight(.semibold).monospacedDigit())
-                                }
-                            }
-                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Можно пересобрать")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.ink)
+                        Text(RUFormat.bytes(bytes))
+                            .font(.system(size: 32, weight: .bold).monospacedDigit())
+                            .foregroundStyle(palette.ink)
                     }
-                }
-            }
-            .frame(maxWidth: 320)
 
-            CardSurface {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Топ-8 самых «тяжёлых» программ (с данными)")
-                        .font(.headline)
-                    if topSpaceHogs.isEmpty {
-                        Text("Сторонние приложения не найдены")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 220)
-                    } else {
-                        Chart(topSpaceHogs) { app in
-                            BarMark(
-                                x: .value("ГБ", Double(app.totalBytes) / 1_000_000_000.0),
-                                y: .value("Приложение", app.name)
-                            )
-                            .foregroundStyle(app.category.color.gradient)
-                            .cornerRadius(5)
-                            .annotation(position: .trailing) {
-                                Text(RUFormat.bytes(app.totalBytes))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .chartXAxisLabel("Гигабайт (ГБ)")
-                        .frame(height: 220)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
+                    Text("Кэши и продукты сборки. Следующая сборка или запуск займёт чуть дольше, личные файлы не затрагиваются.")
+                        .font(DesignMetrics.metaFont)
+                        .foregroundStyle(palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
 
-    private var smartInsightsSection: some View {
-        let unusedThreshold = store.settings.unusedAppDaysThreshold
-        let installers = store.clutter.filter { $0.section == .installers }
-        let orphans = store.clutter.filter { $0.section == .orphans }
-        let unusedApps = store.apps.filter { !$0.isProtected && ($0.unusedDays ?? 0) >= unusedThreshold }
-        let dupCopies = store.clutter.filter { $0.section == .duplicates && !$0.isOriginalCopy }
-        let mustDeleteFiles = store.mustDeleteClutterItems()
-        let mustDeleteBytes = mustDeleteFiles.reduce(Int64(0)) { $0 + $1.sizeBytes }
-
-        return CardSurface {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label("Умные рекомендации", systemImage: "lightbulb.fill")
-                        .font(.headline)
-                        .foregroundStyle(.yellow)
-                    Spacer()
                     Button {
                         showNeedSpacePlanner = true
                     } label: {
-                        Label("План «Мне нужно N ГБ»", systemImage: "wand.and.stars")
+                        Text("Проверить \(RUFormat.items(count))")
+                            .frame(maxWidth: .infinity)
                     }
-                    .controlSize(.regular)
-                    if !mustDeleteFiles.isEmpty {
-                        Button {
-                            store.showSafeCleanupConfirm = true
-                        } label: {
-                            Label("Безопасная очистка (\(RUFormat.bytes(mustDeleteBytes)))", systemImage: "trash.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                    }
-                }
-
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    insightTile(
-                        icon: "opticaldiscdrive.fill",
-                        color: .red,
-                        title: "Забытые установщики: \(installers.count)",
-                        detail: "Файлы .dmg / .pkg / .zip / .ipsw на \(RUFormat.bytes(installers.reduce(0) { $0 + $1.sizeBytes }))"
-                    ) { store.selectedDestination = .deepFiles(.installers) }
-
-                    insightTile(
-                        icon: "puzzlepiece.extension.fill",
-                        color: .orange,
-                        title: "Остатки программ: \(orphans.count)",
-                        detail: "Хвосты в ~/Library на \(RUFormat.bytes(orphans.reduce(0) { $0 + $1.sizeBytes }))"
-                    ) { store.selectedDestination = .deepFiles(.orphans) }
-
-                    insightTile(
-                        icon: "zzz",
-                        color: .purple,
-                        title: "Не открывались >\(unusedThreshold) дн.: \(unusedApps.count)",
-                        detail: "Приложений на \(RUFormat.bytes(unusedApps.reduce(0) { $0 + $1.totalBytes }))"
-                    ) { store.selectedDestination = .category(.recommended) }
-
-                    insightTile(
-                        icon: "doc.on.doc.fill",
-                        color: .pink,
-                        title: "Дубликаты файлов: \(dupCopies.count)",
-                        detail: "Точные копии (SHA-256) на \(RUFormat.bytes(dupCopies.reduce(0) { $0 + $1.sizeBytes }))"
-                    ) { store.selectedDestination = .deepFiles(.duplicates) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                 }
             }
         }
     }
 
-    private func insightTile(icon: String, color: Color, title: String, detail: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    // MARK: - Empty First-Run Callout (02-FirstSlice 3D ceramic artwork)
+
+    private func emptyScanCallout(palette: AppPalette) -> some View {
+        CardSurface(padding: 24) {
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Куда ушло место на этом Mac?")
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(palette.ink)
+                    Text("Проверим приложения, системные кэши, скрытые папки, Steam и остатки — полностью локально, без отправки данных в сеть.")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        store.startFullScan()
+                    } label: {
+                        Label("Проверить Mac", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.actionFill)
+                    .controlSize(.large)
+                    .padding(.top, 4)
+                }
+                Spacer()
+                AppArtworkView(id: "02-FirstSlice", fallbackSymbol: "internaldrive", size: 128)
+            }
+        }
+    }
+
+    // MARK: - FDA Banner & Quiet Footer
+
+    private func fdaBanner(palette: AppPalette) -> some View {
+        CardSurface(padding: 12, highlightColor: palette.review) {
             HStack(spacing: 12) {
-                Image(systemName: icon)
+                Image(systemName: "lock.shield")
                     .font(.title3)
-                    .foregroundStyle(color)
-                    .frame(width: 34, height: 34)
-                    .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(palette.review)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                    Text("Для полной картины нужен «Доступ к диску» (Full Disk Access)")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Без него часть контейнеров в ~/Library недоступна для чтения.")
+                        .font(DesignMetrics.metaFont)
+                        .foregroundStyle(palette.muted)
                 }
                 Spacer()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-            }
-            .padding(10)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var emptyScanCallout: some View {
-        CardSurface(padding: 28) {
-            VStack(spacing: 12) {
-                Image(systemName: "sparkles.rectangle.stack.fill")
-                    .font(.system(size: 46))
-                    .foregroundStyle(Color.accentColor)
-                Text("Глубокий аудит всех файлов Mac")
-                    .font(.title2.weight(.bold))
-                Text("AppCleaner Pro просканирует все приложения, скрытые папки в Library, забытые установщики, дубликаты, кэши и автозапуск — и разложит всё по категориям безопасности.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 520)
-                Button {
-                    store.startFullScan()
-                } label: {
-                    Label("Начать полное сканирование", systemImage: "play.fill")
-                        .padding(.horizontal, 12)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .padding(.top, 4)
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
-
-    private var quickSystemRow: some View {
-        HStack(spacing: 12) {
-            CardSurface(padding: 14) {
-                HStack(spacing: 12) {
-                    Image(systemName: "memorychip.fill").font(.title2).foregroundStyle(.purple)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("RAM: \(memory.snapshot.usedPercent)% занято")
-                            .font(.subheadline.weight(.bold))
-                        Text("Swap: \(RUFormat.systemBytes(Int64(memory.snapshot.swapUsedBytes))) · Нагрузка: \(memory.snapshot.pressureLevel)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Оптимизировать") {
-                        store.selectedDestination = .memory
-                    }
+                Button("Открыть настройки") { SystemSettings.openFullDiskAccess() }
                     .controlSize(.small)
-                }
-            }
-
-            CardSurface(padding: 14) {
-                HStack(spacing: 12) {
-                    Image(systemName: "trash.fill").font(.title2).foregroundStyle(store.trashBytes > 100_000_000 ? .red : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Корзина: \(RUFormat.bytes(store.trashBytes))")
-                            .font(.subheadline.weight(.bold))
-                        Text("Файлы внутри ~/.Trash")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if store.trashBytes > 0 {
-                        Button("Состав") {
-                            showTrashInspector = true
-                        }
-                        .controlSize(.small)
-                        Button("Очистить") {
-                            showEmptyTrashConfirm = true
-                        }
-                        .controlSize(.small)
-                        .tint(.red)
-                    } else {
-                        Text("Пусто").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                }
             }
         }
     }
 
-    private var batterySummaryCard: some View {
-        CardSurface {
-            HStack(spacing: 16) {
-                let pct = battery.snapshot?.currentCapacity ?? 0
-                let health = battery.snapshot?.healthPercent ?? 0
-                let cycles = battery.snapshot?.cycleCount ?? 0
-
-                ZStack {
-                    Circle().stroke(Color.secondary.opacity(0.2), lineWidth: 6)
-                    Circle()
-                        .trim(from: 0, to: CGFloat(pct) / 100.0)
-                        .stroke(pct <= 20 ? Color.red : Color.green, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                    Text("\(pct)%")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
+    private func footerRow(palette: AppPalette) -> some View {
+        HStack {
+            if store.trashBytes > 0 {
+                Button("Очистить Корзину (\(RUFormat.bytes(store.trashBytes)))…") {
+                    showEmptyTrashConfirm = true
                 }
-                .frame(width: 54, height: 54)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text("Защита батареи")
-                            .font(.headline)
-                        if battery.config.enabled {
-                            Text("Лимит \(battery.config.limitPercent)%")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 2)
-                                .foregroundStyle(.green)
-                                .background(Color.green.opacity(0.15), in: Capsule())
-                        }
-                    }
-                    Text("Здоровье: \(health)% · Циклов: \(cycles) · \(battery.statusMessage)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Button("Настроить лимит") {
-                    store.selectedDestination = .battery
-                }
-                .controlSize(.regular)
+                .buttonStyle(.plain)
+                .font(DesignMetrics.metaFont)
+                .foregroundStyle(palette.muted)
+            }
+            Spacer()
+            if let last = store.lastScanDate {
+                let dur = store.lastScanDuration.map { String(format: " · %.1f с", $0) } ?? ""
+                Text("Последний скан: \(RUFormat.relativeTimestamp(last))\(dur)")
+                    .font(DesignMetrics.metaFont)
+                    .foregroundStyle(palette.muted)
             }
         }
+        .padding(.top, 6)
     }
 }
-

@@ -11,6 +11,8 @@ struct SunburstView: View {
     let nodes: [DiskTreeNode]
     let treeVersion: Int
     let filterKey: String
+    var comparisons: [String: DiskSliceComparison] = [:]
+    var showSliceOverlay: Bool = false
     let isInBasket: (DiskTreeNode) -> Bool
     let onGoUp: () -> Void
     let onOpen: (DiskTreeNode) -> Void
@@ -120,11 +122,21 @@ struct SunburstView: View {
                     .font(.caption.weight(.bold))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
-                Text(RUFormat.bytes(seg.kind.bytes))
-                    .font(.system(size: 14, weight: .bold, design: .rounded).monospacedDigit())
-                Text(String(format: "%.1f%%", seg.sharePercent))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if showSliceOverlay, case .node(let node) = seg.kind,
+                   let comp = comparisons[node.url.standardizedFileURL.path], comp.isGrowth {
+                    Text("+\(RUFormat.bytes(comp.deltaBytes))")
+                        .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(Color(srgbHex: 0x62DDC4))
+                    Text("\(RUFormat.bytes(comp.beforeBytes)) → \(RUFormat.bytes(comp.afterBytes))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(RUFormat.bytes(seg.kind.bytes))
+                        .font(.system(size: 14, weight: .bold, design: .rounded).monospacedDigit())
+                    Text(String(format: "%.1f%%", seg.sharePercent))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 if canGoUp && isHoveringCenter {
                     Image(systemName: "arrow.up.circle.fill")
@@ -183,9 +195,48 @@ struct SunburstView: View {
             isPicked = false
         }
 
-        let ringDim = seg.ring == 0 ? 1.0 : 0.78
-        let opacity = isHovered ? 0.96 : (0.76 * ringDim)
+        let ringDim = seg.ring == 0 ? 1.0 : 0.80
+        let opacity = isHovered ? 0.96 : (0.82 * ringDim)
         context.fill(path, with: .color(baseColor.opacity(opacity)))
+
+        // Signature v4.0 "Срез" radial tick + diagonal hatching on grown sector (Replay-Fullscreen-Dark.png)
+        if showSliceOverlay, seg.ring == 0, case .node(let node) = seg.kind,
+           let comp = comparisons[node.url.standardizedFileURL.path],
+           let ratio = comp.cutRatio {
+            let span = seg.endAngle - seg.startAngle
+            let cutRad = seg.startAngle + span * ratio - Double.pi / 2.0
+            let endRad = seg.endAngle - Double.pi / 2.0
+            var growthWedge = Path()
+            growthWedge.addArc(center: center, radius: rOuter, startAngle: Angle(radians: cutRad), endAngle: Angle(radians: endRad), clockwise: false)
+            growthWedge.addArc(center: center, radius: rInner, startAngle: Angle(radians: endRad), endAngle: Angle(radians: cutRad), clockwise: true)
+            growthWedge.closeSubpath()
+
+            context.drawLayer { layer in
+                layer.clip(to: growthWedge)
+                let box = growthWedge.boundingRect
+                var hatch = Path()
+                var x = box.minX - box.height
+                while x < box.maxX + box.height {
+                    hatch.move(to: CGPoint(x: x, y: box.maxY))
+                    hatch.addLine(to: CGPoint(x: x + box.height, y: box.minY))
+                    x += 6.5
+                }
+                layer.stroke(hatch, with: .color(Color.white.opacity(0.28)), lineWidth: 1.0)
+            }
+
+            let pIn = CGPoint(x: center.x + CGFloat(cos(cutRad) * (rInner - 2)), y: center.y + CGFloat(sin(cutRad) * (rInner - 2)))
+            let pOut = CGPoint(x: center.x + CGFloat(cos(cutRad) * (rOuter + 3)), y: center.y + CGFloat(sin(cutRad) * (rOuter + 3)))
+            var cutLine = Path()
+            cutLine.move(to: pIn)
+            cutLine.addLine(to: pOut)
+            context.stroke(cutLine, with: .color(.white), lineWidth: 2.0)
+
+            let midR = (rInner + rOuter) / 2.0
+            let dotCenter = CGPoint(x: center.x + CGFloat(cos(cutRad) * midR), y: center.y + CGFloat(sin(cutRad) * midR))
+            let dot = Path(ellipseIn: CGRect(x: dotCenter.x - 3.5, y: dotCenter.y - 3.5, width: 7, height: 7))
+            context.fill(dot, with: .color(.white))
+        }
+
         context.stroke(
             path,
             with: .color(isPicked ? .red : (isHovered ? .white.opacity(0.95) : .white.opacity(0.22))),
