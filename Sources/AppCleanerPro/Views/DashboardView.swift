@@ -13,12 +13,15 @@ struct DashboardView: View {
     @State private var showEmptyTrashConfirm: Bool = false
     @State private var showTrashInspector: Bool = false
     @State private var showNeedSpacePlanner: Bool = false
+    /// Cached rebuildable projection computed outside SwiftUI `body` (`#40`).
+    @State private var cachedRebuildableCount: Int = 0
+    @State private var cachedRebuildableBytes: Int64 = 0
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private var rebuildableItems: [CleanupPlanCandidate] {
-        CleanupPlanner.buildPlan(
+    private func refreshRebuildableProjection() {
+        let items = CleanupPlanner.buildPlan(
             targetBytes: Int64.max / 2,
             apps: store.apps,
             clutter: store.clutter,
@@ -26,10 +29,8 @@ struct DashboardView: View {
             localGames: store.localGames,
             unusedThresholdDays: store.settings.unusedAppDaysThreshold
         ).candidates.filter { $0.tier != .manualPersonalData }
-    }
-
-    private var rebuildableBytes: Int64 {
-        rebuildableItems.reduce(0) { $0 + $1.sizeBytes }
+        cachedRebuildableCount = items.count
+        cachedRebuildableBytes = items.reduce(0) { $0 + $1.sizeBytes }
     }
 
     var body: some View {
@@ -65,6 +66,10 @@ struct DashboardView: View {
             .frame(maxWidth: 1200, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
+        .onAppear { refreshRebuildableProjection() }
+        .onChange(of: store.diskMutationVersion) { _, _ in refreshRebuildableProjection() }
+        .onChange(of: store.lastScanDate) { _, _ in refreshRebuildableProjection() }
+        .onChange(of: store.settings.unusedAppDaysThreshold) { _, _ in refreshRebuildableProjection() }
         .sheet(isPresented: $store.showSafeCleanupConfirm) {
             SafeCleanupConfirmSheet(store: store)
         }
@@ -337,8 +342,8 @@ struct DashboardView: View {
     // MARK: - Single Recovery-Cost Proposal Card ("Можно пересобрать")
 
     private func rebuildableCard(palette: AppPalette) -> some View {
-        let count = rebuildableItems.count
-        let bytes = rebuildableBytes
+        let count = cachedRebuildableCount
+        let bytes = cachedRebuildableBytes
 
         return CardSurface(padding: 20) {
             VStack(alignment: .leading, spacing: 14) {

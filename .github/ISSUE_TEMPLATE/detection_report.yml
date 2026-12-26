@@ -40,13 +40,14 @@ body:
   - type: textarea
     id: redacted_paths
     attributes:
-      label: Redacted paths (use ~ instead of /Users/yourname)
-      description: List the affected folder/file pattern(s) with personal usernames removed.
+      label: Redacted paths (optional — use ~ and fictional project names)
+      description: Optional. List affected folder/file pattern(s) with personal usernames and real project names replaced (e.g. `~/Projects/ExampleWorkspace`).
       placeholder: |
         ~/Library/Application Support/ExampleApp/
         ~/Library/Caches/com.example.app/
+        ~/Projects/ExampleWorkspace/
     validations:
-      required: true
+      required: false
 
   - type: textarea
     id: details

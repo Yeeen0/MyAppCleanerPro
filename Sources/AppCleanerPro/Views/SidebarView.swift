@@ -26,6 +26,10 @@ struct SidebarView: View {
     var memory: MemoryService
 
     @Environment(\.controlActiveState) private var activeState
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredDestination: SidebarDestination?
 
     private var isDeepFilesSelected: Bool {
@@ -142,8 +146,12 @@ struct SidebarView: View {
                 }
                 .scrollContentBackground(.hidden)
                 .onChange(of: store.selectedDestination) { _, destination in
-                    withAnimation(.easeInOut(duration: 0.15)) {
+                    if reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled {
                         proxy.scrollTo(destination)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            proxy.scrollTo(destination)
+                        }
                     }
                 }
             }
@@ -152,8 +160,14 @@ struct SidebarView: View {
             SidebarDiskFooter(store: store)
         }
         .background(
-            SidebarVibrancyBackground()
-                .ignoresSafeArea(.container, edges: [.top, .bottom])
+            Group {
+                if reduceTransparency {
+                    AppPalette.resolve(scheme: scheme, contrast: contrast).sidebarSolid
+                } else {
+                    SidebarVibrancyBackground()
+                }
+            }
+            .ignoresSafeArea(.container, edges: [.top, .bottom])
         )
     }
 

@@ -73,7 +73,9 @@ public final class ScannerStore {
     public var selectedDestination: SidebarDestination = .dashboard
     public var isPaletteOpen: Bool = false
     public var inspectedApp: InstalledAppItem?
-    public var pendingURLCommand: AppURLCommand?
+    /// Frozen pending confirmation for one external URL command (`#32`).
+    public var pendingURLRequest: PendingURLRequest?
+    @ObservationIgnored private var queuedURLRequests: [PendingURLRequest] = []
     public var toast: Toast?
     public var showSafeCleanupConfirm: Bool = false
     public var lastTrashError: String?
@@ -110,6 +112,9 @@ public final class ScannerStore {
     }
 
     public init() {
+        SoundEngine.shared.liveSettingsProvider = { [weak self] in
+            self?.settings ?? AppSettingsStore.load()
+        }
         _ = PrivacyHistoryCoordinator.shared.setConsentEnabled(settings.storageTimelineEnabled)
         if settings.storageTimelineEnabled {
             timelineSnapshots = StorageTimelineStore.loadArchive().snapshots
@@ -137,27 +142,37 @@ public final class ScannerStore {
 
     // MARK: - Links from Finder, Shortcuts and scripts
 
-    /// All incoming `appcleanerpro://` URLs are treated as untrusted input:
-    /// `.open` and `.toggleHiddenFiles` (harmless reversible Finder hidden-files toggle) run immediately;
-    /// `.setHidden` and `.queueForDeletion` ALWAYS require explicit UI confirmation;
-    /// `.battery` requires confirmation unless the user opted into `settings.allowUnconfirmedBatteryURLs`.
+    /// All incoming `appcleanerpro://` URLs are treated as untrusted input (`#32`):
+    /// `.open` brings the window to front; `.toggleHiddenFiles`, `.setHidden`, and `.queueForDeletion`
+    /// ALWAYS require explicit UI confirmation; `.battery` requires confirmation unless opt-in is enabled.
+    /// Requests are frozen with a unique `UUID` and queued FIFO so a second URL can NEVER overwrite an open dialog.
     public func handleCustomURL(_ url: URL) {
         guard let command = AppURLCommand.parse(url) else {
             showToast("Отклонена некорректная ссылка appcleanerpro://")
             return
         }
         if command.requiresConfirmation(allowUnconfirmedBatteryURLs: settings.allowUnconfirmedBatteryURLs) {
+            let request = PendingURLRequest(command: command)
             bringMainWindowToFront()
-            pendingURLCommand = command
+            if pendingURLRequest == nil {
+                pendingURLRequest = request
+            } else if queuedURLRequests.count < 10 {
+                queuedURLRequests.append(request)
+            }
             return
         }
         executeURLCommand(command)
     }
 
-    public func confirmPendingURLCommand() {
-        guard let command = pendingURLCommand else { return }
-        pendingURLCommand = nil
-        executeURLCommand(command)
+    public func confirmPendingURLRequest(id: UUID) {
+        guard let req = pendingURLRequest, req.id == id else { return }
+        pendingURLRequest = queuedURLRequests.isEmpty ? nil : queuedURLRequests.removeFirst()
+        executeURLCommand(req.command)
+    }
+
+    public func cancelPendingURLRequest(id: UUID? = nil) {
+        if let id, pendingURLRequest?.id != id { return }
+        pendingURLRequest = queuedURLRequests.isEmpty ? nil : queuedURLRequests.removeFirst()
     }
 
     private func executeURLCommand(_ command: AppURLCommand) {
@@ -174,12 +189,7 @@ public final class ScannerStore {
             bringMainWindowToFront()
         case .battery(let change):
             onBatteryCommand?(change)
-            showToast("Настройки зарядки изменены")
         }
-    }
-
-    public func cancelPendingURLCommand() {
-        pendingURLCommand = nil
     }
 
     /// Computes Storage Replay slice comparisons against a historical day key using the in-memory cached HMAC key.

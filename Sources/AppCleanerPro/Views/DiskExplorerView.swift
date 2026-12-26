@@ -16,6 +16,8 @@ struct DiskExplorerView: View {
     @State private var fullFolderBytes: Int64 = 0
     @State private var overflowTailCount: Int = 0
     @State private var overflowTailBytes: Int64 = 0
+    @State private var unreadableCount: Int = 0
+    @State private var showAllOverflow: Bool = false
     @State private var showSliceComparison: Bool = true
     @State private var selectedBaselineDayKey: String? = nil
     @State private var treeVersion: Int = 0
@@ -273,10 +275,18 @@ struct DiskExplorerView: View {
 
             // Right: Inspector list with bidirectional hover & expandable "Прочее"
             VStack(spacing: 0) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(isSearching ? "Найдено: \(visible.count)" : "Содержимое (\(nodes.count))")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                    if unreadableCount > 0 {
+                        Text("Недоступно: \(unreadableCount)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .foregroundStyle(.orange)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .help("Часть папок не удалось прочитать из-за прав macOS (не равны 0 Б)")
+                    }
                     Spacer()
                     Text(RUFormat.bytes(visibleTotalBytes))
                         .font(.caption.weight(.bold).monospacedDigit())
@@ -299,19 +309,26 @@ struct DiskExplorerView: View {
                                 otherGroupRow(otherNodes: split.other, visibleTotalBytes: visibleTotalBytes, isSearching: isSearching)
                             }
                             if !isSearching && overflowTailCount > 0 {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "ellipsis.circle")
-                                        .foregroundStyle(.secondary)
-                                    Text("Ещё \(RUFormat.items(overflowTailCount)) за пределами топ-120")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text(RUFormat.bytes(overflowTailBytes))
-                                        .font(.caption.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                Button {
+                                    showAllOverflow = true
+                                    load(currentURL, pushHistory: false, forceRefresh: true)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "ellipsis.circle")
+                                            .foregroundStyle(.blue)
+                                        Text("Показать ещё \(RUFormat.items(overflowTailCount)) за пределами топ-120")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        Text(RUFormat.bytes(overflowTailBytes))
+                                            .font(.caption.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(10)
+                                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
                                 }
-                                .padding(10)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                                .buttonStyle(.plain)
+                                .help("Загрузить весь список папки для просмотра и поиска")
                             }
                         }
                         .padding(12)
@@ -722,7 +739,7 @@ struct DiskExplorerView: View {
         let wasInBasket = store.isInBasket(node.url)
         store.toggleBasket(node.toFolderChildItem())
         if !wasInBasket {
-            SoundEngine.shared.trigger(.collect, operationID: node.url.path, settings: store.settings)
+            SoundEngine.shared.trigger(.collect, operationID: "collect-\(UUID().uuidString)", settings: store.settings)
         }
     }
 
@@ -738,18 +755,21 @@ struct DiskExplorerView: View {
         if stdCurrent.path != stdTarget.path {
             searchText = ""
             showOtherExpanded = false
+            showAllOverflow = false
             hoveredID = nil
         }
 
         currentURL = stdTarget
         let showHidden = includeHidden
-        let key = cacheKey(for: stdTarget, includeHidden: showHidden)
+        let maxItems = showAllOverflow ? 5000 : 120
+        let key = cacheKey(for: stdTarget, includeHidden: showHidden) + "|\(maxItems)"
 
         if !forceRefresh, let cached = folderCache[key] {
             nodes = cached.nodes
             fullFolderBytes = cached.totalFolderBytes
             overflowTailCount = cached.tailCount
             overflowTailBytes = cached.tailBytes
+            unreadableCount = cached.unreadableCount
             isRootUnreadable = cached.isRootUnreadable
             lastLoadedURL = stdTarget
             treeVersion += 1
@@ -759,14 +779,15 @@ struct DiskExplorerView: View {
 
         let flag = CancelFlag()
         let sizeCache = store.diskExplorerCache
+        let populateSubs = !showAllOverflow
         activeLoad = flag
         if !quietly { isLoading = true }
         Task.detached(priority: .userInitiated) {
             let scanned = DiskTreeScanner.scanDetailed(
                 at: stdTarget,
                 includeHidden: showHidden,
-                maxChildren: 120,
-                populateSubchildren: true,
+                maxChildren: maxItems,
+                populateSubchildren: populateSubs,
                 cache: sizeCache,
                 isCancelled: { flag.isCancelled }
             )
@@ -783,6 +804,7 @@ struct DiskExplorerView: View {
                 fullFolderBytes = scanned.totalFolderBytes
                 overflowTailCount = scanned.tailCount
                 overflowTailBytes = scanned.tailBytes
+                unreadableCount = scanned.unreadableCount
                 isRootUnreadable = scanned.isRootUnreadable
                 lastLoadedURL = stdTarget
                 treeVersion += 1
@@ -858,7 +880,22 @@ private struct DiskInspectorRow: View {
     let onToggleBasket: () -> Void
     let onRequestPermanentTrashDelete: (DiskTreeNode) -> Void
 
-    var body: some View {
+    private var accessibilityValueText: String {
+        var parts: [String] = []
+        parts.append(node.isUnreadable ? "Нет доступа для чтения" : RUFormat.bytes(node.allocatedBytes))
+        if node.isHardProtected { parts.append("Защищено системой") }
+        if isPicked { parts.append("В корзине сбора") }
+        return parts.joined(separator: ", ")
+    }
+
+    private var accessibilityHintText: String {
+        if node.isHardProtected { return "Защищённый объект нельзя добавить в корзину" }
+        return node.isDirectory
+            ? "Enter — открыть папку, Пробел — добавить в корзину сбора"
+            : "Пробел — добавить в корзину сбора"
+    }
+
+    private var rowContent: some View {
         HStack(spacing: 10) {
             FileIconView(path: node.url.path, size: 24)
             VStack(alignment: .leading, spacing: 3) {
@@ -918,40 +955,65 @@ private struct DiskInspectorRow: View {
             }
             .controlSize(.mini)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 9)
-                .fill(isPicked
-                      ? Color.red.opacity(0.09)
-                      : (isHovered ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03)))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(isPicked ? Color.red.opacity(0.35) : (isHovered ? Color.accentColor.opacity(0.45) : Color.clear), lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if node.isDirectory { onOpen() } }
-        .contextMenu {
-            Button("Показать в Finder") { revealInFinder(node.url) }
-            Button("Скопировать путь") { copyPathToClipboard(node.url) }
-            if !node.isHardProtected {
-                Divider()
-                if inTrash {
-                    Button("Удалить навсегда…", role: .destructive) {
-                        onRequestPermanentTrashDelete(node)
-                    }
-                } else {
-                    Button("Переместить в Корзину", role: .destructive) {
-                        store.deleteSubpaths([(node.url, node.allocatedBytes)], summary: "Карта диска: \(node.name)")
-                    }
-                    Button("Открыть в Абсолютном удалильщике", role: .destructive) {
-                        store.addAbsoluteURLs([node.url])
-                        store.selectedDestination = .absoluteDeleter
-                    }
+    }
+
+    @ViewBuilder
+    private var rowContextMenu: some View {
+        Button("Показать в Finder") { revealInFinder(node.url) }
+        Button("Скопировать путь") { copyPathToClipboard(node.url) }
+        if !node.isHardProtected {
+            Divider()
+            if inTrash {
+                Button("Удалить навсегда…", role: .destructive) {
+                    onRequestPermanentTrashDelete(node)
+                }
+            } else {
+                Button("Переместить в Корзину", role: .destructive) {
+                    store.deleteSubpaths([(node.url, node.allocatedBytes)], summary: "Карта диска: \(node.name)")
+                }
+                Button("Открыть в Абсолютном удалильщике", role: .destructive) {
+                    store.addAbsoluteURLs([node.url])
+                    store.selectedDestination = .absoluteDeleter
                 }
             }
         }
+    }
+
+    var body: some View {
+        let fillColor: Color = isPicked
+            ? Color.red.opacity(0.09)
+            : (isHovered ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03))
+        let strokeColor: Color = isPicked
+            ? Color.red.opacity(0.35)
+            : (isHovered ? Color.accentColor.opacity(0.45) : Color.clear)
+
+        rowContent
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 9).fill(fillColor))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(strokeColor, lineWidth: 1))
+            .contentShape(Rectangle())
+            .focusable()
+            .onKeyPress(.return) {
+                if node.isDirectory && !node.isUnreadable {
+                    onOpen()
+                    return .handled
+                }
+                return .ignored
+            }
+            .onKeyPress(.space) {
+                if !node.isHardProtected {
+                    onToggleBasket()
+                    return .handled
+                }
+                return .ignored
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(node.name)
+            .accessibilityValue(accessibilityValueText)
+            .accessibilityHint(accessibilityHintText)
+            .onTapGesture(count: 2) { if node.isDirectory { onOpen() } }
+            .contextMenu { rowContextMenu }
     }
 }
 

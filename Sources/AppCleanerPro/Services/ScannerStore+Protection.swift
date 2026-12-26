@@ -72,7 +72,7 @@ extension ScannerStore {
             }
         }
         let lockedNow = settings.isUserProtected(path: std)
-        SoundEngine.shared.trigger(.lock, operationID: "lock-\(std)-\(lockedNow)", settings: settings)
+        SoundEngine.shared.trigger(.lock, operationID: "lock-\(UUID().uuidString)", settings: settings)
         showToast(lockedNow ? "🔒 «\(app.name)» защищено от удаления" : "🔓 Защита снята с «\(app.name)»")
     }
 

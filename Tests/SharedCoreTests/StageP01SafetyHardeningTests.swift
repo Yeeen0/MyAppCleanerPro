@@ -110,10 +110,10 @@ struct StageP01SafetyHardeningTests {
         #expect(AdminCommandPolicy.daemonInstallShellScript(sourcePath: fakeBin.path, expectedSHA256: "not-a-hash") == nil)
     }
 
-    @Test("AppURLCommand confirmation policy honors opt-in Shortcuts battery setting while locking destructive paths")
+    @Test("AppURLCommand confirmation policy honors opt-in Shortcuts battery setting while locking destructive and Finder paths")
     func urlConfirmationOptInPolicy() {
         #expect(!AppURLCommand.open.requiresConfirmation(allowUnconfirmedBatteryURLs: false))
-        #expect(!AppURLCommand.toggleHiddenFiles.requiresConfirmation(allowUnconfirmedBatteryURLs: false))
+        #expect(AppURLCommand.toggleHiddenFiles.requiresConfirmation(allowUnconfirmedBatteryURLs: false))
         #expect(AppURLCommand.battery(.init(limitPercent: 80)).requiresConfirmation(allowUnconfirmedBatteryURLs: false))
         #expect(!AppURLCommand.battery(.init(limitPercent: 80)).requiresConfirmation(allowUnconfirmedBatteryURLs: true))
         #expect(AppURLCommand.setHidden(true, paths: ["/tmp/x"]).requiresConfirmation(allowUnconfirmedBatteryURLs: true))

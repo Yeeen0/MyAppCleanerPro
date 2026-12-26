@@ -27,9 +27,11 @@ struct MainView: View {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CanvasBackground())
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    StatusOverlay(store: store, motionPolicy: motionPolicy)
+                }
         }
         .toolbar { MainToolbar(store: store) }
-        .overlay(alignment: .bottom) { StatusOverlay(store: store) }
         .overlay { if isWindowDropTarget { dropHint } }
         .onDrop(of: [.fileURL], isTargeted: $isWindowDropTarget) { providers in
             FileDrop.load(providers) { store.inspectDroppedURLs([$0]) }
@@ -77,16 +79,17 @@ struct MainView: View {
             .background(CanvasBackground())
         }
         .alert(
-            store.pendingURLCommand?.confirmationTitle ?? "Подтверждение действия",
+            store.pendingURLRequest?.command.confirmationTitle ?? "Подтверждение действия",
             isPresented: Binding(
-                get: { store.pendingURLCommand != nil },
-                set: { if !$0 { store.cancelPendingURLCommand() } }
-            )
-        ) {
-            Button("Отмена", role: .cancel) { store.cancelPendingURLCommand() }
-            Button("Выполнить") { store.confirmPendingURLCommand() }
-        } message: {
-            Text(store.pendingURLCommand?.confirmationMessage ?? "")
+                get: { store.pendingURLRequest != nil },
+                set: { if !$0 { store.cancelPendingURLRequest() } }
+            ),
+            presenting: store.pendingURLRequest
+        ) { request in
+            Button("Отмена", role: .cancel) { store.cancelPendingURLRequest(id: request.id) }
+            Button("Выполнить") { store.confirmPendingURLRequest(id: request.id) }
+        } message: { request in
+            Text(request.command.confirmationMessage)
         }
         .alert("Не всё удалось удалить", isPresented: Binding(
             get: { store.lastTrashError != nil },
@@ -227,28 +230,35 @@ private struct ScanToolbarItem: View {
 
 private struct StatusOverlay: View {
     var store: ScannerStore
+    var motionPolicy: MotionPolicy
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            if store.isDeleting {
-                DeletionCard(store: store)
-            } else if let receipt = store.latestReceipt {
-                CompactReceiptBanner(
-                    receipt: receipt,
-                    canUndoThisReceipt: store.canUndoReceipt(receipt),
-                    onInspect: { store.presentedReceipt = receipt },
-                    onUndo: { store.undoReceipt(receipt) },
-                    onDismiss: { store.latestReceipt = nil }
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if let toast = store.toast {
-                ToastView(toast: toast, store: store)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+        let hasBanner = store.isDeleting || store.latestReceipt != nil || store.toast != nil
+        if hasBanner {
+            Group {
+                if store.isDeleting {
+                    DeletionCard(store: store)
+                } else if let receipt = store.latestReceipt {
+                    CompactReceiptBanner(
+                        receipt: receipt,
+                        canUndoThisReceipt: store.canUndoReceipt(receipt),
+                        onInspect: { store.presentedReceipt = receipt },
+                        onUndo: { store.undoReceipt(receipt) },
+                        onDismiss: { store.latestReceipt = nil }
+                    )
+                    .transition(motionPolicy.allowsSpatialMotion(reduceMotion: reduceMotion) ? .move(edge: .bottom).combined(with: .opacity) : .opacity)
+                } else if let toast = store.toast {
+                    ToastView(toast: toast, store: store)
+                        .transition(motionPolicy.allowsSpatialMotion(reduceMotion: reduceMotion) ? .move(edge: .bottom).combined(with: .opacity) : .opacity)
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
+            .animation(motionPolicy.spring(duration: 0.30, bounce: 0.08, reduceMotion: reduceMotion), value: store.latestReceipt?.id)
+            .animation(motionPolicy.easeOut(duration: 0.2, reduceMotion: reduceMotion), value: store.toast)
         }
-        .padding(.bottom, 22)
-        .animation(.spring(duration: 0.30, bounce: 0.08), value: store.latestReceipt?.id)
-        .animation(.easeInOut(duration: 0.2), value: store.toast)
     }
 }
 

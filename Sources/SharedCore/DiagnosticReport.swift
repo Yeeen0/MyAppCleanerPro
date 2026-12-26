@@ -116,6 +116,7 @@ public struct DiagnosticDaemonSummary: Codable, Equatable, Sendable {
 public enum GitHubIssueTemplateKind: String, Sendable {
     case bugReport = "bug_report.yml"
     case smcHardwareReport = "smc_hardware_report.yml"
+    case detectionReport = "detection_report.yml"
     case featureRequest = "feature_request.yml"
 }
 
@@ -188,15 +189,44 @@ public struct DiagnosticReport: Codable, Equatable, Sendable {
         #endif
     }
 
-    /// Strict validator for `hw.model` tokens (e.g., `MacBookPro18,1`, `Mac15,6`). Rejects arbitrary strings/paths.
+    /// Returns a copy with `hardwareModel` synchronously cleared (`#34`).
+    public func withoutHardwareModel() -> DiagnosticReport {
+        DiagnosticReport(
+            appVersion: appVersion,
+            daemonProtocolVersion: daemonProtocolVersion,
+            osVersion: osVersion,
+            osBuild: osBuild,
+            architecture: architecture,
+            hardwareModel: nil,
+            includeHardwareModel: false,
+            fullDiskAccess: fullDiskAccess,
+            finderExtensionStatus: finderExtensionStatus,
+            loginItemStatus: loginItemStatus,
+            daemon: daemon,
+            scanDurationSeconds: nil,
+            errorCodes: errorCodes,
+            smcKeyProbes: smcKeyProbes
+        )
+    }
+
+    /// Strict whole-token validator for Apple Mac `hw.model` tokens (e.g., `MacBookPro18,1`, `Mac15,6`, `iMac21,1`, `#45`).
     public static func sanitizeHardwareModel(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 4, trimmed.count <= 32,
-              trimmed.hasPrefix("Mac"),
-              trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == ",") }) else {
-            return nil
-        }
+        guard trimmed.count >= 6, trimmed.count <= 28 else { return nil }
+        // Must match ^(Mac|iMac)[A-Za-z]{0,14}[0-9]{1,2},[0-9]{1,2}$
+        let prefixOK = trimmed.hasPrefix("Mac") || trimmed.hasPrefix("iMac")
+        guard prefixOK else { return nil }
+        let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let left = parts[0]
+        let right = parts[1]
+        guard !right.isEmpty, right.count <= 2, right.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        guard let firstDigitIdx = left.firstIndex(where: { $0.isASCII && $0.isNumber }) else { return nil }
+        let family = left[..<firstDigitIdx]
+        let majorDigits = left[firstDigitIdx...]
+        guard family.count >= 3, family.count <= 18, family.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
+        guard !majorDigits.isEmpty, majorDigits.count <= 2, majorDigits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         return trimmed
     }
 

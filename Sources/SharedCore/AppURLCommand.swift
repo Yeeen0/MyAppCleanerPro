@@ -1,5 +1,19 @@
 import Foundation
 
+/// Frozen confirmation envelope for one incoming `appcleanerpro://` URL (`#32`).
+/// Ensures a second incoming URL NEVER overwrites an already-displayed confirmation dialog.
+public struct PendingURLRequest: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let receivedAt: Date
+    public let command: AppURLCommand
+
+    public init(id: UUID = UUID(), receivedAt: Date = Date(), command: AppURLCommand) {
+        self.id = id
+        self.receivedAt = receivedAt
+        self.command = command
+    }
+}
+
 /// Commands accepted through `appcleanerpro://…`.
 ///
 /// Custom URL schemes do NOT authenticate the caller (any webpage, script, or extension can open them).
@@ -37,19 +51,19 @@ public enum AppURLCommand: Equatable, Sendable {
         }
     }
 
-    /// Default confirmation policy:
-    /// - `.open` and `.toggleHiddenFiles` (Finder toolbar Eye button — reversible visibility toggle) run immediately;
-    /// - `.setHidden` and `.queueForDeletion` ALWAYS require explicit UI confirmation;
-    /// - `.battery` requires confirmation unless the user opted into `allowUnconfirmedBatteryURLs`.
+    /// Default confirmation policy (`#32`):
+    /// - `.open` brings the window to front immediately;
+    /// - `.toggleHiddenFiles`, `.setHidden`, and `.queueForDeletion` ALWAYS require explicit UI confirmation;
+    /// - `.battery` requires confirmation unless the user opted into `allowUnconfirmedBatteryURLs` (applies to ALL callers).
     public var requiresConfirmation: Bool {
         requiresConfirmation(allowUnconfirmedBatteryURLs: false)
     }
 
     public func requiresConfirmation(allowUnconfirmedBatteryURLs: Bool) -> Bool {
         switch self {
-        case .open, .toggleHiddenFiles:
+        case .open:
             return false
-        case .setHidden, .queueForDeletion:
+        case .toggleHiddenFiles, .setHidden, .queueForDeletion:
             return true
         case .battery:
             return !allowUnconfirmedBatteryURLs

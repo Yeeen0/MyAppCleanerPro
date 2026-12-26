@@ -330,7 +330,7 @@ struct BatteryView: View {
                         if !editing {
                             SoundEngine.shared.trigger(
                                 .limit,
-                                operationID: "limit-slider:\(battery.config.limitPercent):\(Int(Date().timeIntervalSince1970))",
+                                operationID: "limit-control-\(UUID().uuidString)",
                                 settings: store.settings
                             )
                         }

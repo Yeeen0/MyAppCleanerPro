@@ -296,25 +296,33 @@ struct SettingsView: View {
                 ))
 
                 if store.settings.playSounds {
-                    HStack(spacing: 10) {
-                        Text("Набор сигналов:")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Picker("", selection: Binding(
-                            get: { store.settings.soundDetail },
-                            set: { val in store.updateSettings { $0.soundDetail = val } }
-                        )) {
-                            ForEach(SoundDetailLevel.allCases) { level in
-                                Text(level.title).tag(level)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            Text("Набор сигналов:")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("", selection: Binding(
+                                get: { store.settings.soundDetail },
+                                set: { val in
+                                    store.updateSettings { $0.soundDetail = val }
+                                    SoundEngine.shared.cancelPending()
+                                }
+                            )) {
+                                ForEach(SoundDetailLevel.allCases) { level in
+                                    Text(level.title).tag(level)
+                                }
                             }
+                            .labelsHidden()
+                            .frame(width: 240)
+                            Button("Прослушать") {
+                                SoundEngine.shared.trigger(.scan, operationID: UUID().uuidString, settings: store.settings, forceAllowInPreview: true)
+                            }
+                            .controlSize(.small)
+                            Spacer()
                         }
-                        .labelsHidden()
-                        .frame(width: 240)
-                        Button("Прослушать") {
-                            SoundEngine.shared.trigger(.scan, operationID: UUID().uuidString, settings: store.settings, forceAllowInPreview: true)
-                        }
-                        .controlSize(.small)
-                        Spacer()
+                        Text("Звук автоматически молчит при системном mute и на внешних DAC/HDMI с фиксированной громкостью без статуса mute в CoreAudio.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.leading, 20)
                 }
@@ -322,7 +330,7 @@ struct SettingsView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Иконка приложения")
+                    Text("Иконка в Dock (во время работы)")
                         .font(.subheadline.weight(.medium))
                     HStack(spacing: 12) {
                         ForEach(AppIconChoice.allCases) { choice in
@@ -364,7 +372,7 @@ struct SettingsView: View {
                     set: { _ in store.toggleFinderHiddenFiles() }
                 ))
 
-                Toggle("Разрешать URL-команды батареи (Быстрые команды) без подтверждения", isOn: Binding(
+                Toggle("Разрешать любые внешние URL appcleanerpro://battery (включая Быстрые команды) без подтверждения", isOn: Binding(
                     get: { store.settings.allowUnconfirmedBatteryURLs },
                     set: { val in store.updateSettings { $0.allowUnconfirmedBatteryURLs = val } }
                 ))
@@ -495,10 +503,9 @@ struct SettingsView: View {
                     Spacer()
                 }
 
-                Toggle("Разрешить проверку обновлений на GitHub Releases (opt-in)", isOn: Binding(
-                    get: { store.settings.checkUpdatesAutomatically },
-                    set: { val in store.updateSettings { $0.checkUpdatesAutomatically = val } }
-                ))
+                Text("Проверка обновлений выполняется строго вручную по кнопке ниже (0 фоновых сетевых запросов). Автоматическая загрузка и установка не выполняются.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
                     Button {

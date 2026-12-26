@@ -115,28 +115,43 @@ public enum DesignMetrics {
 }
 
 /// Loads curated v4.0 3D ceramic/cobalt/mint RGBA artwork from `Contents/Resources/Artwork/`
-/// without decoding 2K masters at startup. Falls back cleanly to a monochrome SF Symbol in raw CLT runs.
+/// with cost-bounded `NSCache` and corrupt-`@2x` fallback to `@1x` (`#43`).
 final class ArtworkLoader: @unchecked Sendable {
     static let shared = ArtworkLoader()
     private let cache = NSCache<NSString, NSImage>()
 
     private init() {
         cache.countLimit = 32
+        cache.totalCostLimit = 32 * 1024 * 1024 // 32 MB ceiling (`#43`)
     }
 
-    func image(named id: String) -> NSImage? {
-        let key = id as NSString
+    func image(named id: String, from artworkDirectory: URL? = nil, preferRetina: Bool = true) -> NSImage? {
+        let key = "\(artworkDirectory?.path ?? "bundle")|\(preferRetina ? "2x" : "1x")|\(id)" as NSString
         if let cached = cache.object(forKey: key) {
             return cached
         }
-        guard let resURL = Bundle.main.resourceURL else { return nil }
-        let artworkDir = resURL.appendingPathComponent("Artwork", isDirectory: true)
+        let artworkDir: URL
+        if let custom = artworkDirectory {
+            artworkDir = custom
+        } else if let resURL = Bundle.main.resourceURL {
+            artworkDir = resURL.appendingPathComponent("Artwork", isDirectory: true)
+        } else {
+            return nil
+        }
+
         let retina = artworkDir.appendingPathComponent("\(id)@2x.png")
         let base = artworkDir.appendingPathComponent("\(id).png")
-        let candidate = FileManager.default.fileExists(atPath: retina.path) ? retina : base
-        guard let loaded = NSImage(contentsOf: candidate) else { return nil }
-        cache.setObject(loaded, forKey: key)
-        return loaded
+        let candidates = preferRetina ? [retina, base] : [base, retina]
+
+        for candidate in candidates {
+            guard FileManager.default.fileExists(atPath: candidate.path),
+                  let loaded = NSImage(contentsOf: candidate),
+                  loaded.size.width > 0, loaded.size.height > 0 else { continue }
+            let cost = max(1, Int(loaded.size.width * loaded.size.height * 4))
+            cache.setObject(loaded, forKey: key, cost: cost)
+            return loaded
+        }
+        return nil
     }
 
     func iconResourceName(for choice: AppIconChoice) -> String {

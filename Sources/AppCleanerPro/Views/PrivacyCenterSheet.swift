@@ -13,10 +13,16 @@ struct PrivacyCenterSheet: View {
     @State private var includeHardwareModel: Bool = true
     @State private var showJSON: Bool = false
     @State private var report: DiagnosticReport?
+    @State private var generation: Int = 0
+    @State private var builtGeneration: Int = -1
     @State private var copied: Bool = false
 
+    private var isReportFresh: Bool {
+        report != nil && builtGeneration == generation
+    }
+
     private var previewText: String {
-        guard let report else { return "Формирование локального отчёта..." }
+        guard let report, isReportFresh else { return "Формирование актуального локального отчёта..." }
         return showJSON ? report.toJSONString() : report.toMarkdown()
     }
 
@@ -77,7 +83,13 @@ struct PrivacyCenterSheet: View {
                 Toggle("Включить модель Mac (hw.model, например MacBookPro18,1)", isOn: $includeHardwareModel)
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .onChange(of: includeHardwareModel) { _, _ in regenerate() }
+                    .onChange(of: includeHardwareModel) { _, newValue in
+                        // Synchronously strip hardwareModel immediately on opt-out so clipboard/preview can NEVER leak stale model (`#34`).
+                        if !newValue {
+                            report = report?.withoutHardwareModel()
+                        }
+                        regenerate()
+                    }
                 Spacer()
                 Picker("", selection: $showJSON) {
                     Text("Markdown").tag(false)
@@ -99,45 +111,64 @@ struct PrivacyCenterSheet: View {
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
+                    guard isReportFresh else { return }
                     copyToClipboard(previewText)
                     copied = true
                     store.showToast("Диагностический отчёт скопирован в буфер")
                 } label: {
-                    Label(copied ? "Скопировано" : "Скопировать отчёт", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    Label(copied ? "Скопировано" : "Скопировать", systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(!isReportFresh)
 
                 Button {
+                    guard isReportFresh else { return }
                     copyToClipboard(previewText)
                     if let url = DiagnosticReport.gitHubIssueURL(template: .bugReport) {
                         NSWorkspace.shared.open(url)
                     }
                 } label: {
-                    Label("Открыть Bug Report", systemImage: "ladybug")
+                    Label("Bug Report", systemImage: "ladybug")
                 }
+                .disabled(!isReportFresh)
 
                 Button {
+                    guard isReportFresh else { return }
                     copyToClipboard(previewText)
                     if let url = DiagnosticReport.gitHubIssueURL(template: .smcHardwareReport) {
                         NSWorkspace.shared.open(url)
                     }
                 } label: {
-                    Label("Отчёт совместимости AppleSMC", systemImage: "battery.100percent.bolt")
+                    Label("AppleSMC", systemImage: "battery.100percent.bolt")
                 }
+                .disabled(!isReportFresh)
+
+                Button {
+                    guard isReportFresh else { return }
+                    copyToClipboard(previewText)
+                    if let url = DiagnosticReport.gitHubIssueURL(template: .detectionReport) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Label("Детекция", systemImage: "sparkle.magnifyingglass")
+                }
+                .disabled(!isReportFresh)
 
                 Spacer()
                 Button("Закрыть") { dismiss() }
             }
         }
         .padding(20)
-        .frame(width: 720)
+        .frame(width: 740)
         .onAppear { regenerate() }
     }
 
     private func regenerate() {
         copied = false
+        generation += 1
+        let myGen = generation
         let includeModel = includeHardwareModel
         let fda = store.hasFullDiskAccess
         let finderStatus: DiagnosticFeatureStatus = finderExtEnabled ? .enabled : .disabled
@@ -175,7 +206,10 @@ struct PrivacyCenterSheet: View {
                 rawErrors: rawErrs
             )
             await MainActor.run {
+                // Reject stale out-of-order detached generation (`#34`).
+                guard myGen == generation else { return }
                 report = built
+                builtGeneration = myGen
             }
         }
     }

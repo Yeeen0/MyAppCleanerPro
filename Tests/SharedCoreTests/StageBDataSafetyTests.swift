@@ -270,7 +270,7 @@ struct StageBDataSafetyTests {
         // Confirmation policy: .open and reversible Finder .toggleHiddenFiles run directly;
         // .setHidden, .queueForDeletion, and default .battery require confirmation.
         #expect(!AppURLCommand.open.requiresConfirmation)
-        #expect(!AppURLCommand.toggleHiddenFiles.requiresConfirmation)
+        #expect(AppURLCommand.toggleHiddenFiles.requiresConfirmation)
         #expect(AppURLCommand.setHidden(true, paths: ["/tmp/a"]).requiresConfirmation)
         #expect(AppURLCommand.queueForDeletion(paths: ["/tmp/a"]).requiresConfirmation)
         #expect(AppURLCommand.battery(.init(limitPercent: 80)).requiresConfirmation)

@@ -19,18 +19,50 @@ enum DiskItemKind: CaseIterable {
         }
     }
 
-    var color: Color {
+    /// Canonical sRGB hex value used for both rendering and WCAG 2.1 contrast calculation (`#37`).
+    var srgbHex: UInt32 {
         switch self {
-        case .application: return Color(srgbHex: 0x2265CC)
-        case .games: return Color(srgbHex: 0x48B4AE)
-        case .cache: return Color(srgbHex: 0x6DA4EF)
-        case .media: return Color(srgbHex: 0x9C93DA)
-        case .developer: return Color(srgbHex: 0x306BCD)
-        case .archive: return Color(srgbHex: 0x77ACF3)
-        case .hidden: return Color(srgbHex: 0xA1AEC3)
-        case .folder: return Color(srgbHex: 0x59C6B8)
-        case .file: return Color(srgbHex: 0x8F9BB0)
+        case .application: return 0x2265CC
+        case .games: return 0x48B4AE
+        case .cache: return 0x6DA4EF
+        case .media: return 0x9C93DA
+        case .developer: return 0x306BCD
+        case .archive: return 0x77ACF3
+        case .hidden: return 0xA1AEC3
+        case .folder: return 0x59C6B8
+        case .file: return 0x8F9BB0
         }
+    }
+
+    var color: Color { Color(srgbHex: srgbHex) }
+
+    /// Computes WCAG 2.1 blended tile contrast and picks dark navy (`#10233B`) or pure white (`#FFFFFF`)
+    /// so tile labels achieve >= 4.5:1 contrast across ALL tile fills in Light, Dark, and Increased Contrast modes (`#37`).
+    static func contrastingInk(forTileHex tileHex: UInt32, opacity: Double, scheme: ColorScheme) -> Color {
+        let bgHex: UInt32 = (scheme == .dark) ? 0x21252C : 0xFFFFFF
+        let tr = Double((tileHex >> 16) & 0xFF) / 255.0
+        let tg = Double((tileHex >> 8) & 0xFF) / 255.0
+        let tb = Double(tileHex & 0xFF) / 255.0
+        let br = Double((bgHex >> 16) & 0xFF) / 255.0
+        let bg = Double((bgHex >> 8) & 0xFF) / 255.0
+        let bb = Double(bgHex & 0xFF) / 255.0
+
+        let r = tr * opacity + br * (1.0 - opacity)
+        let g = tg * opacity + bg * (1.0 - opacity)
+        let b = tb * opacity + bb * (1.0 - opacity)
+
+        let tileLum = relativeLuminance(r: r, g: g, b: b)
+        let whiteContrast = (1.0 + 0.05) / (tileLum + 0.05)
+        let darkInkLum = relativeLuminance(r: 0x0B / 255.0, g: 0x16 / 255.0, b: 0x26 / 255.0)
+        let darkContrast = (tileLum + 0.05) / (darkInkLum + 0.05)
+        return darkContrast >= whiteContrast ? Color(srgbHex: 0x0B1626) : Color.white
+    }
+
+    private static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {
+        func linear(_ c: Double) -> Double {
+            c <= 0.03928 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
 
     private static let gameNames: Set<String> = [
@@ -104,6 +136,8 @@ struct TreemapView: View {
     @Binding var hoveredID: String?
 
     @State private var memo = TreemapLayoutMemo()
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         GeometryReader { proxy in
@@ -162,17 +196,21 @@ struct TreemapView: View {
         let isHovered = (hoveredID == tile.kind.id)
 
         let baseColor: Color
+        let tileHex: UInt32?
         let isPicked: Bool
         let isProtected: Bool
         let isOther: Bool
         switch tile.kind {
         case .node(let node):
-            baseColor = DiskItemKind(node).color
+            let kind = DiskItemKind(node)
+            baseColor = kind.color
+            tileHex = kind.srgbHex
             isPicked = isInBasket(node)
             isProtected = node.isHardProtected
             isOther = false
         case .other:
             baseColor = Color.secondary
+            tileHex = nil
             isPicked = false
             isProtected = false
             isOther = true
@@ -180,8 +218,13 @@ struct TreemapView: View {
 
         let fillOpacity: Double = isOther
             ? (isHovered ? 0.55 : 0.35)
-            : (isHovered ? 0.96 : 0.84)
+            : (contrast == .increased ? 0.96 : (isHovered ? 0.96 : 0.86))
         context.fill(shape, with: .color(baseColor.opacity(fillOpacity)))
+        let textColor: Color = if let tileHex {
+            DiskItemKind.contrastingInk(forTileHex: tileHex, opacity: fillOpacity, scheme: scheme)
+        } else {
+            .primary
+        }
 
         // Signature v4.0 "Срез" overlay: horizontal cut line at `before / after` height + 45° diagonal hatching below
         if showSliceOverlay, case .node(let node) = tile.kind,
@@ -201,17 +244,17 @@ struct TreemapView: View {
                     hatch.addLine(to: CGPoint(x: x + growthRect.height, y: growthRect.minY))
                     x += step
                 }
-                layer.stroke(hatch, with: .color(Color.white.opacity(0.24)), lineWidth: 1)
+                layer.stroke(hatch, with: .color(textColor.opacity(0.24)), lineWidth: 1)
             }
             var cutLine = Path()
             cutLine.move(to: CGPoint(x: frame.minX + 1, y: cutY))
             cutLine.addLine(to: CGPoint(x: frame.maxX - 1, y: cutY))
-            context.stroke(cutLine, with: .color(Color.white.opacity(0.92)), lineWidth: 1.5)
+            context.stroke(cutLine, with: .color(textColor.opacity(0.92)), lineWidth: 1.5)
 
             if frame.width >= 96, growthRect.height >= 26 {
                 let deltaText = Text("+\(RUFormat.bytes(comp.deltaBytes))")
                     .font(.system(size: 13, weight: .bold).monospacedDigit())
-                    .foregroundColor(.white)
+                    .foregroundColor(textColor)
                 context.draw(deltaText, at: CGPoint(x: frame.minX + 10, y: cutY + 14), anchor: .leading)
             }
         }
@@ -234,13 +277,13 @@ struct TreemapView: View {
                 context.stroke(dot, with: .color(.white), lineWidth: 1.5)
             }
         } else if isHovered && !isOther {
-            context.stroke(shape, with: .color(.white.opacity(0.95)), lineWidth: 2.2)
+            context.stroke(shape, with: .color(textColor.opacity(0.90)), lineWidth: 2.2)
         }
 
         if isProtected && !isPicked && frame.width >= 60 && frame.height >= 30 {
             let lockIcon = Image(systemName: "lock.fill")
             context.draw(
-                context.resolve(Text(lockIcon).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.75))),
+                context.resolve(Text(lockIcon).font(.system(size: 10, weight: .semibold)).foregroundStyle(textColor.opacity(0.85))),
                 at: CGPoint(x: frame.maxX - 7, y: frame.minY + 6),
                 anchor: .topTrailing
             )
@@ -255,7 +298,6 @@ struct TreemapView: View {
             width: max(0, frame.width - 6 - trailingReserve),
             height: max(0, frame.height - 8)
         )))
-        let textColor: Color = isOther ? .primary : .white
         let title = Text(tile.kind.title)
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(textColor)
@@ -263,13 +305,13 @@ struct TreemapView: View {
         if frame.height >= 36 {
             let size = Text(RUFormat.bytes(tile.kind.bytes))
                 .font(.system(size: 10, weight: .medium).monospacedDigit())
-                .foregroundStyle(textColor.opacity(0.9))
+                .foregroundStyle(textColor.opacity(0.92))
             inner.draw(size, at: CGPoint(x: frame.minX + 7, y: frame.minY + 19), anchor: .topLeading)
         }
         if frame.width >= 72, frame.height >= 52 {
             let pct = Text(String(format: "%.1f%%", tile.sharePercent))
-                .font(.system(size: 9).monospacedDigit())
-                .foregroundStyle(textColor.opacity(0.75))
+                .font(.system(size: 9, weight: .medium).monospacedDigit())
+                .foregroundStyle(textColor.opacity(0.88))
             inner.draw(pct, at: CGPoint(x: frame.minX + 7, y: frame.minY + 32), anchor: .topLeading)
         }
     }

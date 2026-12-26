@@ -109,9 +109,29 @@ struct SunburstView: View {
                     .allowsHitTesting(false)
             }
         }
+        .focusable()
+        .onKeyPress(.return) {
+            if let seg = hoveredSegment {
+                switch seg.kind {
+                case .node(let n) where n.isDirectory:
+                    onOpen(n)
+                    return .handled
+                case .other:
+                    onExpandOther()
+                    return .handled
+                default:
+                    break
+                }
+            }
+            if canGoUp {
+                onGoUp()
+                return .handled
+            }
+            return .ignored
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Кольцевая карта диска: \(rootTitle), \(RUFormat.bytes(totalBytes))")
-        .accessibilityHint("Нажмите Enter или выберите элемент в списке справа")
+        .accessibilityHint("Нажмите Enter, чтобы перейти к выбранному сектору или подняться на уровень выше, либо используйте список справа")
     }
 
     private func centerSummary(radius: CGFloat) -> some View {
