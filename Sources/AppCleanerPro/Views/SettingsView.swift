@@ -569,26 +569,77 @@ struct SettingsView: View {
     }
 
     private func uninstallAppCleanerProCompletely() {
-        isUninstallingSelf = true
-        if battery.daemonInstalled {
-            battery.uninstallDaemon()
+        // #03: Strictly sequential async uninstall — NEVER delete local data, Undo, Login Item, or FinderSync
+        // if an operation is busy or the user cancels/fails administrator daemon removal!
+        guard !isUninstallingSelf else { return }
+        guard !store.isScanning && !store.isDeleting && !battery.isWorking else {
+            store.showToast("Дождитесь завершения активного сканирования, удаления или операции с батареей.")
+            return
         }
-        try? SMAppService.mainApp.unregister()
-        refreshLoginItemStatus()
-
+        isUninstallingSelf = true
+        let hasQuarantine = !store.quarantineBatches.isEmpty
         let appBundleURL = Bundle.main.bundleURL
         let supportDir = AppPaths.userSupportDir
-        Task.detached(priority: .userInitiated) {
-            FinderExtension.disable()
-            try? FileManager.default.removeItem(at: supportDir)
-            await MainActor.run {
-                isUninstallingSelf = false
-                finderExtEnabled = false
+
+        Task { @MainActor in
+            defer { isUninstallingSelf = false }
+
+            // Step 1: Remove root battery daemon FIRST and await verified result.
+            if battery.daemonInstalled {
+                do {
+                    try await battery.uninstallDaemonAsync()
+                } catch {
+                    // User cancelled admin prompt or bootout/removal failed -> leave ALL local data & integrations untouched!
+                    store.showToast(error.localizedDescription)
+                    return
+                }
+            }
+
+            // Step 2: Unregister Login Item & verify.
+            var stepWarnings: [String] = []
+            do {
+                if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+                    try await SMAppService.mainApp.unregister()
+                }
+            } catch {
+                stepWarnings.append("Login Item: \(error.localizedDescription)")
+            }
+            refreshLoginItemStatus()
+
+            // Step 3: Disable FinderSync extension and delete local user support directory (reporting errors honestly).
+            let (finderDisabled, removeError) = await Task.detached(priority: .userInitiated) { () -> (Bool, String?) in
+                let disabledOK = FinderExtension.disable()
+                var errMsg: String? = nil
+                if FileManager.default.fileExists(atPath: supportDir.path) {
+                    do {
+                        try FileManager.default.removeItem(at: supportDir)
+                    } catch {
+                        errMsg = error.localizedDescription
+                    }
+                }
+                return (disabledOK, errMsg)
+            }.value
+
+            finderExtEnabled = !finderDisabled
+            if !finderDisabled {
+                stepWarnings.append("Расширение Finder отключите вручную в Настройках macOS")
+            }
+            if let removeError {
+                stepWarnings.append("Не удалось удалить \(supportDir.lastPathComponent): \(removeError)")
+            } else {
                 store.clearSavedScan()
                 store.clearStorageTimeline()
-                store.showToast("Служебные данные удалены. Перенесите AppCleaner Pro.app в Корзину.")
-                NSWorkspace.shared.activateFileViewerSelecting([appBundleURL])
             }
+
+            let quarantineNote = hasQuarantine
+                ? " Приватный root-карантин в /Library/Application Support/AppCleanerPro/Quarantine сохранён."
+                : ""
+            if stepWarnings.isEmpty {
+                store.showToast("Служебные данные удалены.\(quarantineNote) Перенесите AppCleaner Pro.app в Корзину.")
+            } else {
+                store.showToast("Выполнено частично (\(stepWarnings.joined(separator: "; "))).\(quarantineNote)")
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([appBundleURL])
         }
     }
 
@@ -691,7 +742,9 @@ private enum FinderExtension {
         return false
     }
 
-    static func disable() {
-        ProcessRunner.run("/usr/bin/pluginkit", ["-e", "ignore", "-i", identifier], timeout: 10)
+    @discardableResult
+    static func disable() -> Bool {
+        let res = ProcessRunner.run("/usr/bin/pluginkit", ["-e", "ignore", "-i", identifier], timeout: 10)
+        return res.succeeded && !isEnabled()
     }
 }

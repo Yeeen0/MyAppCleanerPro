@@ -85,6 +85,16 @@ public struct BatterySnapshot: Codable, Equatable, Sendable {
 }
 
 public enum BatteryTelemetry {
+    /// Returns true if an `AppleSmartBattery` IOKit service is physically present on this Mac
+    /// (separates desktops without a battery from a transient property read failure, `#20`).
+    public static func hasInternalBattery() -> Bool {
+        guard let matching = IOServiceMatching("AppleSmartBattery") else { return false }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return false }
+        IOObjectRelease(service)
+        return true
+    }
+
     /// Cheap check of a single property, without copying the whole battery dictionary.
     public static func isExternalPowerConnected() -> Bool {
         guard let matching = IOServiceMatching("AppleSmartBattery") else { return false }

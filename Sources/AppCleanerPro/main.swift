@@ -39,7 +39,15 @@ struct AppCleanerProApp: App {
                 .frame(minWidth: 1080, minHeight: 700)
                 .onAppear {
                     ArtworkLoader.shared.applyAppIcon(choice: store.settings.appIconChoice)
-                    store.onBatteryCommand = { change in battery.updateConfig(change.apply) }
+                    store.onBatteryCommand = { change in
+                        guard battery.canControlBattery else {
+                            store.showToast(battery.daemonCompatibility.requiresUserAction
+                                ? "Управление батареей заблокировано: обновите фоновый сервис во вкладке «Батарея»"
+                                : battery.assessment.modeSubtitle)
+                            return
+                        }
+                        battery.updateConfig(change.apply)
+                    }
                     appDelegate.onOpenURLs = { urls in
                         for url in urls {
                             if url.scheme?.lowercased() == "appcleanerpro" {
@@ -55,10 +63,15 @@ struct AppCleanerProApp: App {
         .commands {
             CommandGroup(replacing: .undoRedo) {
                 Button("Отменить последнее удаление") {
-                    store.undoLastDeletion()
+                    if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+                       let um = textView.undoManager, um.canUndo {
+                        um.undo()
+                    } else {
+                        store.undoLastDeletion()
+                    }
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(!store.canUndo)
+                .disabled(!store.canUndo && !((NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager?.canUndo ?? false))
             }
             CommandGroup(after: .newItem) {
                 Button("Полное сканирование") {

@@ -9,10 +9,11 @@ private let messageSystemWillSleep: UInt32 = 0xE000_0280
 private let messageSystemWillNotSleep: UInt32 = 0xE000_0290
 private let messageSystemHasPoweredOn: UInt32 = 0xE000_0300
 
-/// Root control loop of the charge limiter.
+/// Root control loop of the charge limiter (`#04`, `#05`, `#21`, `#22`).
 ///
 /// All state is confined to `queue`: the timer, both signal sources, the config watcher and the IOKit power
 /// notifications are delivered there, so nothing here needs a lock.
+/// EVERY hardware write is routed through `SMCWriteAuthorizer`.
 final class BatteryDaemon: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.appcleanerpro.batteryd", qos: .utility)
     private let pid = getpid()
@@ -22,7 +23,11 @@ final class BatteryDaemon: @unchecked Sendable {
     private var appPresence = DaemonAppPresenceTracker(requiredConsecutiveMisses: 2)
     private var capabilityProfile = SMCController.probeCapabilityProfile()
     private var wasHeatPaused = false
-    private var lostKeysHandled = false
+    /// Tracks whether this daemon owns an active SMC hold (charging/adapter/LED) that needs verified release on mode exit.
+    private var ownsActiveHold = false
+    /// Prevents repeated write loops when a lost-keys recovery fails; reset only on wake or config change.
+    private var lostKeysRecoveryAttempted = false
+    private var lastTransitionError: String?
     private var lastRefresh = Date.distantPast
     private var lastHistoryCheck = Date.distantPast
     private var lastAppCheck = Date.distantPast
@@ -55,31 +60,47 @@ final class BatteryDaemon: @unchecked Sendable {
 
     private func tick(force: Bool = false) {
         defer { schedule() }
+        let prevConfig = config
         // A file caught half-written must not look like "limit switched off", so the last good config stays.
         if let fresh = readConfig() { config = fresh }
+        if config != prevConfig {
+            lostKeysRecoveryAttempted = false
+            lastTransitionError = nil
+        }
 
         // During a Dark Wake the sleep plan stays in force; see `SleepGate`.
         if sleepGate.isHolding(uptime: ProcessInfo.processInfo.systemUptime) { return }
 
-        // Self-cleanup: if the user deleted AppCleaner Pro.app, restore normal charging and unload daemon.
-        if checkAppRemovedAndSelfCleanupIfNeeded() { return }
+        // Self-pause if AppCleaner Pro.app was removed (never deletes plist; keeps heartbeat fresh).
+        if checkAppRemovedAndPauseIfNeeded() { return }
 
+        let hasBatteryHW = BatteryTelemetry.hasInternalBattery()
         guard let battery = BatteryTelemetry.read() else {
-            // Without a charge level nobody can tell when 25% is reached: give the adapter back at once.
+            // Release any idle sleep assertion immediately so Mac doesn't stay awake on telemetry error (`#05`).
+            setIdleSleepPrevented(false)
+            wasHeatPaused = false
             var smc = SMCController.readChargingState()
-            var recoveryError: String? = "Не удалось прочитать AppleSmartBattery"
-            if smc.adapterInhibited {
+            let presence: BatteryPresence = hasBatteryHW ? .transientReadFailure : .absent
+            let assessment = BatteryCapabilityResolver.assess(
+                batteryPresence: presence,
+                smcState: smc,
+                profile: capabilityProfile,
+                config: config
+            )
+            // ONLY recover adapter if we physically have a battery AND held an active adapter inhibit (`#05`).
+            var recoveryError: String? = hasBatteryHW ? "Не удалось прочитать AppleSmartBattery" : nil
+            if hasBatteryHW && smc.adapterInhibited && capabilityProfile.supportsAdapterControl {
                 let report = SMCController.setAdapterInhibited(false, currentPercent: nil)
                 smc = report.stateAfter ?? smc
                 if !report.success, let err = report.errorMessage { recoveryError = err }
             }
-            publish(smc: smc, action: "Не удалось прочитать данные батареи", error: recoveryError, ledError: nil)
+            publish(smc: smc, action: assessment.modeSubtitle, error: recoveryError, ledError: nil)
             return
         }
 
         var smc = SMCController.readChargingState()
         let assessment = BatteryCapabilityResolver.assess(
-            hasBattery: true,
+            batteryPresence: .present,
             smcState: smc,
             profile: capabilityProfile,
             config: config
@@ -88,22 +109,67 @@ final class BatteryDaemon: @unchecked Sendable {
         if !assessment.allowsSMCWrites {
             setIdleSleepPrevented(false)
             wasHeatPaused = false
-            var transitionError: String?
-            if case .lostKeysTransition = assessment.mode, !lostKeysHandled {
-                lostKeysHandled = true
-                if assessment.allowsAdapterControl && smc.adapterInhibited {
-                    let restore = SMCController.setAdapterInhibited(false, currentPercent: nil)
-                    if let after = restore.stateAfter { smc = after }
-                    if !restore.success { transitionError = restore.errorMessage }
+
+            // #04: Transitioning into Apple Native while an own hold (Auto-Discharge / pause) is active:
+            // verify adapter release FIRST, then charging release, then LED auto via `SMCWriteAuthorizer`!
+            if case .appleNative = assessment.mode, assessment.requiresHoldReleaseBeforeNative {
+                let err = releaseActiveHolds(assessment: assessment, smc: &smc)
+                let stillHeld = smc.adapterInhibited || smc.chargingInhibited
+                if !stillHeld && err == nil {
+                    ownsActiveHold = false
+                    lastTransitionError = nil
+                } else {
+                    lastTransitionError = err ?? "Не удалось подтвердить снятие удержания SMC перед переходом в Apple Native."
                 }
-            } else if assessment.mode.isObservation {
-                lostKeysHandled = false
+                recordHistoryIfNeeded(battery)
+                let summary = lastTransitionError != nil
+                    ? "Ошибка снятия удержания SMC перед переходом в Apple Native"
+                    : "Системный режим macOS (Apple Native)"
+                publish(smc: smc, action: summary, error: lastTransitionError, ledError: nil)
+                return
+            }
+
+            // #04/#05: Lost keys while SMC still reports an active hold — run verified one-shot adapter restore,
+            // preserving error until read-back confirms `!smc.adapterInhibited`.
+            if case .lostKeysTransition = assessment.mode {
+                if !lostKeysRecoveryAttempted {
+                    lostKeysRecoveryAttempted = true
+                    if SMCWriteAuthorizer.authorize(
+                        intent: .releaseAdapter,
+                        assessment: assessment,
+                        smcState: smc,
+                        profile: capabilityProfile,
+                        ownsActiveHold: ownsActiveHold
+                    ).isAllowed {
+                        let restore = SMCController.setAdapterInhibited(false, currentPercent: nil)
+                        if let after = restore.stateAfter { smc = after }
+                        if restore.success && !smc.adapterInhibited {
+                            ownsActiveHold = false
+                            lastTransitionError = nil
+                        } else {
+                            lastTransitionError = restore.errorMessage ?? "Read-back показал, что запрет адаптера ещё активен."
+                        }
+                    } else if smc.adapterInhibited || smc.chargingInhibited {
+                        lastTransitionError = "Ключи SMC недоступны для снятия активного ограничения."
+                    }
+                }
+                recordHistoryIfNeeded(battery)
+                publish(smc: smc, action: assessment.modeSubtitle, error: lastTransitionError, ledError: nil)
+                return
+            }
+
+            if assessment.mode.isObservation {
+                lostKeysRecoveryAttempted = false
+                lastTransitionError = nil
+                ownsActiveHold = false
             }
             recordHistoryIfNeeded(battery)
-            publish(smc: smc, action: assessment.modeSubtitle, error: transitionError, ledError: nil)
+            publish(smc: smc, action: assessment.modeSubtitle, error: lastTransitionError, ledError: nil)
             return
         }
-        lostKeysHandled = false
+
+        lostKeysRecoveryAttempted = false
+        lastTransitionError = nil
 
         let decision = BatteryLimiterEngine.evaluate(
             config: config,
@@ -127,64 +193,149 @@ final class BatteryDaemon: @unchecked Sendable {
             if !report.success, writeError == nil { writeError = report.errorMessage }
         }
 
+        // 1. Charging inhibit / release via SMCWriteAuthorizer
         if decision.shouldInhibitCharging != smc.chargingInhibited || (isRefreshDue && decision.shouldInhibitCharging) {
-            applyPower(SMCController.setChargingInhibited(decision.shouldInhibitCharging))
-            if writeError == nil { lastRefresh = Date() }
-        }
-        if assessment.allowsAdapterControl && decision.shouldInhibitAdapter != smc.adapterInhibited {
-            applyPower(SMCController.setAdapterInhibited(decision.shouldInhibitAdapter, currentPercent: battery.currentCapacity))
-        }
-        // MagSafe LED errors are tracked independently so they NEVER mask charging/adapter status.
-        if assessment.allowsMagSafeLED {
-            if decision.desiredMagSafeLED == .green {
-                if smc.magsafeLEDMode != .green || isRefreshDue {
-                    let ledReport = SMCController.setMagSafeLED(.green)
-                    if let after = ledReport.stateAfter { smc = after }
-                    if !ledReport.success { ledError = ledReport.errorMessage }
+            let intent: SMCWriteIntent = decision.shouldInhibitCharging ? .inhibitCharging : .releaseCharging
+            switch SMCWriteAuthorizer.authorize(intent: intent, assessment: assessment, smcState: smc, profile: capabilityProfile, ownsActiveHold: ownsActiveHold) {
+            case .allow:
+                applyPower(SMCController.setChargingInhibited(decision.shouldInhibitCharging))
+                if writeError == nil {
+                    lastRefresh = Date()
+                    if decision.shouldInhibitCharging { ownsActiveHold = true }
                 }
-            } else if smc.magsafeLEDMode == .green || smc.magsafeLEDMode == .off || force {
-                let ledReport = SMCController.setMagSafeLED(.auto)
-                if let after = ledReport.stateAfter { smc = after }
-                if !ledReport.success { ledError = ledReport.errorMessage }
+            case .deny(let reason):
+                writeError = reason
+            case .skipNoOp:
+                break
             }
         }
 
-        setIdleSleepPrevented(decision.shouldPreventIdleSleep)
+        // #21: On charging write failure, re-probe capabilityProfile and ABORT dependent adapter/LED writes for this tick!
+        if writeError != nil {
+            capabilityProfile = SMCController.probeCapabilityProfile()
+            setIdleSleepPrevented(false)
+            recordHistoryIfNeeded(battery)
+            let actionText = BatteryStatusFormatter.actionSummary(decision: decision, smcState: smc, writeError: writeError)
+            publish(smc: smc, action: actionText, error: writeError, ledError: nil)
+            return
+        }
+
+        // 2. Adapter inhibit / release via SMCWriteAuthorizer
+        if decision.shouldInhibitAdapter != smc.adapterInhibited {
+            let intent: SMCWriteIntent = decision.shouldInhibitAdapter
+                ? .inhibitAdapter(percent: battery.currentCapacity)
+                : .releaseAdapter
+            switch SMCWriteAuthorizer.authorize(intent: intent, assessment: assessment, smcState: smc, profile: capabilityProfile, ownsActiveHold: ownsActiveHold) {
+            case .allow:
+                applyPower(SMCController.setAdapterInhibited(decision.shouldInhibitAdapter, currentPercent: battery.currentCapacity))
+                if writeError == nil && decision.shouldInhibitAdapter { ownsActiveHold = true }
+            case .deny(let reason):
+                if decision.shouldInhibitAdapter { writeError = reason }
+            case .skipNoOp:
+                break
+            }
+        }
+
+        if !smc.chargingInhibited && !smc.adapterInhibited {
+            ownsActiveHold = false
+        }
+
+        // 3. MagSafe LED errors are tracked independently so they NEVER mask charging/adapter status.
+        if writeError == nil && assessment.allowsMagSafeLED {
+            if decision.desiredMagSafeLED == .green {
+                if smc.magsafeLEDMode != .green || isRefreshDue {
+                    if SMCWriteAuthorizer.authorize(intent: .setLED(.green), assessment: assessment, smcState: smc, profile: capabilityProfile, ownsActiveHold: ownsActiveHold).isAllowed {
+                        let ledReport = SMCController.setMagSafeLED(.green)
+                        if let after = ledReport.stateAfter { smc = after }
+                        if !ledReport.success { ledError = ledReport.errorMessage }
+                    }
+                }
+            } else if smc.magsafeLEDMode == .green || smc.magsafeLEDMode == .off || force {
+                if SMCWriteAuthorizer.authorize(intent: .setLED(.auto), assessment: assessment, smcState: smc, profile: capabilityProfile, ownsActiveHold: ownsActiveHold).isAllowed {
+                    let ledReport = SMCController.setMagSafeLED(.auto)
+                    if let after = ledReport.stateAfter { smc = after }
+                    if !ledReport.success { ledError = ledReport.errorMessage }
+                }
+            }
+        }
+
+        setIdleSleepPrevented(decision.shouldPreventIdleSleep && writeError == nil)
         recordHistoryIfNeeded(battery)
         let actionText = BatteryStatusFormatter.actionSummary(decision: decision, smcState: smc, writeError: writeError)
         publish(smc: smc, action: actionText, error: writeError, ledError: ledError)
     }
 
-    private func checkAppRemovedAndSelfCleanupIfNeeded() -> Bool {
-        guard Date().timeIntervalSince(lastAppCheck) >= 30 else { return appMissingPaused }
-        lastAppCheck = Date()
-        let userHome = (try? SessionUserResolver.resolveActiveConsoleUser().homePath)
-        let installed = DaemonAppPresenceTracker.defaultAppInstalled(userHome: userHome)
-        let missingLongEnough = appPresence.recordCheck(appExists: installed)
-
-        if installed {
-            if appMissingPaused { appMissingPaused = false }
-            return false
+    /// Releases adapter first, then charging, then LED `.auto`, strictly gated by `SMCWriteAuthorizer`.
+    private func releaseActiveHolds(assessment: BatteryCapabilityAssessment, smc: inout SMCChargingState) -> String? {
+        var firstError: String?
+        if SMCWriteAuthorizer.authorize(intent: .releaseAdapter, assessment: assessment, smcState: smc, profile: capabilityProfile, ownsActiveHold: true).isAllowed {
+            let r = SMCController.setAdapterInhibited(false, currentPercent: nil)
+            if let after = r.stateAfter { smc = after }
+            if !r.success { firstError = r.errorMessage }
         }
-        guard missingLongEnough else { return appMissingPaused }
+        if SMCWriteAuthorizer.authorize(intent: .releaseCharging, assessment: assessment, smcState: smc, profile: capabilityProfile, ownsActiveHold: true).isAllowed {
+            let r = SMCController.setChargingInhibited(false)
+            if let after = r.stateAfter { smc = after }
+            if !r.success && firstError == nil { firstError = r.errorMessage }
+        }
+        if SMCWriteAuthorizer.authorize(intent: .setLED(.auto), assessment: assessment, smcState: smc, profile: capabilityProfile, ownsActiveHold: true).isAllowed {
+            let r = SMCController.setMagSafeLED(.auto)
+            if let after = r.stateAfter { smc = after }
+        }
+        return firstError
+    }
 
-        // Restore normal charging & LED safely without deleting the LaunchDaemon plist
-        // (the user may have moved AppCleaner Pro.app to a subfolder).
-        if !appMissingPaused {
-            appMissingPaused = true
-            setIdleSleepPrevented(false)
-            let chg = SMCController.setChargingInhibited(false)
-            let led = SMCController.setMagSafeLED(.auto)
-            wasHeatPaused = false
+    private func checkAppRemovedAndPauseIfNeeded() -> Bool {
+        let shouldProbeNow = Date().timeIntervalSince(lastAppCheck) >= 30
+        if shouldProbeNow {
+            lastAppCheck = Date()
+            let userHome = (try? SessionUserResolver.resolveActiveConsoleUser().homePath)
+            let installed = DaemonAppPresenceTracker.defaultAppInstalled(userHome: userHome)
+            let missingLongEnough = appPresence.recordCheck(appExists: installed)
+
+            if installed {
+                if appMissingPaused { appMissingPaused = false }
+                return false
+            }
+            if !missingLongEnough {
+                return appMissingPaused
+            }
+            if !appMissingPaused {
+                appMissingPaused = true
+                setIdleSleepPrevented(false)
+                wasHeatPaused = false
+                var smc = SMCController.readChargingState()
+                let assessment = BatteryCapabilityResolver.assess(
+                    batteryPresence: BatteryTelemetry.hasInternalBattery() ? .present : .absent,
+                    smcState: smc,
+                    profile: capabilityProfile,
+                    config: config
+                )
+                // Release adapter FIRST, then charging, then LED strictly through `SMCWriteAuthorizer` (`#04`/`#05`).
+                let err = releaseActiveHolds(assessment: assessment, smc: &smc)
+                if !smc.adapterInhibited && !smc.chargingInhibited { ownsActiveHold = false }
+                publish(
+                    smc: smc,
+                    action: "AppCleaner Pro не найден по стандартному пути — обычная зарядка восстановлена (лимит на паузе)",
+                    error: err,
+                    ledError: nil,
+                    running: true
+                )
+                return true
+            }
+        }
+        if appMissingPaused {
+            // Keep heartbeat fresh while paused so UI sees live daemon status instead of "unresponsive" (`#22`).
             publish(
-                smc: led.stateAfter ?? chg.stateAfter ?? SMCController.readChargingState(),
-                action: "AppCleaner Pro не найден по стандартному пути — обычная зарядка восстановлена (лимит на паузе)",
-                error: chg.success ? nil : chg.errorMessage,
-                ledError: led.success ? nil : led.errorMessage,
+                smc: SMCController.readChargingState(),
+                action: "AppCleaner Pro не найден по стандартному пути — лимит на паузе",
+                error: nil,
+                ledError: nil,
                 running: true
             )
+            return true
         }
-        return true
+        return false
     }
 
     private func schedule() {
@@ -194,7 +345,6 @@ final class BatteryDaemon: @unchecked Sendable {
         currentInterval = interval
         timer?.cancel()
         let next = DispatchSource.makeTimerSource(queue: queue)
-        // A generous leeway lets macOS merge this wake-up with others, so an idle daemon costs no CPU.
         next.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(Int(interval * 200)))
         next.setEventHandler { [weak self] in self?.tick() }
         next.resume()
@@ -252,38 +402,51 @@ final class BatteryDaemon: @unchecked Sendable {
 
     // MARK: - Sleep, wake and exit
 
-    private func execute(_ plan: PowerTransitionPlan) -> (powerError: String?, ledError: String?) {
-        let smcNow = SMCController.readChargingState()
+    private func execute(_ plan: PowerTransitionPlan) -> (smc: SMCChargingState, powerError: String?, ledError: String?, executed: Bool) {
+        var smcNow = SMCController.readChargingState()
+        let presence: BatteryPresence = BatteryTelemetry.hasInternalBattery()
+            ? (BatteryTelemetry.read() != nil ? .present : .transientReadFailure)
+            : .absent
         let assessment = BatteryCapabilityResolver.assess(
-            hasBattery: BatteryTelemetry.read() != nil,
+            batteryPresence: presence,
             smcState: smcNow,
             profile: capabilityProfile,
             config: config
         )
-        // Steady read-only / Apple Native / checking mode: perform ZERO SMC writes on sleep/exit.
-        if !assessment.allowsSMCWrites {
-            if plan.restoreAdapter && assessment.allowsAdapterControl && smcNow.adapterInhibited {
-                let restore = SMCController.setAdapterInhibited(false, currentPercent: nil)
-                return (restore.success ? nil : restore.errorMessage, nil)
-            }
-            return (nil, nil)
-        }
 
         var powerError: String?
         var ledError: String?
-        // The adapter goes first: if the process is killed right after, this is the write that matters.
-        if plan.restoreAdapter && assessment.allowsAdapterControl {
-            let adapterReport = SMCController.setAdapterInhibited(false, currentPercent: nil)
-            if !adapterReport.success { powerError = adapterReport.errorMessage }
-        }
-        let chargeReport = SMCController.setChargingInhibited(plan.inhibitCharging)
-        if !chargeReport.success, powerError == nil { powerError = chargeReport.errorMessage }
+        var wroteAnything = false
 
-        if assessment.allowsMagSafeLED {
-            let ledReport = SMCController.setMagSafeLED(plan.led)
-            if !ledReport.success { ledError = ledReport.errorMessage }
+        // 1. Always restore adapter FIRST if authorized.
+        if plan.restoreAdapter {
+            if SMCWriteAuthorizer.authorize(intent: .releaseAdapter, assessment: assessment, smcState: smcNow, profile: capabilityProfile, ownsActiveHold: ownsActiveHold).isAllowed {
+                let r = SMCController.setAdapterInhibited(false, currentPercent: nil)
+                if let after = r.stateAfter { smcNow = after }
+                wroteAnything = true
+                if !r.success { powerError = r.errorMessage }
+            }
         }
-        return (powerError, ledError)
+
+        // 2. Charging state via SMCWriteAuthorizer (zero writes in steady observation / noBattery / checking / Native without hold).
+        let chargeIntent: SMCWriteIntent = plan.inhibitCharging ? .inhibitCharging : .releaseCharging
+        if SMCWriteAuthorizer.authorize(intent: chargeIntent, assessment: assessment, smcState: smcNow, profile: capabilityProfile, ownsActiveHold: ownsActiveHold).isAllowed {
+            let r = SMCController.setChargingInhibited(plan.inhibitCharging)
+            if let after = r.stateAfter { smcNow = after }
+            wroteAnything = true
+            if !r.success && powerError == nil { powerError = r.errorMessage }
+        }
+
+        // 3. LED via SMCWriteAuthorizer (only if charging transition succeeded).
+        if powerError == nil {
+            if SMCWriteAuthorizer.authorize(intent: .setLED(plan.led), assessment: assessment, smcState: smcNow, profile: capabilityProfile, ownsActiveHold: ownsActiveHold).isAllowed {
+                let r = SMCController.setMagSafeLED(plan.led)
+                if let after = r.stateAfter { smcNow = after }
+                wroteAnything = true
+                if !r.success { ledError = r.errorMessage }
+            }
+        }
+        return (smcNow, powerError, ledError, wroteAnything)
     }
 
     fileprivate func handlePowerMessage(_ type: UInt32, argument: UnsafeMutableRawPointer?) {
@@ -299,19 +462,24 @@ final class BatteryDaemon: @unchecked Sendable {
                 wasHeatPaused: wasHeatPaused,
                 supportsNativeOSChargeLimit: capabilityProfile.supportsNativeOSChargeLimit
             )
-            let errs = execute(plan)
+            let outcome = execute(plan)
             if !plan.inhibitCharging { wasHeatPaused = false }
-            if plan.holdDuringDarkWake {
+            // #21: Engage SleepGate ONLY when charging pause was actually confirmed by SMC read-back!
+            if plan.holdDuringDarkWake && outcome.powerError == nil && outcome.smc.chargingInhibited {
                 sleepGate.willSleep(uptime: ProcessInfo.processInfo.systemUptime)
             } else {
                 sleepGate.didWake()
             }
-            if let summary = plan.summary {
-                publish(smc: SMCController.readChargingState(), action: summary, error: errs.powerError, ledError: errs.ledError)
+            if let summary = plan.summary, outcome.executed || outcome.powerError != nil {
+                let actualSummary = outcome.powerError != nil
+                    ? "Сон: ошибка записи SMC (\(outcome.powerError ?? ""))"
+                    : summary
+                publish(smc: outcome.smc, action: actualSummary, error: outcome.powerError, ledError: outcome.ledError)
             }
             IOAllowPowerChange(rootPowerPort, Int(bitPattern: argument))
         case messageSystemWillNotSleep, messageSystemHasPoweredOn:
             sleepGate.didWake()
+            lostKeysRecoveryAttempted = false
             // Re-probe SMC capabilities on wake in case firmware or OS changed.
             capabilityProfile = SMCController.probeCapabilityProfile()
             tick(force: true)
@@ -329,13 +497,22 @@ final class BatteryDaemon: @unchecked Sendable {
             smcState: SMCController.readChargingState(),
             supportsNativeOSChargeLimit: capabilityProfile.supportsNativeOSChargeLimit
         )
-        let errs = execute(plan)
+        let outcome = execute(plan)
         wasHeatPaused = false
+        let finalSummary: String = {
+            if let err = outcome.powerError {
+                return "Остановка сервиса: ошибка SMC (\(err))"
+            }
+            if !outcome.executed {
+                return "Сервис остановлен (без изменений SMC)"
+            }
+            return plan.summary ?? "Сервис остановлен"
+        }()
         publish(
-            smc: SMCController.readChargingState(),
-            action: plan.summary ?? "Сервис остановлен",
-            error: errs.powerError,
-            ledError: errs.ledError,
+            smc: outcome.smc,
+            action: finalSummary,
+            error: outcome.powerError,
+            ledError: outcome.ledError,
             running: false
         )
 
@@ -353,7 +530,6 @@ final class BatteryDaemon: @unchecked Sendable {
             guard let context else { return }
             Unmanaged<BatteryDaemon>.fromOpaque(context).takeUnretainedValue().handlePowerMessage(type, argument: argument)
         }
-        // `self` lives until exit(): `run()` never returns.
         rootPowerPort = IORegisterForSystemPower(
             Unmanaged.passUnretained(self).toOpaque(), &notificationPort, callback, &powerNotifier
         )
@@ -363,7 +539,6 @@ final class BatteryDaemon: @unchecked Sendable {
         }
     }
 
-    /// Plugging the cable in or out is handled at once instead of waiting for the next tick.
     private func watchPowerAdapter(port: IONotificationPortRef) {
         guard let matching = IOServiceMatching("AppleSmartBattery") else { return }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
@@ -395,7 +570,6 @@ final class BatteryDaemon: @unchecked Sendable {
         }
     }
 
-    /// Reacts to atomic config replacement inside `Config/` immediately, making a rare idle tick acceptable.
     private func watchConfig() {
         let watchPath = FileManager.default.fileExists(atPath: AppPaths.secureConfigDir)
             ? AppPaths.secureConfigDir

@@ -82,9 +82,9 @@ public enum PowerTransitionPolicy {
         )
     }
 
-    /// With macOS switched off nothing watches the percentage, so only a pause that the limit has already
-    /// reached is kept. Below the resume threshold charging is released, otherwise a Mac shut down at 10%
-    /// would stay at 10% no matter how long it is plugged in.
+    /// With macOS switched off nothing watches the percentage, so only a pause that is ALREADY active
+    /// in the hysteresis band OR has strictly reached `limitPercent` is kept (`#21`).
+    /// Never newly triggers a charging pause inside the hysteresis band on daemon `SIGTERM`!
     public static func beforeExit(
         config: BatteryLimitConfig,
         percent: Int?,
@@ -92,8 +92,12 @@ public enum PowerTransitionPolicy {
         supportsNativeOSChargeLimit: Bool = false
     ) -> PowerTransitionPlan {
         let appleNative = supportsNativeOSChargeLimit && config.controlMode == .appleNative
-        let reachedLimit = percent.map { $0 > config.resumePercent } ?? false
-        if !appleNative, config.isLimitActive, config.keepLimitOnShutdown, reachedLimit {
+        let keepPaused: Bool = {
+            guard let pct = percent else { return false }
+            if pct >= config.limitPercent { return true }
+            return smcState.chargingInhibited && pct > config.resumePercent
+        }()
+        if !appleNative, config.isLimitActive, config.keepLimitOnShutdown, keepPaused {
             return PowerTransitionPlan(
                 inhibitCharging: true,
                 restoreAdapter: smcState.adapterInhibited,
@@ -158,11 +162,18 @@ public struct DaemonAppPresenceTracker: Equatable, Sendable {
 
     public static func defaultAppInstalled(
         userHome: String? = nil,
+        recordedAppPath: String? = nil,
         exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> Bool {
         var candidates = ["/Applications/AppCleaner Pro.app"]
         if let userHome, !userHome.isEmpty {
             candidates.append("\(userHome)/Applications/AppCleaner Pro.app")
+        }
+        if let recordedAppPath,
+           recordedAppPath.hasPrefix("/"),
+           recordedAppPath.hasSuffix(".app"),
+           !recordedAppPath.contains("..") {
+            candidates.append(recordedAppPath)
         }
         return candidates.contains(where: exists)
     }

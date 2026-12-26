@@ -57,52 +57,78 @@ case "history":
     ))
 case "inhibit-charging":
     let profile = SMCController.probeCapabilityProfile()
-    guard profile.supportsSMCChargingControl else {
-        printJSON(SMCWriteReport(
-            success: false,
-            outcomes: [],
-            errorMessage: "Управление зарядкой через AppleSMC недоступно на этой прошивке (\(profile.hardwareModel), macOS \(profile.osVersion)).",
-            stateAfter: SMCController.readChargingState()
-        ))
+    let smcBefore = SMCController.readChargingState()
+    let assessment = BatteryCapabilityResolver.assess(
+        batteryPresence: BatteryTelemetry.hasInternalBattery() ? .present : .absent,
+        smcState: smcBefore,
+        profile: profile,
+        config: readConfig() ?? .default
+    )
+    switch SMCWriteAuthorizer.authorize(intent: .inhibitCharging, assessment: assessment, smcState: smcBefore, profile: profile) {
+    case .deny(let reason):
+        printJSON(SMCWriteReport(success: false, outcomes: [], errorMessage: reason, stateAfter: smcBefore))
         exit(1)
+    case .skipNoOp:
+        printJSON(SMCWriteReport(success: true, outcomes: [], errorMessage: nil, stateAfter: smcBefore))
+        exit(0)
+    case .allow:
+        let report = SMCController.setChargingInhibited(true)
+        if report.success, arguments.contains("--green-led"),
+           SMCWriteAuthorizer.authorize(intent: .setLED(.green), assessment: assessment, smcState: report.stateAfter ?? smcBefore, profile: profile).isAllowed {
+            let led = SMCController.setMagSafeLED(.green)
+            printJSON(SMCWriteReport(
+                success: report.success,
+                outcomes: report.outcomes + led.outcomes,
+                errorMessage: report.errorMessage ?? led.errorMessage,
+                stateAfter: led.stateAfter ?? report.stateAfter
+            ))
+        } else {
+            printJSON(report)
+        }
+        exit(report.success ? 0 : 1)
     }
-    let report = SMCController.setChargingInhibited(true)
-    if report.success, arguments.contains("--green-led"), profile.supportsMagSafeLED {
-        let led = SMCController.setMagSafeLED(.green)
-        printJSON(SMCWriteReport(
-            success: report.success,
-            outcomes: report.outcomes + led.outcomes,
-            errorMessage: report.errorMessage ?? led.errorMessage,
-            stateAfter: led.stateAfter ?? report.stateAfter
-        ))
-    } else {
-        printJSON(report)
-    }
-    exit(report.success ? 0 : 1)
 case "enable-charging", "reset":
     let profile = SMCController.probeCapabilityProfile()
-    guard profile.supportsSMCChargingControl else {
-        let smc = SMCController.readChargingState()
-        if profile.supportsAdapterControl && smc.adapterInhibited {
-            let restore = SMCController.setAdapterInhibited(false, currentPercent: nil)
-            printJSON(restore)
-            exit(restore.success ? 0 : 1)
-        }
-        printJSON(SMCWriteReport(success: true, outcomes: [], errorMessage: nil, stateAfter: smc))
-        exit(0)
+    var smc = SMCController.readChargingState()
+    let assessment = BatteryCapabilityResolver.assess(
+        batteryPresence: BatteryTelemetry.hasInternalBattery() ? .present : .absent,
+        smcState: smc,
+        profile: profile,
+        config: readConfig() ?? .default
+    )
+    var outcomes: [SMCWriteKeyOutcome] = []
+    var firstError: String?
+    // Release adapter FIRST if held and authorized, then charging, then LED `.auto` (`#05`).
+    if SMCWriteAuthorizer.authorize(intent: .releaseAdapter, assessment: assessment, smcState: smc, profile: profile, ownsActiveHold: true).isAllowed {
+        let r = SMCController.setAdapterInhibited(false, currentPercent: nil)
+        outcomes.append(contentsOf: r.outcomes)
+        if let after = r.stateAfter { smc = after }
+        if !r.success { firstError = r.errorMessage }
     }
-    let report = SMCController.setChargingInhibited(false)
-    if profile.supportsMagSafeLED {
-        _ = SMCController.setMagSafeLED(.auto)
+    if SMCWriteAuthorizer.authorize(intent: .releaseCharging, assessment: assessment, smcState: smc, profile: profile, ownsActiveHold: true).isAllowed {
+        let r = SMCController.setChargingInhibited(false)
+        outcomes.append(contentsOf: r.outcomes)
+        if let after = r.stateAfter { smc = after }
+        if !r.success && firstError == nil { firstError = r.errorMessage }
     }
+    if firstError == nil,
+       SMCWriteAuthorizer.authorize(intent: .setLED(.auto), assessment: assessment, smcState: smc, profile: profile, ownsActiveHold: true).isAllowed {
+        let r = SMCController.setMagSafeLED(.auto)
+        outcomes.append(contentsOf: r.outcomes)
+        if let after = r.stateAfter { smc = after }
+    }
+    let report = SMCWriteReport(success: firstError == nil, outcomes: outcomes, errorMessage: firstError, stateAfter: smc)
     printJSON(report)
     exit(report.success ? 0 : 1)
 case "set-led":
     let profile = SMCController.probeCapabilityProfile()
-    guard profile.supportsMagSafeLED else {
-        printJSON(SMCWriteReport(success: false, outcomes: [], errorMessage: "Управление MagSafe LED не поддерживается на этом Mac.", stateAfter: SMCController.readChargingState()))
-        exit(1)
-    }
+    let smcBefore = SMCController.readChargingState()
+    let assessment = BatteryCapabilityResolver.assess(
+        batteryPresence: BatteryTelemetry.hasInternalBattery() ? .present : .absent,
+        smcState: smcBefore,
+        profile: profile,
+        config: readConfig() ?? .default
+    )
     let mode: MagSafeLEDMode
     switch (arguments.dropFirst().first ?? "auto").lowercased() {
     case "green": mode = .green
@@ -110,23 +136,43 @@ case "set-led":
     case "off": mode = .off
     default: mode = .auto
     }
-    let report = SMCController.setMagSafeLED(mode)
-    printJSON(report)
-    exit(report.success ? 0 : 1)
+    switch SMCWriteAuthorizer.authorize(intent: .setLED(mode), assessment: assessment, smcState: smcBefore, profile: profile) {
+    case .deny(let reason):
+        printJSON(SMCWriteReport(success: false, outcomes: [], errorMessage: reason, stateAfter: smcBefore))
+        exit(1)
+    case .skipNoOp:
+        printJSON(SMCWriteReport(success: true, outcomes: [], errorMessage: nil, stateAfter: smcBefore))
+        exit(0)
+    case .allow:
+        let report = SMCController.setMagSafeLED(mode)
+        printJSON(report)
+        exit(report.success ? 0 : 1)
+    }
 case "set-adapter":
     let profile = SMCController.probeCapabilityProfile()
-    guard profile.supportsAdapterControl else {
-        printJSON(SMCWriteReport(success: false, outcomes: [], errorMessage: "Управление адаптером через AppleSMC не поддерживается на этом Mac.", stateAfter: SMCController.readChargingState()))
-        exit(1)
-    }
-    let mode = arguments.dropFirst().first ?? "on"
-    let report = SMCController.setAdapterInhibited(
-        mode == "off" || mode == "inhibit",
-        // An unreadable charge level is passed on as unknown, and unknown is refused.
-        currentPercent: BatteryTelemetry.read()?.currentCapacity
+    let smcBefore = SMCController.readChargingState()
+    let assessment = BatteryCapabilityResolver.assess(
+        batteryPresence: BatteryTelemetry.hasInternalBattery() ? .present : .absent,
+        smcState: smcBefore,
+        profile: profile,
+        config: readConfig() ?? .default
     )
-    printJSON(report)
-    exit(report.success ? 0 : 1)
+    let mode = arguments.dropFirst().first ?? "on"
+    let inhibit = (mode == "off" || mode == "inhibit")
+    let percent = BatteryTelemetry.read()?.currentCapacity
+    let intent: SMCWriteIntent = inhibit ? .inhibitAdapter(percent: percent) : .releaseAdapter
+    switch SMCWriteAuthorizer.authorize(intent: intent, assessment: assessment, smcState: smcBefore, profile: profile, ownsActiveHold: true) {
+    case .deny(let reason):
+        printJSON(SMCWriteReport(success: false, outcomes: [], errorMessage: reason, stateAfter: smcBefore))
+        exit(1)
+    case .skipNoOp:
+        printJSON(SMCWriteReport(success: true, outcomes: [], errorMessage: nil, stateAfter: smcBefore))
+        exit(0)
+    case .allow:
+        let report = SMCController.setAdapterInhibited(inhibit, currentPercent: percent)
+        printJSON(report)
+        exit(report.success ? 0 : 1)
+    }
 case "daemon":
     BatteryDaemon().run()
 case "install-daemon":

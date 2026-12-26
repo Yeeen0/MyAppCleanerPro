@@ -170,7 +170,7 @@ struct CommandPaletteView: View {
         if store.canUndo {
             list.append(action("undo", "Отменить последнее удаление", "⌘Z", "arrow.uturn.backward") { store.undoLastDeletion() })
         }
-        if battery.snapshot != nil {
+        if battery.snapshot != nil && battery.canControlBattery {
             let isOn = battery.config.topUpOnce
             list.append(action("topup", isOn ? "Отменить дозарядку до 100%" : "Дозарядить до 100% один раз", "Батарея", "bolt.badge.a") {
                 battery.updateConfig { $0.topUpOnce = !isOn }

@@ -118,28 +118,36 @@ struct MenuBarPopoverView: View {
 
         Divider()
 
-        Toggle("Лимит зарядки (\(battery.config.limitPercent)%)", isOn: Binding(
-            get: { battery.config.enabled },
-            set: { value in battery.updateConfig { $0.enabled = value } }
-        ))
-        .toggleStyle(.switch)
+        if battery.canControlBattery {
+            Toggle("Лимит зарядки (\(battery.config.limitPercent)%)", isOn: Binding(
+                get: { battery.config.enabled },
+                set: { value in battery.updateConfig { $0.enabled = value } }
+            ))
+            .toggleStyle(.switch)
 
-        Slider(
-            value: Binding(
-                get: { Double(battery.config.limitPercent) },
-                set: { value in battery.updateConfig { $0.limitPercent = Int(value.rounded()) } }
-            ),
-            in: sliderRange,
-            step: 1
-        )
-        .accessibilityLabel("Лимит зарядки")
+            Slider(
+                value: Binding(
+                    get: { Double(battery.config.limitPercent) },
+                    set: { value in battery.updateConfig { $0.limitPercent = Int(value.rounded()) } }
+                ),
+                in: sliderRange,
+                step: 1
+            )
+            .accessibilityLabel("Лимит зарядки")
 
-        Button {
-            battery.updateConfig { $0.topUpOnce = !$0.topUpOnce }
-        } label: {
-            Label(battery.config.topUpOnce ? "Отменить дозарядку" : "Дозарядить до 100%", systemImage: "bolt.badge.a.fill")
-                .frame(maxWidth: .infinity)
+            Button {
+                battery.updateConfig { $0.topUpOnce = !$0.topUpOnce }
+            } label: {
+                Label(battery.config.topUpOnce ? "Отменить дозарядку" : "Дозарядить до 100%", systemImage: "bolt.badge.a.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .controlSize(.small)
+        } else {
+            Text(battery.daemonCompatibility.requiresUserAction
+                 ? "Обновите фоновый сервис батареи во вкладке «Батарея» для управления лимитом."
+                 : battery.assessment.modeSubtitle)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
-        .controlSize(.small)
     }
 }

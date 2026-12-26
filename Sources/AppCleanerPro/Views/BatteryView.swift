@@ -32,8 +32,15 @@ struct BatteryView: View {
                     banner(icon: "lightbulb.slash", color: palette.review, text: "Индикатор MagSafe: \(ledErr)")
                 }
 
-                if battery.daemonNeedsUpdate && battery.assessment.allowsSMCWrites {
+                // #06: ALWAYS show incompatible/stale daemon banner even in read-only observation mode!
+                if battery.daemonInstalled && battery.daemonCompatibility.requiresUserAction {
                     daemonUpdateBanner(palette: palette)
+                }
+
+                // #20: Keep macOS 26.4+ Apple Native / Advanced SMC switcher ABOVE the conditional drawer
+                // so switching to Native never hides the way back to Advanced SMC!
+                if battery.capabilityProfile.supportsNativeOSChargeLimit && battery.assessment.mode != .noBattery {
+                    controlModeCard(palette: palette)
                 }
 
                 if battery.assessment.mode == .noBattery {
@@ -48,7 +55,7 @@ struct BatteryView: View {
                             .frame(width: 286)
                     }
 
-                    if showLimitSheet && battery.assessment.allowsSMCWrites {
+                    if showLimitSheet && battery.canControlBattery {
                         advancedControlDrawer(palette: palette)
                     }
 
@@ -112,7 +119,7 @@ struct BatteryView: View {
                     .controlSize(.regular)
                     .help("Парный замер двух блоков питания по 60 с (только чтение)")
                 }
-                if battery.assessment.allowsSMCWrites {
+                if battery.canControlBattery {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             showLimitSheet.toggle()
@@ -144,23 +151,69 @@ struct BatteryView: View {
     }
 
     private func daemonUpdateBanner(palette: AppPalette) -> some View {
-        CardSurface(padding: 14, highlightColor: palette.review) {
+        let title: String
+        let detail: String
+        switch battery.daemonCompatibility {
+        case .incompatibleProtocol(let proto, let ver):
+            title = "Несовместимый фоновый сервис (протокол \(proto ?? "старый"), версия \(ver ?? "?"))"
+            detail = "Управление заблокировано до обновления сервиса до протокола v\(BatteryDaemonStatus.currentProtocolVersion) (SHA-256 staging, единый SMC-авторизатор и read-only защита)."
+        case .staleOrUnresponsive:
+            title = "Фоновый сервис батареи установлен, но не отвечает"
+            detail = "Управление лимитом заблокировано до подтверждения свежего статуса сервиса v\(BatteryDaemonStatus.currentProtocolVersion). Переустановите или удалите службу."
+        case .notInstalled, .compatibleV3:
+            title = "Требуется обновление фонового сервиса (v\(BatteryDaemonStatus.currentProtocolVersion))"
+            detail = "Проверяет SHA-256 перед установкой и соблюдает read-only режим."
+        }
+        return CardSurface(padding: 14, highlightColor: palette.review) {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.title3)
                     .foregroundStyle(palette.review)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Обновите фоновый сервис (протокол v\(BatteryDaemonStatus.currentProtocolVersion))")
+                    Text(title)
                         .font(.subheadline.weight(.semibold))
-                    Text("Проверяет SHA-256 перед установкой, соблюдает read-only режим без SMC-ключей и не удаляет себя при перемещении приложения.")
+                    Text(detail)
                         .font(DesignMetrics.metaFont)
                         .foregroundStyle(palette.muted)
                 }
                 Spacer()
-                Button("Обновить сервис") { battery.installDaemon() }
-                    .buttonStyle(.borderedProminent)
+                Button("Удалить сервис", role: .destructive) { battery.uninstallDaemon() }
                     .controlSize(.small)
                     .disabled(battery.isWorking)
+                if battery.assessment.allowsSMCWrites {
+                    Button("Обновить сервис") { battery.installDaemon() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(battery.isWorking)
+                }
+            }
+        }
+    }
+
+    private func controlModeCard(palette: AppPalette) -> some View {
+        CardSurface(padding: 14) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Режим управления зарядкой на macOS 26.4+")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                    Text("Можно свободно переключаться между системным лимитом Apple Native и расширенным режимом SMC.")
+                        .font(DesignMetrics.metaFont)
+                        .foregroundStyle(palette.muted)
+                }
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { battery.config.controlMode },
+                    set: { mode in
+                        battery.updateConfig(allowModeSwitchOnly: true) { $0.controlMode = mode }
+                    }
+                )) {
+                    ForEach(BatteryControlMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 280)
+                .disabled(!battery.canSwitchControlMode)
             }
         }
     }
@@ -253,22 +306,6 @@ struct BatteryView: View {
 
         return CardSurface(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
-                if battery.capabilityProfile.supportsNativeOSChargeLimit {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Режим управления на macOS 26.4+")
-                            .font(.subheadline.weight(.semibold))
-                        Picker("", selection: Binding(
-                            get: { battery.config.controlMode },
-                            set: { mode in battery.updateConfig { $0.controlMode = mode } }
-                        )) {
-                            ForEach(BatteryControlMode.allCases, id: \.self) { Text($0.title).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                    }
-                    Divider()
-                }
-
                 Toggle(isOn: Binding(
                     get: { battery.config.enabled },
                     set: { val in battery.updateConfig { $0.enabled = val } }

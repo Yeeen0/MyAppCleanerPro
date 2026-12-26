@@ -1,14 +1,21 @@
 import Foundation
 
+/// Distinguishes a confirmed absence of an internal battery from a transient IOKit read failure (`#20`).
+public enum BatteryPresence: Equatable, Sendable {
+    case present
+    case absent
+    case transientReadFailure
+}
+
 /// Derived effective operating mode of Battery & AppleSMC control.
 /// Strictly separates OS native Charge Limit (macOS 26.4+) from writable AppleSMC key availability
 /// so firmware changes or future macOS versions degrade cleanly into honest observation mode.
 public enum EffectiveBatteryMode: Equatable, Sendable {
-    /// Initial probe or transient AppleSMC open error — do not treat as proof that keys are absent, do not write.
+    /// Initial probe or transient AppleSMC/IOKit open error — do not treat as proof that keys/battery are absent, do not write.
     case checking(reason: String)
     /// Confirmed Mac without an internal battery (e.g. Mac mini / Mac Studio).
     case noBattery
-    /// macOS 26.4+ native Charge Limit selected; AppleSMC is left untouched.
+    /// macOS 26.4+ native Charge Limit selected; AppleSMC is left untouched (after any prior hold is verified released).
     case appleNative
     /// Writable AppleSMC charging keys confirmed; full limit/heat/LED control available.
     case advancedSMC
@@ -32,6 +39,8 @@ public struct BatteryCapabilityAssessment: Equatable, Sendable {
     public let allowsSMCWrites: Bool
     public let allowsAdapterControl: Bool
     public let allowsMagSafeLED: Bool
+    /// True when `.appleNative` was chosen while SMC still reports an active inhibit that must be released first (`#04`).
+    public let requiresHoldReleaseBeforeNative: Bool
     public let modeSubtitle: String
     public let explanation: String
 
@@ -40,6 +49,7 @@ public struct BatteryCapabilityAssessment: Equatable, Sendable {
         allowsSMCWrites: Bool,
         allowsAdapterControl: Bool,
         allowsMagSafeLED: Bool,
+        requiresHoldReleaseBeforeNative: Bool = false,
         modeSubtitle: String,
         explanation: String
     ) {
@@ -47,6 +57,7 @@ public struct BatteryCapabilityAssessment: Equatable, Sendable {
         self.allowsSMCWrites = allowsSMCWrites
         self.allowsAdapterControl = allowsAdapterControl
         self.allowsMagSafeLED = allowsMagSafeLED
+        self.requiresHoldReleaseBeforeNative = requiresHoldReleaseBeforeNative
         self.modeSubtitle = modeSubtitle
         self.explanation = explanation
     }
@@ -59,7 +70,22 @@ public enum BatteryCapabilityResolver {
         profile: SMCCapabilityProfile,
         config: BatteryLimitConfig
     ) -> BatteryCapabilityAssessment {
-        guard hasBattery else {
+        assess(
+            batteryPresence: hasBattery ? .present : .absent,
+            smcState: smcState,
+            profile: profile,
+            config: config
+        )
+    }
+
+    public static func assess(
+        batteryPresence: BatteryPresence,
+        smcState: SMCChargingState,
+        profile: SMCCapabilityProfile,
+        config: BatteryLimitConfig
+    ) -> BatteryCapabilityAssessment {
+        switch batteryPresence {
+        case .absent:
             return BatteryCapabilityAssessment(
                 mode: .noBattery,
                 allowsSMCWrites: false,
@@ -68,6 +94,17 @@ public enum BatteryCapabilityResolver {
                 modeSubtitle: "Встроенный аккумулятор не обнаружен",
                 explanation: "На этом Mac нет встроенной батареи. Управление зарядкой и фоновый сервис не требуются."
             )
+        case .transientReadFailure:
+            return BatteryCapabilityAssessment(
+                mode: .checking(reason: "Временный сбой чтения AppleSmartBattery"),
+                allowsSMCWrites: false,
+                allowsAdapterControl: false,
+                allowsMagSafeLED: false,
+                modeSubtitle: "Проверка телеметрии батареи…",
+                explanation: "Встроенная батарея есть, но телеметрия временно не ответила. Запись в SMC приостановлена до следующего чтения."
+            )
+        case .present:
+            break
         }
 
         if let openError = smcState.openError, !openError.isEmpty {
@@ -82,12 +119,16 @@ public enum BatteryCapabilityResolver {
         }
 
         if profile.supportsNativeOSChargeLimit && config.controlMode == .appleNative {
+            let needsRelease = smcState.adapterInhibited || smcState.chargingInhibited
             return BatteryCapabilityAssessment(
                 mode: .appleNative,
                 allowsSMCWrites: false,
                 allowsAdapterControl: false,
                 allowsMagSafeLED: false,
-                modeSubtitle: "Системный режим macOS (Apple Native)",
+                requiresHoldReleaseBeforeNative: needsRelease,
+                modeSubtitle: needsRelease
+                    ? "Переход в системный режим macOS — снимаем удержание SMC…"
+                    : "Системный режим macOS (Apple Native)",
                 explanation: "Ограничением заряда управляет сама macOS (Настройки → Аккумулятор). AppCleaner Pro работает в режиме наблюдения без записи в SMC."
             )
         }

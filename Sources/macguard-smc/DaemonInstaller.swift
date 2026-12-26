@@ -178,13 +178,61 @@ func runUninstallDaemon() -> Int32 {
         printError("Ошибка: uninstall-daemon должен запускаться с правами администратора (root).")
         return 1
     }
-    // Stop the daemon first: on exit it may keep the pause, and it must not have the last word here.
-    _ = runLaunchctl(["bootout", "system/\(AppPaths.launchDaemonLabel)"])
-    _ = SMCController.setChargingInhibited(false)
-    _ = SMCController.setMagSafeLED(.auto)
     let fm = FileManager.default
-    try? fm.removeItem(atPath: AppPaths.launchDaemonPlist)
-    try? fm.removeItem(atPath: AppPaths.daemonBinaryPath)
+    // 1. Stop the daemon first: on exit it may keep a pause, and it must not overwrite our release.
+    let bootoutCode = runLaunchctl(["bootout", "system/\(AppPaths.launchDaemonLabel)"])
+    // launchctl returns 3 (ESRCH) or 113 when the service is already unloaded — those are fine.
+    if bootoutCode != 0 && bootoutCode != 3 && bootoutCode != 113 {
+        // Re-check if still loaded via `launchctl print`
+        let stillLoaded = runLaunchctl(["print", "system/\(AppPaths.launchDaemonLabel)"]) == 0
+        if stillLoaded {
+            printError("Не удалось остановить фоновый сервис (launchctl bootout rc=\(bootoutCode)).")
+            return bootoutCode
+        }
+    }
+
+    // 2. Release any active SMC hold strictly via `SMCWriteAuthorizer` (adapter first, then charging, then LED;
+    //    produces ZERO SMC writes on read-only / noBattery Macs!).
+    let profile = SMCController.probeCapabilityProfile()
+    var smc = SMCController.readChargingState()
+    let hasBattery = BatteryTelemetry.hasInternalBattery()
+    let assessment = BatteryCapabilityResolver.assess(
+        batteryPresence: hasBattery ? .present : .absent,
+        smcState: smc,
+        profile: profile,
+        config: .default
+    )
+    var smcErrors: [String] = []
+    if SMCWriteAuthorizer.authorize(intent: .releaseAdapter, assessment: assessment, smcState: smc, profile: profile, ownsActiveHold: true).isAllowed {
+        let r = SMCController.setAdapterInhibited(false, currentPercent: nil)
+        if let after = r.stateAfter { smc = after }
+        if !r.success, let err = r.errorMessage { smcErrors.append(err) }
+    }
+    if SMCWriteAuthorizer.authorize(intent: .releaseCharging, assessment: assessment, smcState: smc, profile: profile, ownsActiveHold: true).isAllowed {
+        let r = SMCController.setChargingInhibited(false)
+        if let after = r.stateAfter { smc = after }
+        if !r.success, let err = r.errorMessage { smcErrors.append(err) }
+    }
+    if SMCWriteAuthorizer.authorize(intent: .setLED(.auto), assessment: assessment, smcState: smc, profile: profile, ownsActiveHold: true).isAllowed {
+        _ = SMCController.setMagSafeLED(.auto)
+    }
+
+    // 3. Remove plist and root helper binary with explicit error checking (never swallow failures silently, `#03`).
+    var removeErrors: [String] = []
+    for path in [AppPaths.launchDaemonPlist, AppPaths.daemonBinaryPath, AppPaths.statusPath] where fm.fileExists(atPath: path) {
+        do {
+            try fm.removeItem(atPath: path)
+        } catch {
+            removeErrors.append("\(path): \(error.localizedDescription)")
+        }
+    }
+
+    if !smcErrors.isEmpty || !removeErrors.isEmpty {
+        let detail = (smcErrors + removeErrors).joined(separator: "; ")
+        printError("Удаление сервиса завершено с ошибками: \(detail)")
+        return 1
+    }
+
     print("OK: фоновый сервис удалён, обычная зарядка восстановлена.")
     return 0
 }
