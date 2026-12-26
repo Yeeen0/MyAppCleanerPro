@@ -10,6 +10,7 @@ struct BatteryView: View {
 
     @State private var showLimitSheet: Bool = false
     @State private var showDiagnostics: Bool = false
+    @State private var showPowerCompare: Bool = false
     @State private var extendedRange: Bool = false
 
     @Environment(\.colorScheme) private var scheme
@@ -65,6 +66,9 @@ struct BatteryView: View {
             battery.beginLiveUpdates()
         }
         .onDisappear { battery.endLiveUpdates() }
+        .sheet(isPresented: $showPowerCompare) {
+            PowerComparisonSheet(battery: battery)
+        }
     }
 
     // MARK: - Header
@@ -100,6 +104,14 @@ struct BatteryView: View {
             }
             Spacer()
             HStack(spacing: 10) {
+                if battery.assessment.mode != .noBattery {
+                    Button("Сравнить адаптеры…") {
+                        showPowerCompare = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .help("Парный замер двух блоков питания по 60 с (только чтение)")
+                }
                 if battery.assessment.allowsSMCWrites {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {

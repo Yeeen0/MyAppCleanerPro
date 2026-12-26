@@ -143,7 +143,7 @@ struct MainView: View {
         case .battery:
             BatteryView(battery: battery, store: store)
         case .settings:
-            SettingsView(store: store)
+            SettingsView(store: store, battery: battery)
         }
     }
 }

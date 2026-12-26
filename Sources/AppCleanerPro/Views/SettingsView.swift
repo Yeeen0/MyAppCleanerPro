@@ -6,11 +6,16 @@ import SharedCore
 
 struct SettingsView: View {
     @Bindable var store: ScannerStore
+    var battery: BatteryService
     @State private var finderExtEnabled: Bool = false
     @State private var isEnablingExtension: Bool = false
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var loginNeedsApproval: Bool = (SMAppService.mainApp.status == .requiresApproval)
     @State private var showPrivacyCenter: Bool = false
+    @State private var isCheckingSelfUpdate: Bool = false
+    @State private var selfUpdateResult: SelfUpdateCheckResult?
+    @State private var showUninstallConfirm: Bool = false
+    @State private var isUninstallingSelf: Bool = false
 
     var body: some View {
         ScrollView {
@@ -28,12 +33,21 @@ struct SettingsView: View {
                 smartDeleteCard
                 protectionCard
                 privacyCenterCard
+                updatesAndUninstallCard
                 userProtectedListCard
             }
             .padding(20)
         }
         .sheet(isPresented: $showPrivacyCenter) {
             PrivacyCenterSheet(store: store, finderExtEnabled: finderExtEnabled)
+        }
+        .alert("Удалить все служебные данные AppCleaner Pro?", isPresented: $showUninstallConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Очистить и показать .app в Finder", role: .destructive) {
+                uninstallAppCleanerProCompletely()
+            }
+        } message: {
+            Text("Будут отключены автозапуск (Login Item) и кнопка в Finder, удалён фоновый сервис батареи (если установлен, с возвратом штатной зарядки) и очищена папка ~/Library/Application Support/AppCleanerPro. После этого откроется Finder с AppCleaner Pro.app — останется только перенести его в Корзину.")
         }
         .onAppear {
             store.hasFullDiskAccess = CleanupService.hasFullDiskAccess()
@@ -464,6 +478,120 @@ struct SettingsView: View {
         }
     }
 
+    private var updatesAndUninstallCard: some View {
+        CardSurface {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .font(.title)
+                        .foregroundStyle(.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Обновления и полное удаление AppCleaner Pro")
+                            .font(.headline)
+                        Text("Текущая версия: \(AppVersion.current) (протокол сервиса v\(AppVersion.daemonProtocolVersion)). Автоматическая загрузка и установка не выполняются.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                Toggle("Разрешить проверку обновлений на GitHub Releases (opt-in)", isOn: Binding(
+                    get: { store.settings.checkUpdatesAutomatically },
+                    set: { val in store.updateSettings { $0.checkUpdatesAutomatically = val } }
+                ))
+
+                HStack(spacing: 10) {
+                    Button {
+                        checkSelfUpdateNow()
+                    } label: {
+                        Label(isCheckingSelfUpdate ? "Проверяю GitHub…" : "Проверить обновления сейчас", systemImage: "arrow.down.circle")
+                    }
+                    .controlSize(.small)
+                    .disabled(isCheckingSelfUpdate)
+
+                    if case .updateAvailable(let info) = selfUpdateResult {
+                        Button("Открыть \(info.tagName) на GitHub") {
+                            NSWorkspace.shared.open(info.htmlURL)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Spacer()
+                }
+
+                if let result = selfUpdateResult {
+                    switch result {
+                    case .upToDate(let current):
+                        Label("Установлена актуальная версия \(current).", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    case .updateAvailable(let info):
+                        Label("Доступна новая версия \(info.tagName) (у вас \(AppVersion.current)). Скачайте DMG и проверьте SHA256SUMS.txt.", systemImage: "sparkles")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.blue)
+                    case .failed(let msg):
+                        Label(msg, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Удалить AppCleaner Pro полностью")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Остановит сервис батареи, отключит расширение Finder и Login Item, удалит кэш и откроет .app в Finder.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        showUninstallConfirm = true
+                    } label: {
+                        Label(isUninstallingSelf ? "Очищаю…" : "Удалить полностью…", systemImage: "trash")
+                    }
+                    .controlSize(.small)
+                    .disabled(isUninstallingSelf)
+                }
+            }
+        }
+    }
+
+    private func checkSelfUpdateNow() {
+        isCheckingSelfUpdate = true
+        Task {
+            let res = await SelfUpdateChecker.checkLatest(currentVersion: AppVersion.current)
+            isCheckingSelfUpdate = false
+            selfUpdateResult = res
+        }
+    }
+
+    private func uninstallAppCleanerProCompletely() {
+        isUninstallingSelf = true
+        if battery.daemonInstalled {
+            battery.uninstallDaemon()
+        }
+        try? SMAppService.mainApp.unregister()
+        refreshLoginItemStatus()
+
+        let appBundleURL = Bundle.main.bundleURL
+        let supportDir = AppPaths.userSupportDir
+        Task.detached(priority: .userInitiated) {
+            FinderExtension.disable()
+            try? FileManager.default.removeItem(at: supportDir)
+            await MainActor.run {
+                isUninstallingSelf = false
+                finderExtEnabled = false
+                store.clearSavedScan()
+                store.clearStorageTimeline()
+                store.showToast("Служебные данные удалены. Перенесите AppCleaner Pro.app в Корзину.")
+                NSWorkspace.shared.activateFileViewerSelecting([appBundleURL])
+            }
+        }
+    }
+
     private var userProtectedListCard: some View {
         CardSurface {
             VStack(alignment: .leading, spacing: 12) {
@@ -561,5 +689,9 @@ private enum FinderExtension {
             }
         }
         return false
+    }
+
+    static func disable() {
+        ProcessRunner.run("/usr/bin/pluginkit", ["-e", "ignore", "-i", identifier], timeout: 10)
     }
 }

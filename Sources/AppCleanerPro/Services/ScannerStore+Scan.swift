@@ -171,6 +171,7 @@ extension ScannerStore {
         scanHistory = result.history
         growth = result.growth
         timelineSnapshots = StorageTimelineStore.loadArchive().snapshots
+        regrowthArchive = RegrowthStore.load()
         loadedFromCache = false
         hasCompletedScan = true
         scanProgress = 1.0
@@ -237,6 +238,10 @@ extension ScannerStore {
             let daySnap = StorageTimeline.buildSnapshot(from: sizes, scopeFDA: fda, freeBytes: freeBytes, keyData: keyData)
             let updated = StorageTimeline.appending(daySnap, to: StorageTimelineStore.loadArchive())
             StorageTimelineStore.saveArchive(updated)
+
+            var regrowth = RegrowthStore.load()
+            RegrowthTracker.observeScan(currentSizesByPath: sizes.sizes, at: snapshot.savedAt, into: &regrowth, keyData: keyData)
+            RegrowthStore.save(regrowth)
         }
 
         let totals = ScanSummary(apps: foundApps, clutter: foundClutter, audits: [], localGames: games)

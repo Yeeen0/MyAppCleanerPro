@@ -57,6 +57,7 @@ public final class ScannerStore {
     public var loadedFromCache: Bool = false
     public var scanHistory: [ScanHistoryRecord] = []
     public var timelineSnapshots: [StorageTimelineSnapshot] = StorageTimelineStore.loadArchive().snapshots
+    public var regrowthArchive: RegrowthArchive = RegrowthStore.load()
 
     public var selectedDestination: SidebarDestination = .dashboard
     public var isPaletteOpen: Bool = false
@@ -183,11 +184,37 @@ public final class ScannerStore {
         )
     }
 
-    /// Deletes local Storage Replay history and its HMAC key without affecting mandatory Undo journals.
+    /// Returns the honest cache regrowth observation band for a path when Storage Replay is enabled.
+    func applyRegrowthArchive(_ archive: RegrowthArchive) {
+        regrowthArchive = archive
+    }
+
+    public func regrowthBand(forPath path: String) -> RegrowthBand {
+        guard settings.storageTimelineEnabled,
+              !regrowthArchive.records.isEmpty,
+              let keyData = StorageTimelineStore.loadOrCreateKey() else {
+            return .insufficient
+        }
+        return RegrowthTracker.band(forPath: path, in: regrowthArchive, keyData: keyData)
+    }
+
+    /// Re-orders Need Space candidates strictly within their existing `RecoveryCostTier` when `.keepForWeek` is active.
+    public func orderedPlannerCandidates(
+        _ candidates: [CleanupPlanCandidate],
+        horizon: CleanupHorizonMode
+    ) -> [CleanupPlanCandidate] {
+        guard horizon == .keepForWeek, settings.storageTimelineEnabled else { return candidates }
+        let keyData = StorageTimelineStore.loadOrCreateKey()
+        return RegrowthTracker.orderedWithinTiers(candidates, mode: horizon, archive: regrowthArchive, keyData: keyData)
+    }
+
+    /// Deletes local Storage Replay history, regrowth observations, and the local HMAC key without affecting Undo journals.
     public func clearStorageTimeline() {
         StorageTimelineStore.clearAll()
+        RegrowthStore.clear()
         timelineSnapshots = []
-        showToast("История роста (Storage Replay) и локальный ключ очищены")
+        regrowthArchive = RegrowthArchive()
+        showToast("История роста (Storage Replay), наблюдения кэшей и локальный ключ очищены")
     }
 
     func bringMainWindowToFront() {

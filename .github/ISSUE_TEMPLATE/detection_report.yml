@@ -1,0 +1,57 @@
+name: App Detection / False Positive Report
+description: Report a missed app tail, false-positive match, or incorrect provenance classification (no personal paths required)
+title: "[Detection] "
+labels: ["detection", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve AppCleaner Pro's detection accuracy and safety!
+        **Privacy reminder:** Please replace your macOS username with `~` (e.g. `~/Library/Application Support/ExampleApp`) and omit personal filenames.
+
+  - type: dropdown
+    id: report_type
+    attributes:
+      label: Report type
+      options:
+        - False positive (wrongly associated file or auto-selected user data)
+        - Missed leftover / app tail
+        - Incorrect provenance (marked Proven instead of Heuristic, or vice versa)
+        - App X-Ray missed a shared consumer or launchd item
+    validations:
+      required: true
+
+  - type: input
+    id: app_name
+    attributes:
+      label: Application name & Bundle ID
+      placeholder: "e.g. ExampleApp (com.example.app)"
+    validations:
+      required: true
+
+  - type: input
+    id: appcleaner_version
+    attributes:
+      label: AppCleaner Pro & macOS version
+      placeholder: "e.g. AppCleaner Pro 4.0.0 on macOS 15.6 (Apple Silicon)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: redacted_paths
+    attributes:
+      label: Redacted paths (use ~ instead of /Users/yourname)
+      description: List the affected folder/file pattern(s) with personal usernames removed.
+      placeholder: |
+        ~/Library/Application Support/ExampleApp/
+        ~/Library/Caches/com.example.app/
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Expected vs actual behavior
+      description: What did AppCleaner Pro classify it as, and what should happen instead?
+    validations:
+      required: true

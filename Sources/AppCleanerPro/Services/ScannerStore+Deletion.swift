@@ -237,6 +237,27 @@ extension ScannerStore {
             let cue: SoundCueKind = runs.contains(where: { $0.1.permanent && $0.0.permanentlyDeletedCount > 0 }) ? .delete : .trash
             let opID = newReceipts.last?.planID.uuidString ?? UUID().uuidString
             SoundEngine.shared.trigger(cue, operationID: opID, settings: settings)
+
+            if settings.storageTimelineEnabled {
+                let cleanedPairs: [(path: String, bytes: Int64)] = runs.flatMap { report, job in
+                    job.targets.compactMap { target -> (String, Int64)? in
+                        let std = target.url.standardizedFileURL.path
+                        guard report.removedPaths.contains(std), target.sizeBytes >= 5_000_000 else { return nil }
+                        return (std, target.sizeBytes)
+                    }
+                }
+                if !cleanedPairs.isEmpty {
+                    let storeRef = WeakRef(self)
+                    Task.detached(priority: .utility) {
+                        guard let keyData = StorageTimelineStore.loadOrCreateKey() else { return }
+                        var archive = RegrowthStore.load()
+                        RegrowthTracker.recordCleanup(pathsAndBytes: cleanedPairs, into: &archive, keyData: keyData)
+                        RegrowthStore.save(archive)
+                        let updated = archive
+                        await storeRef.value?.applyRegrowthArchive(updated)
+                    }
+                }
+            }
         }
 
         if !allErrors.isEmpty && newReceipts.isEmpty {

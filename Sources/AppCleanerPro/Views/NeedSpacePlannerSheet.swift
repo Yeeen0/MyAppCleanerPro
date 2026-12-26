@@ -8,6 +8,7 @@ struct NeedSpacePlannerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var targetGB: Double = 10
+    @State private var horizon: CleanupHorizonMode = .now
     @State private var plan: GuidedCleanupPlan = GuidedCleanupPlan(targetBytes: 10_000_000_000, candidates: [])
     @State private var selectedIDs: Set<String> = []
 
@@ -45,7 +46,7 @@ struct NeedSpacePlannerSheet: View {
                 .buttonStyle(.plain)
             }
 
-            // Preset chips + slider
+            // Preset chips + slider + horizon toggle (Now vs Keep for Week)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     ForEach([5.0, 10.0, 20.0, 50.0], id: \.self) { gb in
@@ -62,6 +63,18 @@ struct NeedSpacePlannerSheet: View {
                     Text("\(Int(targetGB)) ГБ")
                         .font(.subheadline.weight(.bold).monospacedDigit())
                         .frame(width: 56, alignment: .trailing)
+
+                    if store.settings.storageTimelineEnabled {
+                        Picker("", selection: $horizon) {
+                            ForEach(CleanupHorizonMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 170)
+                        .help("«На неделю» учитывает локальную историю повторного роста кэшей только внутри одного уровня безопасности")
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -100,10 +113,11 @@ struct NeedSpacePlannerSheet: View {
 
             List {
                 ForEach(RecoveryCostTier.allCases) { tier in
-                    let items = plan.candidates(in: tier)
+                    let items = store.orderedPlannerCandidates(plan.candidates(in: tier), horizon: horizon)
                     if !items.isEmpty {
                         Section {
                             ForEach(items) { item in
+                                let regrowthNote = store.regrowthBand(forPath: item.url.path).russianNote
                                 HStack(spacing: 10) {
                                     Toggle("", isOn: Binding(
                                         get: { selectedIDs.contains(item.id) },
@@ -123,6 +137,12 @@ struct NeedSpacePlannerSheet: View {
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                        if let regrowthNote {
+                                            Text(regrowthNote)
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.orange)
+                                                .lineLimit(1)
+                                        }
                                     }
 
                                     Spacer()
