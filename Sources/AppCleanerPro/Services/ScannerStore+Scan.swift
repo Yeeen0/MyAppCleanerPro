@@ -170,6 +170,7 @@ extension ScannerStore {
         lastScanDate = snapshot.savedAt
         scanHistory = result.history
         growth = result.growth
+        timelineSnapshots = StorageTimelineStore.loadArchive().snapshots
         loadedFromCache = false
         hasCompletedScan = true
         scanProgress = 1.0
@@ -228,6 +229,14 @@ extension ScannerStore {
         let sizes = ScanSizeIndex(snapshot: snapshot)
         let growth = ScanGrowth.load().map { ScanGrowth.compare(previous: $0, current: sizes) } ?? []
         ScanGrowth.save(sizes)
+
+        if settings.storageTimelineEnabled, let keyData = StorageTimelineStore.loadOrCreateKey() {
+            let fda = CleanupService.hasFullDiskAccess()
+            let freeBytes = DiskOverview.readCurrentVolume().freeBytes
+            let daySnap = StorageTimeline.buildSnapshot(from: sizes, scopeFDA: fda, freeBytes: freeBytes, keyData: keyData)
+            let updated = StorageTimeline.appending(daySnap, to: StorageTimelineStore.loadArchive())
+            StorageTimelineStore.saveArchive(updated)
+        }
 
         let totals = ScanSummary(apps: foundApps, clutter: foundClutter, audits: [], localGames: games)
         ScanCacheStore.appendScanHistory(ScanHistoryRecord(

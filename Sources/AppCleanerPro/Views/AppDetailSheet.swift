@@ -10,6 +10,7 @@ struct AppDetailSheet: View {
     @State private var pendingPermanentPlan: DeletionPlan?
     @State private var pendingResetPlan: DeletionPlan?
     @State private var resetTargetIsRunning: Bool = false
+    @State private var showRelationsXRay: Bool = false
     @State private var folders = FolderChildrenModel()
     @State private var intelBytes: Int64 = 0
 
@@ -87,6 +88,13 @@ struct AppDetailSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Связи") {
+                    showRelationsXRay = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .help("App X-Ray: что уйдёт, что останется в автозапуске и какие общие контейнеры нужны другим программам")
+
                 Button { dismiss() } label: {
                     Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
                 }
@@ -406,6 +414,9 @@ struct AppDetailSheet: View {
                 return copy
             }
             app = next
+        }
+        .sheet(isPresented: $showRelationsXRay) {
+            AppRelationsView(app: app, allApps: store.apps, hasFullDiskAccess: store.hasFullDiskAccess)
         }
         .alert("Сбросить «\(app.name)» до заводских?", isPresented: Binding(
             get: { pendingResetPlan != nil },

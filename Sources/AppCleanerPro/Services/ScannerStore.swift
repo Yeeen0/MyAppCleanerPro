@@ -56,6 +56,7 @@ public final class ScannerStore {
     public var lastScanDuration: Double?
     public var loadedFromCache: Bool = false
     public var scanHistory: [ScanHistoryRecord] = []
+    public var timelineSnapshots: [StorageTimelineSnapshot] = StorageTimelineStore.loadArchive().snapshots
 
     public var selectedDestination: SidebarDestination = .dashboard
     public var isPaletteOpen: Bool = false
@@ -159,6 +160,34 @@ public final class ScannerStore {
 
     public func cancelPendingURLCommand() {
         pendingURLCommand = nil
+    }
+
+    /// Computes Storage Replay slice comparisons against a historical day key using the local-only HMAC key.
+    public func timelineComparisons(
+        baselineDayKey: String,
+        forNodes nodes: [DiskTreeNode]
+    ) -> (comparisons: [String: DiskSliceComparison], scopeMismatchNote: String?) {
+        guard let baseline = timelineSnapshots.first(where: { $0.dayKey == baselineDayKey }),
+              let keyData = StorageTimelineStore.loadOrCreateKey() else {
+            return ([:], nil)
+        }
+        var currentMap: [String: Int64] = [:]
+        for n in nodes where n.allocatedBytes > 0 {
+            currentMap[n.url.standardizedFileURL.path] = n.allocatedBytes
+        }
+        return StorageTimeline.compare(
+            baseline: baseline,
+            currentSizesByPath: currentMap,
+            currentFDA: hasFullDiskAccess,
+            keyData: keyData
+        )
+    }
+
+    /// Deletes local Storage Replay history and its HMAC key without affecting mandatory Undo journals.
+    public func clearStorageTimeline() {
+        StorageTimelineStore.clearAll()
+        timelineSnapshots = []
+        showToast("История роста (Storage Replay) и локальный ключ очищены")
     }
 
     func bringMainWindowToFront() {

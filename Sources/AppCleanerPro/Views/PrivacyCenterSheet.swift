@@ -22,22 +22,46 @@ struct PrivacyCenterSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Image(systemName: "hand.raised.shield.fill")
-                    .font(.title2)
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 14) {
+                AppArtworkView(id: "05-LocalSeal", fallbackSymbol: "hand.raised.shield.fill", size: 72)
+                VStack(alignment: .leading, spacing: 3) {
                     Text("Privacy Center · Локальная диагностика")
                         .font(.title3.weight(.bold))
                     Text("AppCleaner Pro не отправляет телеметрию и ничего не загружает автоматически. Вы сами видите и копируете отчёт.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Button { dismiss() } label: {
                     Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+            }
+
+            CardSurface(padding: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Toggle("Локальная история роста (Storage Replay · до 30 дней)", isOn: Binding(
+                            get: { store.settings.storageTimelineEnabled },
+                            set: { val in
+                                store.updateSettings { $0.storageTimelineEnabled = val }
+                                if !val { store.clearStorageTimeline() }
+                            }
+                        ))
+                        .font(.subheadline.weight(.medium))
+                        Spacer()
+                        if !store.timelineSnapshots.isEmpty {
+                            Button("Очистить историю (\(store.timelineSnapshots.count))") {
+                                store.clearStorageTimeline()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    Text("Хранится только на вашем Mac (права 0600, обезличенные HMAC-ключи вместо имён папок). Очистка не затрагивает журнал возврата ⌘Z.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             HStack(alignment: .top, spacing: 8) {

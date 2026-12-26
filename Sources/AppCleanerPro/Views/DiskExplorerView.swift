@@ -17,6 +17,7 @@ struct DiskExplorerView: View {
     @State private var overflowTailCount: Int = 0
     @State private var overflowTailBytes: Int64 = 0
     @State private var showSliceComparison: Bool = true
+    @State private var selectedBaselineDayKey: String? = nil
     @State private var treeVersion: Int = 0
     @State private var isRootUnreadable: Bool = false
     @State private var isLoading: Bool = false
@@ -86,7 +87,10 @@ struct DiskExplorerView: View {
         return (primary, other)
     }
 
-    private var activeSliceComparisons: [String: DiskSliceComparison] {
+    private var activeSliceResult: (comparisons: [String: DiskSliceComparison], scopeMismatchNote: String?) {
+        if let dayKey = selectedBaselineDayKey {
+            return store.timelineComparisons(baselineDayKey: dayKey, forNodes: nodes)
+        }
         var map: [String: DiskSliceComparison] = [:]
         for g in store.growth {
             let std = URL(fileURLWithPath: g.path).standardizedFileURL.path
@@ -100,7 +104,11 @@ struct DiskExplorerView: View {
                 )
             }
         }
-        return map
+        return (map, nil)
+    }
+
+    private var activeSliceComparisons: [String: DiskSliceComparison] {
+        activeSliceResult.comparisons
     }
 
     var body: some View {
@@ -123,6 +131,9 @@ struct DiskExplorerView: View {
                 emptyState
             } else {
                 splitContent(visible: visible, visibleTotalBytes: visibleTotalBytes, isSearching: isSearching)
+                if store.timelineSnapshots.count >= 2 || !store.growth.isEmpty {
+                    storageReplayStrip
+                }
             }
             if !store.basket.isEmpty { basketBar }
         }
@@ -747,6 +758,53 @@ struct DiskExplorerView: View {
                 isLoading = false
             }
         }
+    }
+
+    private var storageReplayStrip: some View {
+        let note = activeSliceResult.scopeMismatchNote
+        return HStack(spacing: 12) {
+            Toggle(isOn: $showSliceComparison) {
+                Label("Срез роста", systemImage: "line.diagonal")
+                    .font(.caption.weight(.semibold))
+            }
+            .toggleStyle(.checkbox)
+
+            if store.timelineSnapshots.count >= 2 {
+                Divider().frame(height: 14)
+                Text("Сравнить с:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button("Прошлый скан") { selectedBaselineDayKey = nil }
+                            .buttonStyle(.bordered)
+                            .tint(selectedBaselineDayKey == nil ? .blue : .secondary)
+                            .controlSize(.mini)
+                        ForEach(store.timelineSnapshots.dropLast().suffix(7)) { snap in
+                            Button(snap.dayKey) { selectedBaselineDayKey = snap.dayKey }
+                                .buttonStyle(.bordered)
+                                .tint(selectedBaselineDayKey == snap.dayKey ? .blue : .secondary)
+                                .controlSize(.mini)
+                        }
+                    }
+                }
+            }
+
+            Spacer()
+            if let note {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            } else if !activeSliceComparisons.isEmpty && showSliceComparison {
+                Text("Совпало папок со срезом: \(activeSliceComparisons.count)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.03))
     }
 
     private func pickFolder() {
