@@ -148,6 +148,9 @@ public struct RelatedFileItem: Identifiable, Hashable, Codable, Sendable {
     public let isProtected: Bool
     public let provenance: DeletionProvenance
     public let riskCategory: DeletionRiskCategory
+    /// Other live installed applications confirmed to share this container / App Group / path.
+    /// Non-empty means this item must NEVER be auto-selected or silently included in a deletion plan.
+    public let sharedOtherOwners: [String]
 
     public init(
         url: URL,
@@ -156,19 +159,21 @@ public struct RelatedFileItem: Identifiable, Hashable, Codable, Sendable {
         isSelected: Bool,
         isProtected: Bool,
         provenance: DeletionProvenance = .proven("Связанный файл"),
-        riskCategory: DeletionRiskCategory? = nil
+        riskCategory: DeletionRiskCategory? = nil,
+        sharedOtherOwners: [String] = []
     ) {
         self.url = url
         self.kind = kind
         self.sizeBytes = sizeBytes
-        self.isSelected = isSelected
+        self.isSelected = sharedOtherOwners.isEmpty ? isSelected : false
         self.isProtected = isProtected
         self.provenance = provenance
         self.riskCategory = riskCategory ?? DeletionRiskCategory.defaultFor(kind: kind)
+        self.sharedOtherOwners = sharedOtherOwners
     }
 
     private enum CodingKeys: String, CodingKey {
-        case url, kind, sizeBytes, isSelected, isProtected, provenance, riskCategory
+        case url, kind, sizeBytes, isSelected, isProtected, provenance, riskCategory, sharedOtherOwners
     }
 
     public init(from decoder: Decoder) throws {
@@ -176,10 +181,19 @@ public struct RelatedFileItem: Identifiable, Hashable, Codable, Sendable {
         url = try c.decode(URL.self, forKey: .url)
         kind = try c.decode(RelatedFileKind.self, forKey: .kind)
         sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
-        isSelected = try c.decode(Bool.self, forKey: .isSelected)
         isProtected = try c.decode(Bool.self, forKey: .isProtected)
-        provenance = try c.decodeIfPresent(DeletionProvenance.self, forKey: .provenance) ?? .proven("Связанный файл")
+        sharedOtherOwners = try c.decodeIfPresent([String].self, forKey: .sharedOtherOwners) ?? []
         riskCategory = try c.decodeIfPresent(DeletionRiskCategory.self, forKey: .riskCategory) ?? DeletionRiskCategory.defaultFor(kind: kind)
+        if let decodedProvenance = try c.decodeIfPresent(DeletionProvenance.self, forKey: .provenance) {
+            provenance = decodedProvenance
+            let decodedSelected = try c.decode(Bool.self, forKey: .isSelected)
+            // Never preserve selection on legacy-unverified or multi-owner shared files.
+            isSelected = (!decodedProvenance.isUnknownLegacy && sharedOtherOwners.isEmpty) ? decodedSelected : false
+        } else {
+            // Legacy v3.1.2 JSON without provenance MUST NOT be promoted to `.proven` or stay auto-selected!
+            provenance = .unknownLegacy("Из старого скана без доказательства — выполните новое сканирование")
+            isSelected = false
+        }
     }
 }
 
@@ -223,8 +237,18 @@ public struct InstalledAppItem: Identifiable, Codable, Sendable {
 
     public var cleanableCacheBytes: Int64 {
         relatedFiles
-            .filter { $0.kind.isCacheLike && !$0.isProtected }
+            .filter {
+                $0.kind.isCacheLike
+                    && $0.provenance.isProven
+                    && !$0.isProtected
+                    && !$0.riskCategory.isUserProjectOrLibrary
+                    && $0.sharedOtherOwners.isEmpty
+            }
             .reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    public var hasLegacyUnverifiedFiles: Bool {
+        relatedFiles.contains { $0.provenance.isUnknownLegacy }
     }
 
     public init(

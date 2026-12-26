@@ -167,7 +167,11 @@ struct NeedSpacePlannerSheet: View {
                 Button("Отмена") { dismiss() }
                 Spacer()
                 Button(role: .destructive) {
-                    let deletionPlan = CleanupPlanner.toDeletionPlan(selected: selectedCandidates, targetBytes: targetBytes)
+                    let deletionPlan = CleanupPlanner.toDeletionPlan(
+                        selected: selectedCandidates,
+                        targetBytes: targetBytes,
+                        allCandidates: plan.candidates
+                    )
                     guard !deletionPlan.isEmpty else { return }
                     store.execute(deletionPlan)
                     dismiss()

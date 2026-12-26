@@ -163,7 +163,8 @@ public final class AppScanner: @unchecked Sendable {
             ))
         }
 
-        return results.apps.sorted { lhs, rhs in
+        let annotated = AppDependencyIndex.annotateSharedOwners(on: results.apps)
+        return annotated.sorted { lhs, rhs in
             if lhs.category.sortRank != rhs.category.sortRank {
                 return lhs.category.sortRank < rhs.category.sortRank
             }

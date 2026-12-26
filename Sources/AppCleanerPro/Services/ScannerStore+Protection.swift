@@ -117,7 +117,8 @@ extension ScannerStore {
                     isSelected: fp ? false : f.isSelected,
                     isProtected: fp,
                     provenance: f.provenance,
-                    riskCategory: f.riskCategory
+                    riskCategory: f.riskCategory,
+                    sharedOtherOwners: f.sharedOtherOwners
                 )
             }
             apps[idx] = InstalledAppItem(

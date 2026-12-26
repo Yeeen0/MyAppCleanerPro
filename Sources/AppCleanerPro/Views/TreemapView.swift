@@ -188,7 +188,7 @@ struct TreemapView: View {
            let comp = comparisons[node.url.standardizedFileURL.path],
            let ratio = comp.cutRatio,
            frame.width >= 60, frame.height >= 44 {
-            let cutY = frame.minY + frame.height * CGFloat(ratio)
+            let cutY = min(frame.maxY - 2, max(frame.minY + 2, frame.minY + frame.height * CGFloat(ratio)))
             let growthRect = CGRect(x: frame.minX, y: cutY, width: frame.width, height: frame.maxY - cutY)
             context.drawLayer { layer in
                 layer.clip(to: shape)

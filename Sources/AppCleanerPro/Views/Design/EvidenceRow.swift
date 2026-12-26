@@ -5,6 +5,7 @@ import SharedCore
 public enum EvidenceRelationship: Equatable, Sendable {
     case proven(detail: String)
     case heuristic(detail: String)
+    case unknownLegacy(detail: String)
     case system
     case shared(otherOwners: [String])
 
@@ -12,6 +13,7 @@ public enum EvidenceRelationship: Equatable, Sendable {
         switch self {
         case .proven: return "Доказано"
         case .heuristic: return "Догадка"
+        case .unknownLegacy: return "Старый скан"
         case .system: return "Система"
         case .shared: return "Доказано"
         }
@@ -21,13 +23,14 @@ public enum EvidenceRelationship: Equatable, Sendable {
         switch self {
         case .proven, .shared: return "link"
         case .heuristic: return "questionmark.diamond"
+        case .unknownLegacy: return "clock.badge.exclamationmark"
         case .system: return "minus"
         }
     }
 
     public var detail: String {
         switch self {
-        case .proven(let d), .heuristic(let d): return d
+        case .proven(let d), .heuristic(let d), .unknownLegacy(let d): return d
         case .system: return "Системный компонент macOS"
         case .shared(let owners):
             return owners.isEmpty
@@ -72,12 +75,22 @@ public enum EvidenceConsequence: Equatable, Sendable {
         }
     }
 
-    public static func from(file: RelatedFileItem, sharedOwnerCount: Int = 0) -> EvidenceConsequence {
-        if file.isProtected || VerdictEngine.isHardCriticalPath(file.url.path) {
-            return .systemProtected(isSIP: VerdictEngine.isHardCriticalPath(file.url.path))
+    public static func from(file: RelatedFileItem, sharedOwnerCount: Int = 0, isUserLocked: Bool = false) -> EvidenceConsequence {
+        if VerdictEngine.isHardCriticalPath(file.url.path) {
+            return .systemProtected(isSIP: true)
         }
-        if sharedOwnerCount > 0 {
-            return .sharedOwners(sharedOwnerCount)
+        if isUserLocked {
+            return .userLocked
+        }
+        if file.isProtected {
+            return .systemProtected(isSIP: false)
+        }
+        let totalShared = max(sharedOwnerCount, file.sharedOtherOwners.count)
+        if totalShared > 0 {
+            return .sharedOwners(totalShared)
+        }
+        if file.provenance.isUnknownLegacy {
+            return .review
         }
         if file.riskCategory.isUserProjectOrLibrary {
             return .userProject
@@ -105,7 +118,7 @@ struct EvidenceRelationshipBadge: View {
         let fg: Color = {
             switch relationship {
             case .proven, .shared: return palette.evidence
-            case .heuristic: return palette.review
+            case .heuristic, .unknownLegacy: return palette.review
             case .system: return palette.muted
             }
         }()
@@ -175,6 +188,8 @@ struct EvidenceRow: View {
     let sizeBytes: Int64
     let isProtected: Bool
     let isUserLocked: Bool
+    var isSelectionBlocked: Bool = false
+    var selectionBlockedReason: String? = nil
     @Binding var isSelected: Bool
     let relationship: EvidenceRelationship
     let consequence: EvidenceConsequence
@@ -202,6 +217,11 @@ struct EvidenceRow: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.actionInk)
                         .help("Защищено вами — снимите замок отдельно")
+                } else if isSelectionBlocked {
+                    Image(systemName: "person.2")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.review)
+                        .help(selectionBlockedReason ?? "Нельзя выбрать автоматически — требуется проверка")
                 } else {
                     Toggle("", isOn: $isSelected)
                         .labelsHidden()

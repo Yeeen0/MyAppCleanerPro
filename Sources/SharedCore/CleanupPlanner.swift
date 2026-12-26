@@ -270,7 +270,15 @@ public enum CleanupPlanner {
         return GuidedCleanupPlan(targetBytes: max(1, targetBytes), candidates: candidates)
     }
 
-    public static func toDeletionPlan(selected candidates: [CleanupPlanCandidate], targetBytes: Int64) -> DeletionPlan {
+    public static func toDeletionPlan(
+        selected candidates: [CleanupPlanCandidate],
+        targetBytes: Int64,
+        allCandidates: [CleanupPlanCandidate] = []
+    ) -> DeletionPlan {
+        let selectedPaths = Set(candidates.map { $0.url.standardizedFileURL.path })
+        let guarded = allCandidates
+            .filter { !selectedPaths.contains($0.url.standardizedFileURL.path) }
+            .map { $0.url.standardizedFileURL.path }
         let items = candidates.map { c in
             DeletionPlanItem(
                 url: c.url,
@@ -287,7 +295,8 @@ public enum CleanupPlanner {
             summary: "План очистки (цель \(RUFormat.bytes(targetBytes)))",
             mode: .trash,
             quitRunning: false,
-            items: items
+            items: items,
+            guardedDescendantPaths: guarded
         )
     }
 }

@@ -69,9 +69,12 @@ public struct AppRemovalSimulation: Equatable, Sendable {
     public var totalSharedBytes: Int64 { neededByOtherApps.reduce(0) { $0 + $1.sizeBytes } }
 }
 
-/// Reverse dependency index across all scanned application instances (`P1.3`).
-/// Maps every app instance uniquely by its standardized bundle path (not just `bundleID`),
-/// signed App Groups, and shared file/container paths.
+/// Unified reverse ownership & dependency index across all scanned application instances (`P1.3` & `#09`).
+/// Shared by `AppScanner` auto-selection, `AppDetailSheet` / `EvidenceRow`, `AppRelationsView` (X-Ray),
+/// and `DeletionPlan` so X-Ray, preview, and execution ALWAYS agree on shared owners.
+///
+/// Only PROVEN ownership (signed App Groups, proven related files, or live sibling copies with the same `bundleID`)
+/// counts as a confirmed co-owner — name heuristics and unverified legacy items never claim ownership.
 public struct AppDependencyIndex: Sendable {
     public struct InstanceKey: Hashable, Sendable {
         public let bundlePath: String
@@ -103,7 +106,7 @@ public struct AppDependencyIndex: Sendable {
             let stdAppPath = app.url.standardizedFileURL.path
             let inst = InstanceKey(bundlePath: stdAppPath, bundleID: app.bundleID, appName: app.name)
             byPath[stdAppPath] = inst
-            if !app.bundleID.isEmpty {
+            if !app.bundleID.isEmpty && !app.isAlreadyInTrash {
                 byBundleID[app.bundleID.lowercased(), default: []].append(inst)
             }
 
@@ -112,7 +115,7 @@ public struct AppDependencyIndex: Sendable {
                 groups[g.lowercased(), default: []].append(inst)
             }
 
-            for file in app.relatedFiles where file.kind != .appBundle {
+            for file in app.relatedFiles where file.kind != .appBundle && file.provenance.isProven {
                 let fPath = file.url.standardizedFileURL.path
                 paths[fPath, default: []].append(inst)
                 if file.kind == .groupContainer {
@@ -128,36 +131,116 @@ public struct AppDependencyIndex: Sendable {
         self.bundleIDToInstances = byBundleID
     }
 
+    /// Returns surviving live sibling copies of the same `bundleID` excluding `removedPaths`.
+    public func survivingSiblings(
+        for target: InstalledAppItem,
+        alsoRemovingBundlePaths: Set<String> = []
+    ) -> [InstanceKey] {
+        guard !target.bundleID.isEmpty else { return [] }
+        let targetPath = target.url.standardizedFileURL.path
+        var removedSet = Set(alsoRemovingBundlePaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        removedSet.insert(targetPath)
+        return (bundleIDToInstances[target.bundleID.lowercased()] ?? [])
+            .filter { !removedSet.contains($0.bundlePath) }
+    }
+
+    /// Single source of truth for other live owners of `file` when `target` is removed.
+    /// Used identically by `simulateRemoval`, `DeletionPlan`, `AppScanner`, and `EvidenceRow`.
+    public func otherOwnerNames(
+        for file: RelatedFileItem,
+        of target: InstalledAppItem,
+        alsoRemovingBundlePaths: Set<String> = []
+    ) -> [String] {
+        guard file.kind != .appBundle else { return [] }
+        let targetPath = target.url.standardizedFileURL.path
+        var removedSet = Set(alsoRemovingBundlePaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        removedSet.insert(targetPath)
+
+        var ownerNames = Set(file.sharedOtherOwners)
+        let fPath = file.url.standardizedFileURL.path
+        for owner in (pathToOwners[fPath] ?? []) where !removedSet.contains(owner.bundlePath) {
+            ownerNames.insert(owner.appName)
+        }
+        if file.kind == .groupContainer {
+            let gKey = file.url.lastPathComponent.lowercased()
+            for owner in (groupToOwners[gKey] ?? []) where !removedSet.contains(owner.bundlePath) {
+                ownerNames.insert(owner.appName)
+            }
+        }
+        for sibling in survivingSiblings(for: target, alsoRemovingBundlePaths: alsoRemovingBundlePaths) {
+            ownerNames.insert("\(sibling.appName) (другая копия)")
+        }
+        return ownerNames.sorted()
+    }
+
+    public func hasOtherLiveOwners(
+        for file: RelatedFileItem,
+        of target: InstalledAppItem,
+        alsoRemovingBundlePaths: Set<String> = []
+    ) -> Bool {
+        !otherOwnerNames(for: file, of: target, alsoRemovingBundlePaths: alsoRemovingBundlePaths).isEmpty
+    }
+
+    /// Annotates every app's `relatedFiles` with `sharedOtherOwners` and forces `isSelected = false`
+    /// on any container/group/file needed by another live installed application.
+    public static func annotateSharedOwners(
+        on apps: [InstalledAppItem],
+        appGroupsProvider: (String) -> Set<String> = { CodeSignatureInspector.appGroups(ofAppAt: $0) }
+    ) -> [InstalledAppItem] {
+        let index = AppDependencyIndex(apps: apps, appGroupsProvider: appGroupsProvider)
+        return apps.map { app in
+            var changed = false
+            let updatedFiles = app.relatedFiles.map { file -> RelatedFileItem in
+                let owners = index.otherOwnerNames(for: file, of: app)
+                guard !owners.isEmpty else { return file }
+                changed = true
+                return RelatedFileItem(
+                    url: file.url,
+                    kind: file.kind,
+                    sizeBytes: file.sizeBytes,
+                    isSelected: false,
+                    isProtected: file.isProtected,
+                    provenance: file.provenance,
+                    riskCategory: file.riskCategory,
+                    sharedOtherOwners: owners
+                )
+            }
+            return changed ? app.replacingFiles(updatedFiles) : app
+        }
+    }
+
     /// Simulates removing `target` (and optionally any additional `alsoRemovingPaths` instances)
-    /// without touching the filesystem.
+    /// without touching the filesystem. Guaranteed to agree with `DeletionPlan.forAppSelectedFiles(..., dependencyIndex: self)`.
     public func simulateRemoval(
         of target: InstalledAppItem,
         alsoRemovingBundlePaths: Set<String> = [],
         hasFullDiskAccess: Bool = true
     ) -> AppRemovalSimulation {
         let targetPath = target.url.standardizedFileURL.path
-        var removedSet = Set(alsoRemovingBundlePaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
-        removedSet.insert(targetPath)
-
-        // Check for other surviving copies of the exact same bundleID (e.g. second copy in /Applications vs ~/Applications)
-        let survivingSiblings: [InstanceKey] = {
-            guard !target.bundleID.isEmpty else { return [] }
-            return (bundleIDToInstances[target.bundleID.lowercased()] ?? [])
-                .filter { !removedSet.contains($0.bundlePath) }
-        }()
+        let surviving = survivingSiblings(for: target, alsoRemovingBundlePaths: alsoRemovingBundlePaths)
 
         var leaving: [AppXRayEntry] = []
         var launchdTrack: [AppXRayEntry] = []
         var sharedTrack: [AppXRaySharedEntry] = []
         var seenShared = Set<String>()
 
+        // Compute the actual executable deletion plan using THIS exact ownership snapshot!
+        let actualPlan = DeletionPlan.forAppSelectedFiles(
+            target,
+            mode: .trash,
+            dependencyIndex: self,
+            alsoRemovingBundlePaths: alsoRemovingBundlePaths
+        )
+        let plannedPaths = Set(actualPlan.items.map { $0.url.standardizedFileURL.path })
+
         for file in target.relatedFiles {
             let fPath = file.url.standardizedFileURL.path
 
             // 1. Launchd / persistence / plugins track
             if file.kind == .launchAgent || file.kind == .launchDaemon || file.kind == .privilegedHelper || file.kind == .plugin || file.kind == .widget {
-                let statusNote = file.isSelected
-                    ? "Объявлено в системе (отмечено к удалению)"
+                let willBeRemoved = plannedPaths.contains(fPath)
+                let statusNote = willBeRemoved
+                    ? "Объявлено в системе (войдёт в план удаления)"
                     : "Объявлено в системе — останется после удаления, если не отметить"
                 launchdTrack.append(AppXRayEntry(
                     url: file.url,
@@ -169,39 +252,23 @@ public struct AppDependencyIndex: Sendable {
             }
 
             // 2. Shared containers / App Groups / sibling bundleID copies
-            if file.kind != .appBundle {
-                var otherOwnerNames = Set<String>()
-                for owner in (pathToOwners[fPath] ?? []) where !removedSet.contains(owner.bundlePath) {
-                    otherOwnerNames.insert(owner.appName)
-                }
-                if file.kind == .groupContainer {
-                    let gKey = file.url.lastPathComponent.lowercased()
-                    for owner in (groupToOwners[gKey] ?? []) where !removedSet.contains(owner.bundlePath) {
-                        otherOwnerNames.insert(owner.appName)
-                    }
-                }
-                for sibling in survivingSiblings {
-                    otherOwnerNames.insert("\(sibling.appName) (другая копия)")
-                }
-
-                if !otherOwnerNames.isEmpty && seenShared.insert(fPath).inserted {
-                    let sortedOwners = otherOwnerNames.sorted()
-                    let reason = !survivingSiblings.isEmpty
-                        ? "Есть другая установленная копия с тем же bundle ID"
-                        : "Общий App Group / контейнер используется другими программами"
-                    sharedTrack.append(AppXRaySharedEntry(
-                        url: file.url,
-                        title: file.url.lastPathComponent,
-                        sizeBytes: file.sizeBytes,
-                        otherOwners: sortedOwners,
-                        reason: reason
-                    ))
-                    continue
-                }
+            let otherOwners = otherOwnerNames(for: file, of: target, alsoRemovingBundlePaths: alsoRemovingBundlePaths)
+            if !otherOwners.isEmpty && seenShared.insert(fPath).inserted {
+                let reason = !surviving.isEmpty
+                    ? "Есть другая установленная копия с тем же bundle ID"
+                    : "Общий App Group / контейнер используется другими программами"
+                sharedTrack.append(AppXRaySharedEntry(
+                    url: file.url,
+                    title: file.url.lastPathComponent,
+                    sizeBytes: file.sizeBytes,
+                    otherOwners: otherOwners,
+                    reason: reason
+                ))
+                continue
             }
 
-            // 3. Exclusive items leaving with the app (only if selected and not protected)
-            if file.isSelected && !file.isProtected && !VerdictEngine.isHardCriticalPath(fPath) {
+            // 3. Exclusive items leaving with the app (matches `actualPlan.items` 1:1!)
+            if plannedPaths.contains(fPath) {
                 leaving.append(AppXRayEntry(
                     url: file.url,
                     title: file.url.lastPathComponent,
@@ -222,7 +289,7 @@ public struct AppDependencyIndex: Sendable {
             leavingWithApp: leaving,
             mayStayInLaunchd: launchdTrack,
             neededByOtherApps: sharedTrack,
-            siblingAppCopies: survivingSiblings.map(\.bundlePath).sorted(),
+            siblingAppCopies: surviving.map(\.bundlePath).sorted(),
             partialInspectionNote: partialNote
         )
     }
@@ -232,14 +299,14 @@ public struct AppDependencyIndex: Sendable {
         guard file.kind != .appBundle else { return 0 }
         let excluded = URL(fileURLWithPath: excludingBundlePath).standardizedFileURL.path
         let fPath = file.url.standardizedFileURL.path
-        var owners = Set<String>()
+        var owners = Set(file.sharedOtherOwners)
         for o in (pathToOwners[fPath] ?? []) where o.bundlePath != excluded {
-            owners.insert(o.bundlePath)
+            owners.insert(o.appName)
         }
         if file.kind == .groupContainer {
             let gKey = file.url.lastPathComponent.lowercased()
             for o in (groupToOwners[gKey] ?? []) where o.bundlePath != excluded {
-                owners.insert(o.bundlePath)
+                owners.insert(o.appName)
             }
         }
         return owners.count

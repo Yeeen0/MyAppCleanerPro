@@ -138,10 +138,11 @@ public struct DiskSliceComparison: Equatable, Sendable {
 
     public var deltaBytes: Int64 { afterBytes - beforeBytes }
     public var isGrowth: Bool { afterBytes > beforeBytes && beforeBytes > 0 }
-    /// Ratio `before / after` in `(0, 1)` where the cut line sits when the folder grew.
+    /// Exact un-clamped ratio `before / after` in `(0, 1)` where the cut line sits when the folder grew.
+    /// Visual minimum stroke clamping happens ONLY inside the UI renderer, never inside the data model (`#24`).
     public var cutRatio: Double? {
         guard isGrowth, afterBytes > 0 else { return nil }
-        return min(0.95, max(0.05, Double(beforeBytes) / Double(afterBytes)))
+        return Double(beforeBytes) / Double(afterBytes)
     }
 }
 
@@ -198,7 +199,11 @@ public enum DiskTreeScanner {
         }
 
         let isRootDir = stdDir.path == "/"
-        let entries = rawChildren.concurrentMap { child -> DiskTreeNode? in
+        struct MeasuredChild: Sendable {
+            let node: DiskTreeNode
+            let hardLinks: [HardLinkContribution]
+        }
+        let entries = rawChildren.concurrentMap { child -> MeasuredChild? in
             if isCancelled?() == true { return nil }
             let name = child.lastPathComponent
             guard name != ".DS_Store", name != ".localized",
@@ -217,13 +222,23 @@ public enum DiskTreeScanner {
             let isHidden = name.hasPrefix(".") || values?.isHidden == true
 
             let measure: DirectoryMeasure
+            let links: [HardLinkContribution]
             if isDataless || isUnreadable {
                 measure = .zero
+                links = []
             } else {
-                measure = DirectoryMeasurer.measure(path: stdPath, cache: cache, isCancelled: isCancelled)
+                let detailed = DirectoryMeasurer.measureDetailed(
+                    path: stdPath,
+                    cache: cache,
+                    measurePrivateSize: false,
+                    collectHardLinks: true,
+                    isCancelled: isCancelled
+                )
+                measure = detailed.measure
+                links = detailed.hardLinks
             }
 
-            return DiskTreeNode(
+            let node = DiskTreeNode(
                 url: child.standardizedFileURL,
                 name: name,
                 allocatedBytes: measure.allocatedBytes,
@@ -237,25 +252,44 @@ public enum DiskTreeScanner {
                 ageDays: nil,
                 percentOfParent: 0
             )
+            return MeasuredChild(node: node, hardLinks: links)
         }.compactMap { $0 }
 
         if isCancelled?() == true { return .empty }
 
-        let totalBytes = entries.reduce(Int64(0)) { $0 + $1.allocatedBytes }
-        let unreadableCount = entries.filter(\.isUnreadable).count
-        let denom = max(1.0, Double(totalBytes))
-        let allSorted = entries.sorted {
-            if $0.allocatedBytes != $1.allocatedBytes { return $0.allocatedBytes > $1.allocatedBytes }
-            if $0.isUnreadable != $1.isUnreadable { return $0.isUnreadable }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        // Sort deterministically first, then deduplicate hard links (`st_nlink > 1`) across sibling entries
+        // so `totalFolderBytes` and `tailBytes` count each physical inode's allocated blocks ONCE (`#23`).
+        let allSortedRaw = entries.sorted {
+            if $0.node.allocatedBytes != $1.node.allocatedBytes { return $0.node.allocatedBytes > $1.node.allocatedBytes }
+            if $0.node.isUnreadable != $1.node.isUnreadable { return $0.node.isUnreadable }
+            return $0.node.name.localizedCaseInsensitiveCompare($1.node.name) == .orderedAscending
         }
-        let visibleSlice = Array(allSorted.prefix(maxChildren))
-        let overflowSlice = allSorted.count > maxChildren ? Array(allSorted.dropFirst(maxChildren)) : []
-        let tailBytes = overflowSlice.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+
+        var claimedHardLinks = Set<FileInodeKey>()
+        var uniqueEntries: [(node: DiskTreeNode, uniqueBytes: Int64)] = []
+        uniqueEntries.reserveCapacity(allSortedRaw.count)
+        for entry in allSortedRaw {
+            var dupBytes: Int64 = 0
+            for hl in entry.hardLinks {
+                if !claimedHardLinks.insert(hl.key).inserted {
+                    dupBytes += hl.allocatedBytes
+                }
+            }
+            let uniqueBytes = max(0, entry.node.allocatedBytes - dupBytes)
+            uniqueEntries.append((entry.node, uniqueBytes))
+        }
+
+        let totalBytes = uniqueEntries.reduce(Int64(0)) { $0 + $1.uniqueBytes }
+        let unreadableCount = uniqueEntries.filter { $0.node.isUnreadable }.count
+        let denom = max(1.0, Double(totalBytes))
+        let visibleSlice = Array(uniqueEntries.prefix(maxChildren))
+        let overflowSlice = uniqueEntries.count > maxChildren ? Array(uniqueEntries.dropFirst(maxChildren)) : []
+        let tailBytes = overflowSlice.reduce(Int64(0)) { $0 + $1.uniqueBytes }
 
         // Populate Spotlight age and 2nd-level Sunburst children ONLY for top entries using cached subtotals.
-        let enriched = visibleSlice.enumerated().map { idx, node -> DiskTreeNode in
-            let pct = (Double(node.allocatedBytes) / denom) * 100.0
+        let enriched = visibleSlice.enumerated().map { idx, pair -> DiskTreeNode in
+            let node = pair.node
+            let pct = (Double(pair.uniqueBytes) / denom) * 100.0
             let age = MetadataHelper.readMetadata(url: node.url).ageDays
             var subchildren: [DiskTreeNode] = []
             if populateSubchildren && idx < 12 && node.isDirectory && !node.isUnreadable && !node.isDataless && node.allocatedBytes > 0 {

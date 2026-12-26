@@ -402,6 +402,7 @@ extension ScannerStore {
 
     /// Recomputes everything derived from the results. Called once after each change.
     func refreshTotals() {
+        appDependencyIndex = AppDependencyIndex(apps: apps, appGroupsProvider: { _ in [] })
         summary = ScanSummary(apps: apps, clutter: clutter, audits: appInternalAudits, localGames: localGames)
         diskOverview = DiskOverview.readCurrentVolume(
             mustDeleteBytes: summary.reclaimable[.mustDelete] ?? 0,

@@ -454,7 +454,8 @@ extension ScannerStore {
                 return RelatedFileItem(
                     url: file.url, kind: file.kind, sizeBytes: fresh,
                     isSelected: file.isSelected, isProtected: file.isProtected,
-                    provenance: file.provenance, riskCategory: file.riskCategory
+                    provenance: file.provenance, riskCategory: file.riskCategory,
+                    sharedOtherOwners: file.sharedOtherOwners
                 )
             }
             return changed ? app.replacingFiles(updatedFiles) : app
@@ -732,9 +733,9 @@ extension ScannerStore {
     // MARK: - What can be deleted
 
     public func resetApp(_ app: InstalledAppItem) {
-        let plan = DeletionPlan.forAppReset(app)
+        let plan = DeletionPlan.forAppReset(app, dependencyIndex: appDependencyIndex)
         guard !plan.isEmpty else {
-            showToast("У «\(app.name)» нет выбранных данных для сброса")
+            showToast(plan.blockedConflicts.first?.reason ?? "У «\(app.name)» нет выбранных данных для сброса")
             return
         }
         inspectedApp = nil
@@ -742,17 +743,20 @@ extension ScannerStore {
     }
 
     public func cleanAppCacheOnly(_ app: InstalledAppItem) {
-        let plan = DeletionPlan.forAppCacheOnly(app)
+        let plan = DeletionPlan.forAppCacheOnly(app, dependencyIndex: appDependencyIndex)
         guard !plan.isEmpty else {
-            showToast("У «\(app.name)» нет кэша для очистки")
+            showToast("У «\(app.name)» нет подтверждённого кэша для очистки")
             return
         }
         execute(plan)
     }
 
     public func deleteSelectedFilesOfApp(_ app: InstalledAppItem, permanent: Bool = false) {
-        let plan = DeletionPlan.forAppSelectedFiles(app, mode: permanent ? .permanentDelete : .trash)
-        guard !plan.isEmpty else { return }
+        let plan = DeletionPlan.forAppSelectedFiles(app, mode: permanent ? .permanentDelete : .trash, dependencyIndex: appDependencyIndex)
+        guard !plan.isEmpty else {
+            if let reason = plan.blockedConflicts.first?.reason { showToast(reason) }
+            return
+        }
         inspectedApp = nil
         smartDeleteApp = nil
         execute(plan)
@@ -852,7 +856,7 @@ extension ScannerStore {
     }
 
     public func addAbsoluteAppWithTails(_ app: InstalledAppItem) {
-        let selection = DeletionPlan.absoluteQueueFiles(for: app)
+        let selection = DeletionPlan.absoluteQueueFiles(for: app, dependencyIndex: appDependencyIndex)
         for f in selection.included {
             let item = AbsoluteTargetItem(url: f.url, title: f.url.lastPathComponent, kindLabel: f.kind.rawValue, sizeBytes: f.sizeBytes)
             if !absoluteQueue.contains(where: { $0.id == item.id }) {

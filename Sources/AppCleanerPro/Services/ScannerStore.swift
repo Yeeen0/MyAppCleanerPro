@@ -58,6 +58,8 @@ public final class ScannerStore {
     public var scanHistory: [ScanHistoryRecord] = []
     public var timelineSnapshots: [StorageTimelineSnapshot] = StorageTimelineStore.loadArchive().snapshots
     public var regrowthArchive: RegrowthArchive = RegrowthStore.load()
+    /// Lightweight reverse-ownership index synchronized with `apps` (zero disk I/O on MainActor).
+    @ObservationIgnored public var appDependencyIndex: AppDependencyIndex = AppDependencyIndex(apps: [], appGroupsProvider: { _ in [] })
 
     public var selectedDestination: SidebarDestination = .dashboard
     public var isPaletteOpen: Bool = false

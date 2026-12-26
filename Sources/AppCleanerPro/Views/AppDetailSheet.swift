@@ -14,12 +14,29 @@ struct AppDetailSheet: View {
     @State private var folders = FolderChildrenModel()
     @State private var intelBytes: Int64 = 0
 
+    private var dependencyIndex: AppDependencyIndex {
+        store.appDependencyIndex
+    }
+
+    /// Actual executable Trash deletion plan driving ALL preview counts, bytes, and conflict banners (`#36`).
+    private var executableTrashPlan: DeletionPlan {
+        DeletionPlan.forAppSelectedFiles(app, mode: .trash, dependencyIndex: dependencyIndex)
+    }
+
+    private var executableResetPlan: DeletionPlan {
+        DeletionPlan.forAppReset(app, dependencyIndex: dependencyIndex)
+    }
+
+    private var executableCachePlan: DeletionPlan {
+        DeletionPlan.forAppCacheOnly(app, dependencyIndex: dependencyIndex)
+    }
+
     private var selectedFiles: [RelatedFileItem] {
         app.relatedFiles.filter { $0.isSelected && !VerdictEngine.isHardCriticalPath($0.url.path) }
     }
 
     private var selectedBytes: Int64 {
-        selectedFiles.reduce(0) { $0 + $1.sizeBytes }
+        executableTrashPlan.totalBytes
     }
 
     private var selectedProjectFiles: [RelatedFileItem] {
@@ -158,6 +175,35 @@ struct AppDetailSheet: View {
                 .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             }
 
+            if app.hasLegacyUnverifiedFiles {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.orange)
+                    Text("Часть файлов загружена из старого скана без доказательства связи — они сняты с выбора. Запустите новое сканирование для полной проверки.")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if !executableTrashPlan.blockedConflicts.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Исключено из плана (\(RUFormat.items(executableTrashPlan.blockedConflicts.count))):")
+                            .font(.caption.weight(.bold))
+                        ForEach(executableTrashPlan.blockedConflicts.prefix(3)) { conflict in
+                            Text("• \(conflict.url.lastPathComponent): \(conflict.reason)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if app.hasLiveSiblingCopy {
                 HStack(spacing: 8) {
                     Image(systemName: "doc.on.doc.fill").foregroundStyle(.orange)
@@ -268,20 +314,35 @@ struct AppDetailSheet: View {
                             let file = app.relatedFiles[idx]
                             let canExpand = file.kind != .appBundle && file.sizeBytes >= 1_000_000 && isDirectoryAtPath(file.url)
                             let isExpanded = folders.isExpanded(file.url)
+                            let otherOwners = dependencyIndex.otherOwnerNames(for: file, of: app)
+                            let isHardSIP = VerdictEngine.isHardCriticalPath(file.url.path)
+                            let isRowUserLocked = app.isUserLocked && !isHardSIP
+                            let isRowSystemProtected = isHardSIP || (file.isProtected && !app.isUserLocked)
+                            let isSharedOrLegacyBlocked = !otherOwners.isEmpty || file.provenance.isUnknownLegacy
                             let relationship: EvidenceRelationship = {
-                                if VerdictEngine.isHardCriticalPath(file.url.path) { return .system }
+                                if isHardSIP { return .system }
+                                if !otherOwners.isEmpty { return .shared(otherOwners: otherOwners) }
+                                if file.provenance.isUnknownLegacy { return .unknownLegacy(detail: file.provenance.detail) }
                                 if file.provenance.isHeuristic { return .heuristic(detail: file.provenance.detail) }
                                 return .proven(detail: file.provenance.detail)
                             }()
-                            let consequence = EvidenceConsequence.from(file: file)
+                            let consequence = EvidenceConsequence.from(
+                                file: file,
+                                sharedOwnerCount: otherOwners.count,
+                                isUserLocked: isRowUserLocked
+                            )
 
                             VStack(alignment: .leading, spacing: 4) {
                                 EvidenceRow(
                                     title: file.url.lastPathComponent,
                                     subtitlePath: file.url.deletingLastPathComponent().path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"),
                                     sizeBytes: file.sizeBytes,
-                                    isProtected: file.isProtected || VerdictEngine.isHardCriticalPath(file.url.path),
-                                    isUserLocked: app.isUserLocked && file.kind == .appBundle,
+                                    isProtected: isRowSystemProtected,
+                                    isUserLocked: isRowUserLocked,
+                                    isSelectionBlocked: isSharedOrLegacyBlocked,
+                                    selectionBlockedReason: !otherOwners.isEmpty
+                                        ? "Общий контейнер нужен: \(otherOwners.joined(separator: ", "))"
+                                        : (file.provenance.isUnknownLegacy ? file.provenance.detail : nil),
                                     isSelected: $app.relatedFiles[idx].isSelected,
                                     relationship: relationship,
                                     consequence: consequence,
@@ -317,13 +378,13 @@ struct AppDetailSheet: View {
                 .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            if !app.isHardProtected && !selectedFiles.isEmpty {
+            if !app.isHardProtected && !executableTrashPlan.isEmpty {
                 TrustPreviewStrip(
-                    provenCount: selectedFiles.filter { !$0.provenance.isHeuristic }.count,
-                    heuristicCount: selectedFiles.filter { $0.provenance.isHeuristic }.count,
-                    hasUserProjects: !selectedProjectFiles.isEmpty,
+                    provenCount: executableTrashPlan.items.filter { $0.provenance.isProven }.count,
+                    heuristicCount: executableTrashPlan.heuristicItems.count,
+                    hasUserProjects: executableTrashPlan.hasUserProjects,
                     reversible: true,
-                    totalBytes: selectedBytes
+                    totalBytes: executableTrashPlan.totalBytes
                 )
             }
 
@@ -333,44 +394,54 @@ struct AppDetailSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if !app.isHardProtected {
-                        Text("Выбрано: \(RUFormat.items(selectedFiles.count)) (\(RUFormat.bytes(selectedBytes)))")
+                        Text("В плане: \(RUFormat.items(executableTrashPlan.items.count)) (\(RUFormat.bytes(executableTrashPlan.totalBytes)))")
                             .font(.subheadline.weight(.semibold))
                     }
                 }
                 Spacer()
-                if !app.isHardProtected && app.cleanableCacheBytes > 0 {
-                    Button("Почистить кэш") {
+                if !app.isHardProtected && !executableCachePlan.isEmpty {
+                    Button("Почистить кэш (\(RUFormat.bytes(executableCachePlan.totalBytes)))") {
                         store.cleanAppCacheOnly(app)
                         dismiss()
                     }
                 }
                 if !app.isHardProtected && !app.isAlreadyInTrash && !selectedResetFiles.isEmpty {
                     Button("Сбросить") {
-                        let plan = DeletionPlan.forAppReset(app)
+                        let plan = executableResetPlan
                         if !plan.isEmpty {
                             resetTargetIsRunning = CleanupService.isAppRunning(at: app.url)
                             pendingResetPlan = plan
-                        } else if plan.hasBlockedConflicts {
-                            store.showToast(plan.blockedConflicts.first?.reason ?? "Сброс заблокирован: внутри выбранной папки есть защищённые файлы")
+                        } else if let reason = plan.blockedConflicts.first?.reason {
+                            store.showToast(reason)
+                        } else {
+                            store.showToast("Нет доступных для сброса файлов")
                         }
                     }
-                    .help("Оставить само приложение, но переместить отмеченные данные, настройки и кэш в Корзину (неотмеченные медиатеки не затрагиваются)")
+                    .help("Оставить само приложение, но переместить отмеченные данные, настройки и кэш в Корзину (общие контейнеры и неотмеченные медиатеки не затрагиваются)")
                 }
                 if !app.isHardProtected {
                     Button {
-                        let plan = DeletionPlan.forAppSelectedFiles(app, mode: .permanentDelete)
-                        if !plan.isEmpty { pendingPermanentPlan = plan }
+                        let plan = DeletionPlan.forAppSelectedFiles(app, mode: .permanentDelete, dependencyIndex: dependencyIndex)
+                        if !plan.isEmpty {
+                            pendingPermanentPlan = plan
+                        } else if let reason = plan.blockedConflicts.first?.reason {
+                            store.showToast(reason)
+                        }
                     } label: {
-                        Label("Навсегда", systemImage: "flame.fill")
+                        Label("Навсегда (без ⌘Z)", systemImage: "flame.fill")
                     }
                     .tint(.red)
-                    .disabled(selectedFiles.isEmpty)
+                    .disabled(executableTrashPlan.isEmpty)
+                    .help("Необратимое удаление минуя Корзину (отменить через ⌘Z будет невозможно)")
                 }
                 Button("Закрыть") { dismiss() }
                 if !app.isHardProtected {
                     Button(role: .destructive) {
-                        let plan = DeletionPlan.forAppSelectedFiles(app, mode: .trash)
-                        guard !plan.isEmpty else { return }
+                        let plan = executableTrashPlan
+                        guard !plan.isEmpty else {
+                            if let reason = plan.blockedConflicts.first?.reason { store.showToast(reason) }
+                            return
+                        }
                         store.inspectedApp = nil
                         store.smartDeleteApp = nil
                         store.execute(plan)
@@ -378,14 +449,14 @@ struct AppDetailSheet: View {
                     } label: {
                         Label(
                             app.isAlreadyInTrash
-                                ? "Удалить хвосты (\(RUFormat.bytes(selectedBytes)))"
-                                : "В Корзину (\(RUFormat.bytes(selectedBytes)))",
+                                ? "Удалить хвосты (\(RUFormat.bytes(executableTrashPlan.totalBytes)))"
+                                : "В Корзину (\(RUFormat.bytes(executableTrashPlan.totalBytes)))",
                             systemImage: "trash.fill"
                         )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
-                    .disabled(selectedFiles.isEmpty)
+                    .disabled(executableTrashPlan.isEmpty)
                 }
             }
         }

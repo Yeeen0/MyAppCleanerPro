@@ -72,7 +72,7 @@ struct StageP01SafetyHardeningTests {
         #expect(includedPaths.contains(appURL.standardizedFileURL.path))
         #expect(includedPaths.contains(safeCache.standardizedFileURL.path))
         #expect(plan.hasBlockedConflicts)
-        #expect(plan.blockedConflicts.first?.blockingDescendantPath == nestedProject.standardizedFileURL.path)
+        #expect(plan.blockedConflicts.first?.blockingDescendantPath == FileHierarchyResolver.resolve(nestedProject.path).canonicalPath)
     }
 
     @Test("AdminCommandPolicy validates snapshot timestamps strictly and builds safe direct system commands")

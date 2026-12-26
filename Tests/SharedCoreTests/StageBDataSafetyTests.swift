@@ -298,10 +298,12 @@ struct StageBDataSafetyTests {
         #expect(decoded.actionKind == .legacy)
         #expect(decoded.volumeDeltaBytes == nil)
 
-        // Legacy RelatedFileItem JSON without provenance/riskCategory decodes cleanly.
+        // Legacy RelatedFileItem JSON without provenance/riskCategory MUST decode conservatively as unknownLegacy & unselected (#10).
         let legacyFileJSON = #"{"url":"file:///tmp/cache","kind":"Кэши","sizeBytes":2048,"isSelected":true,"isProtected":false}"#
         let decodedFile = try JSONDecoder().decode(RelatedFileItem.self, from: Data(legacyFileJSON.utf8))
-        #expect(decodedFile.provenance.isProven)
+        #expect(decodedFile.provenance.isUnknownLegacy)
+        #expect(!decodedFile.provenance.isProven)
+        #expect(decodedFile.isSelected == false)
         #expect(decodedFile.riskCategory == .cacheOrLog)
     }
 }
