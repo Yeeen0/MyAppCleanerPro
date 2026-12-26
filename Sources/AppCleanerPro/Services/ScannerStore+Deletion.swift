@@ -70,6 +70,9 @@ extension ScannerStore {
         let jobs = plans.map { $0.toJob(helperPath: helper) }
         let totalItems = jobs.reduce(0) { $0 + $1.targets.count }
         let firstJob = jobs[0]
+        if firstJob.permanent {
+            SoundEngine.shared.trigger(.commit, operationID: firstJob.plan?.id.uuidString ?? UUID().uuidString, settings: settings)
+        }
 
         let flag = CancelFlag()
         deleteFlag = flag
@@ -230,7 +233,11 @@ extension ScannerStore {
         refreshQuarantineBatches()
         removeFromState(allRemoved)
         history = CleanupService.loadHistory()
-        if !allRemoved.isEmpty, settings.playSounds { SoundPlayer.playTrashSound(enabled: true) }
+        if !allRemoved.isEmpty {
+            let cue: SoundCueKind = runs.contains(where: { $0.1.permanent && $0.0.permanentlyDeletedCount > 0 }) ? .delete : .trash
+            let opID = newReceipts.last?.planID.uuidString ?? UUID().uuidString
+            SoundEngine.shared.trigger(cue, operationID: opID, settings: settings)
+        }
 
         if !allErrors.isEmpty && newReceipts.isEmpty {
             lastTrashNeedsFDA = anyNeedsFDA
@@ -545,7 +552,6 @@ extension ScannerStore {
             return
         }
         persistUndoJournal()
-        let playSound = settings.playSounds
         let helperPath = HelperLocator.path()
         Task.detached(priority: .userInitiated) { [weak self] in
             var restoredCount = 0
@@ -554,7 +560,8 @@ extension ScannerStore {
             var restoredURLs: [URL] = []
 
             if let batch = entry.batch {
-                let outcome = CleanupService.undoBatch(batch, playSound: playSound)
+                // SoundEngine triggers a single unified `.undo` cue in `finishUndo` for Trash + Quarantine.
+                let outcome = CleanupService.undoBatch(batch, playSound: false)
                 restoredCount += outcome.restoredCount
                 restoredBytes += outcome.restoredBytes
                 failed.append(contentsOf: outcome.failed)
@@ -629,6 +636,7 @@ extension ScannerStore {
             showToast("Не удалось восстановить файлы")
             return
         }
+        SoundEngine.shared.trigger(.undo, operationID: entry.id.uuidString, settings: settings)
         for url in outcome.restoredURLs {
             let std = url.standardizedFileURL.path
             DirectorySizeCache.shared.invalidate(path: std)

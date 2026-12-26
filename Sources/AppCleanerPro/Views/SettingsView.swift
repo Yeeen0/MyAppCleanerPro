@@ -273,10 +273,77 @@ struct SettingsView: View {
                     set: { val in store.updateSettings { $0.showProtectedApps = val } }
                 ))
 
-                Toggle("Звуковые эффекты при удалении и восстановлении (⌘Z)", isOn: Binding(
+                Toggle("Звуковые эффекты (Acoustic Identity v4)", isOn: Binding(
                     get: { store.settings.playSounds },
-                    set: { val in store.updateSettings { $0.playSounds = val } }
+                    set: { val in
+                        store.updateSettings { $0.playSounds = val }
+                        if !val { SoundEngine.shared.stopAll() }
+                    }
                 ))
+
+                if store.settings.playSounds {
+                    HStack(spacing: 10) {
+                        Text("Набор сигналов:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: Binding(
+                            get: { store.settings.soundDetail },
+                            set: { val in store.updateSettings { $0.soundDetail = val } }
+                        )) {
+                            ForEach(SoundDetailLevel.allCases) { level in
+                                Text(level.title).tag(level)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                        Button("Прослушать") {
+                            SoundEngine.shared.trigger(.scan, operationID: UUID().uuidString, settings: store.settings, forceAllowInPreview: true)
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                    .padding(.leading, 20)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Иконка приложения")
+                        .font(.subheadline.weight(.medium))
+                    HStack(spacing: 12) {
+                        ForEach(AppIconChoice.allCases) { choice in
+                            let selected = store.settings.appIconChoice == choice
+                            Button {
+                                store.updateSettings { $0.appIconChoice = choice }
+                                ArtworkLoader.shared.applyAppIcon(choice: choice)
+                            } label: {
+                                VStack(spacing: 6) {
+                                    AppArtworkView(
+                                        id: ArtworkLoader.shared.iconResourceName(for: choice),
+                                        fallbackSymbol: "app.fill",
+                                        size: 48,
+                                        enableHoverTilt: true
+                                    )
+                                    Text(choice.title)
+                                        .font(.caption2.weight(selected ? .semibold : .regular))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 0.8)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer()
+                    }
+                }
 
                 Toggle("Показывать скрытые файлы (.cache, .npm и др.) в Finder", isOn: Binding(
                     get: { store.finderShowsHiddenFiles },

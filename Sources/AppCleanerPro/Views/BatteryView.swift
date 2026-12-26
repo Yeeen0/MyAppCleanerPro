@@ -6,6 +6,7 @@ import SharedCore
 /// compact Health/Status card, and clean read-only Observation mode whenever SMC charging keys are absent.
 struct BatteryView: View {
     var battery: BatteryService
+    var store: ScannerStore
 
     @State private var showLimitSheet: Bool = false
     @State private var showDiagnostics: Bool = false
@@ -276,8 +277,16 @@ struct BatteryView: View {
                             .font(.system(size: 20, weight: .bold).monospacedDigit())
                             .foregroundStyle(palette.actionInk)
                     }
-                    Slider(value: limitBinding, in: sliderMin...100, step: 1)
-                        .disabled(!battery.config.enabled)
+                    Slider(value: limitBinding, in: sliderMin...100, step: 1) { editing in
+                        if !editing {
+                            SoundEngine.shared.trigger(
+                                .limit,
+                                operationID: "limit-slider:\(battery.config.limitPercent):\(Int(Date().timeIntervalSince1970))",
+                                settings: store.settings
+                            )
+                        }
+                    }
+                    .disabled(!battery.config.enabled)
 
                     HStack(spacing: 8) {
                         ForEach(presets, id: \.self) { preset in
@@ -287,6 +296,11 @@ struct BatteryView: View {
                                     $0.limitPercent = preset
                                     $0.topUpOnce = false
                                 }
+                                SoundEngine.shared.trigger(
+                                    .limit,
+                                    operationID: "limit-preset:\(preset):\(Int(Date().timeIntervalSince1970))",
+                                    settings: store.settings
+                                )
                             }
                             .buttonStyle(.bordered)
                             .tint(battery.config.limitPercent == preset && battery.config.enabled ? palette.actionFill : nil)

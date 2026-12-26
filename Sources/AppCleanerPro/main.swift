@@ -38,6 +38,7 @@ struct AppCleanerProApp: App {
             MainView(store: store, battery: battery, memory: memory, services: services)
                 .frame(minWidth: 1080, minHeight: 700)
                 .onAppear {
+                    ArtworkLoader.shared.applyAppIcon(choice: store.settings.appIconChoice)
                     store.onBatteryCommand = { change in battery.updateConfig(change.apply) }
                     appDelegate.onOpenURLs = { urls in
                         for url in urls {

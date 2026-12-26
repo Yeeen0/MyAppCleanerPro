@@ -87,14 +87,12 @@ struct AbsoluteDeleterView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "flame.circle.fill")
-                .font(.system(size: 40))
-                .foregroundStyle(.red.gradient)
+        HStack(alignment: .center, spacing: 14) {
+            AppArtworkView(id: "15-QuarantineVault", fallbackSymbol: "flame.circle.fill", size: 54)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Абсолютный удалильщик")
-                    .font(.system(size: 28, weight: .bold))
-                Text("Удаляет абсолютно любые программы, root-файлы, заблокированные папки, чеки .bom, автозапуск и скачанные приложения Apple (Final Cut Pro, GarageBand, Pages и др.). Заблокированы ТОЛЬКО критические файлы ядра macOS (SIP).")
+                Text("Принудительное удаление")
+                    .font(DesignMetrics.screenTitleFont)
+                Text("Удаляет программы, root-файлы, заблокированные папки, чеки .bom, автозапуск и скачанные приложения Apple (Final Cut Pro, GarageBand, Pages и др.). Критические файлы ядра macOS (SIP) всегда защищены.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

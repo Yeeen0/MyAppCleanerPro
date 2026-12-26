@@ -692,7 +692,11 @@ struct DiskExplorerView: View {
             store.showToast("«\(node.name)» защищена — её нельзя добавить в корзину сбора")
             return
         }
+        let wasInBasket = store.isInBasket(node.url)
         store.toggleBasket(node.toFolderChildItem())
+        if !wasInBasket {
+            SoundEngine.shared.trigger(.collect, operationID: node.url.path, settings: store.settings)
+        }
     }
 
     private func load(_ url: URL, pushHistory: Bool = true, forceRefresh: Bool = false, quietly: Bool = false) {

@@ -176,6 +176,7 @@ extension ScannerStore {
         scanProgress = 1.0
         scanPhase = "Сканирование завершено"
         refreshTotals()
+        SoundEngine.shared.trigger(.scan, operationID: "scan-\(scanGeneration)", settings: settings)
         showToast(String(format: "Скан завершён за %.1f сек и сохранён", snapshot.durationSeconds))
     }
 

@@ -315,6 +315,9 @@ struct AppRowCard: View {
     let maxTotalBytes: Int64
     var store: ScannerStore
     @State private var isHovering: Bool = false
+    @State private var lockPulseTrigger: Int = 0
+    @Environment(MotionPolicy.self) private var motionPolicy: MotionPolicy?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         CardSurface(padding: 14, highlightColor: isHovering ? app.category.color : nil) {
@@ -381,10 +384,19 @@ struct AppRowCard: View {
                     HStack(spacing: 6) {
                         if !app.isSystemApp {
                             Button {
+                                lockPulseTrigger += 1
                                 store.toggleUserProtection(for: app)
                             } label: {
                                 Image(systemName: app.isUserLocked ? "lock.fill" : "lock.open")
                                     .foregroundStyle(app.isUserLocked ? .blue : .secondary)
+                                    .phaseAnimator([false, true], trigger: lockPulseTrigger) { content, active in
+                                        let animate = motionPolicy?.allowsMicroMotion(reduceMotion: reduceMotion) ?? !reduceMotion
+                                        content
+                                            .scaleEffect(active && animate ? 1.18 : 1.0)
+                                            .rotationEffect(.degrees(active && animate ? (app.isUserLocked ? -6 : 6) : 0))
+                                    } animation: { active in
+                                        active ? .easeOut(duration: 0.085) : .spring(duration: 0.14, bounce: 0.18)
+                                    }
                             }
                             .help(app.isUserLocked ? "Снять вашу защиту" : "Защитить от удаления")
                             .controlSize(.small)

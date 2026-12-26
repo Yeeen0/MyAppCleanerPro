@@ -485,10 +485,8 @@ struct HiddenAndSteamView: View {
         let totalBytes = store.localGames.reduce(Int64(0)) { $0 + $1.sizeBytes }
         return CardSurface {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Image(systemName: "gamecontroller.fill")
-                        .font(.title2)
-                        .foregroundStyle(.green)
+                HStack(spacing: 12) {
+                    AppArtworkView(id: "17-SteamGames", fallbackSymbol: "gamecontroller.fill", size: 42)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Игры и игровые библиотеки на Mac")
                             .font(.headline)
@@ -604,10 +602,8 @@ struct HiddenAndSteamView: View {
     private var steamSection: some View {
         CardSurface {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Image(systemName: "gamecontroller.fill")
-                        .font(.title2)
-                        .foregroundStyle(.indigo)
+                HStack(spacing: 12) {
+                    AppArtworkView(id: "17-SteamGames", fallbackSymbol: "gamecontroller.fill", size: 42)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Steam: игры и аккаунты")
                             .font(.headline)

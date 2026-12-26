@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import SharedCore
 
 /// Canonical sRGB palette for AppCleaner Pro v4.0 ("Срез").
 /// Cool studio paper in Light Mode, deep graphite in Dark Mode, anodized cobalt for actions,
@@ -136,6 +137,21 @@ final class ArtworkLoader: @unchecked Sendable {
         guard let loaded = NSImage(contentsOf: candidate) else { return nil }
         cache.setObject(loaded, forKey: key)
         return loaded
+    }
+
+    func iconResourceName(for choice: AppIconChoice) -> String {
+        switch choice {
+        case .liquidGlass: return "AppIcon-LiquidGlass"
+        case .obsidianPro: return "AppIcon-ObsidianPro"
+        case .classicCobalt: return "AppIcon-Classic"
+        }
+    }
+
+    @MainActor
+    func applyAppIcon(choice: AppIconChoice) {
+        if let img = image(named: iconResourceName(for: choice)) {
+            NSApp.applicationIconImage = img
+        }
     }
 }
 

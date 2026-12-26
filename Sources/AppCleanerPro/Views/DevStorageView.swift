@@ -10,17 +10,25 @@ struct DevStorageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                ScreenHeader(
-                    title: "Dev и ИИ-модели",
-                    subtitle: "Каждая модель, сборка и кэш отдельной строкой. Проверка запускается только на этом экране и не замедляет общее сканирование."
-                ) {
-                    Button { service.load() } label: { Label("Обновить", systemImage: "arrow.clockwise") }
-                        .disabled(service.isLoading)
+                HStack(alignment: .center, spacing: 14) {
+                    AppArtworkView(id: "18-DevAIModels", fallbackSymbol: "hammer.fill", size: 52)
+                    ScreenHeader(
+                        title: "Dev и ИИ-модели",
+                        subtitle: "Каждая модель, сборка и кэш отдельной строкой. Проверка запускается только на этом экране и не замедляет общее сканирование."
+                    ) {
+                        Button { service.load() } label: { Label("Обновить", systemImage: "arrow.clockwise") }
+                            .disabled(service.isLoading)
+                    }
                 }
                 if service.isLoading && service.items.isEmpty {
                     CardSurface { LoadingRow(text: "Проверяю Xcode, Docker, пакетные менеджеры и модели...") }
                 } else if service.hasLoaded && service.items.isEmpty {
-                    CardSurface { EmptyNote(icon: "checkmark.circle", text: "Крупных данных разработчика и моделей не найдено.") }
+                    CardSurface {
+                        HStack(spacing: 16) {
+                            AppArtworkView(id: "18-DevAIModels", fallbackSymbol: "checkmark.circle", size: 64)
+                            EmptyNote(icon: "checkmark.circle", text: "Крупных данных разработчика и моделей не найдено.")
+                        }
+                    }
                 }
                 ForEach(DevStorageGroup.allCases) { group in
                     let items = service.items.filter { $0.group == group }

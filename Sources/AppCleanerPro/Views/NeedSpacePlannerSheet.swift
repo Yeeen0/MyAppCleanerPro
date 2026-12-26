@@ -75,9 +75,12 @@ struct NeedSpacePlannerSheet: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.green)
                         } else {
-                            Text("Не хватает ещё \(RUFormat.bytes(targetBytes - selectedBytes)) — отметьте вручную ниже при желании")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                AppArtworkView(id: "08-ReturnCost", fallbackSymbol: "slider.horizontal.3", size: 32, enableHoverTilt: false)
+                                Text("Ещё \(RUFormat.bytes(targetBytes - selectedBytes)) требуют вашего ручного выбора ниже")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     ProgressView(value: min(Double(selectedBytes), Double(targetBytes)), total: max(1, Double(targetBytes)))

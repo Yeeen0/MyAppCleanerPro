@@ -28,7 +28,6 @@ struct MainView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CanvasBackground())
         }
-        .environment(motionPolicy)
         .toolbar { MainToolbar(store: store) }
         .overlay(alignment: .bottom) { StatusOverlay(store: store) }
         .overlay { if isWindowDropTarget { dropHint } }
@@ -86,6 +85,7 @@ struct MainView: View {
         } message: {
             Text(store.lastTrashError ?? "")
         }
+        .environment(motionPolicy)
     }
 
     private func clearError() {
@@ -141,7 +141,7 @@ struct MainView: View {
         case .startupAudit:
             StartupAuditView(service: services.startup)
         case .battery:
-            BatteryView(battery: battery)
+            BatteryView(battery: battery, store: store)
         case .settings:
             SettingsView(store: store)
         }

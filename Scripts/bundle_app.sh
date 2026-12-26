@@ -36,13 +36,15 @@ ICONSET="$BUILD_DIR/AppIcon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
 
-swift - "$ICONSET" "$APPEX_RES" <<'SWIFT'
+swift - "$ICONSET" "$APPEX_RES" "$ROOT_DIR/Resources/Artwork/AppIcon-LiquidGlass@2x.png" <<'SWIFT'
 import AppKit
 import CoreGraphics
 import Foundation
 
 let iconsetPath = CommandLine.arguments[1]
 let appexResPath = CommandLine.arguments[2]
+let masterIconPath = CommandLine.arguments[3]
+let masterIconImage = NSImage(contentsOfFile: masterIconPath)
 let sizes: [(Int, String)] = [
     (16, "icon_16x16.png"),
     (32, "icon_16x16@2x.png"),
@@ -71,6 +73,9 @@ func makeBitmap(size: Int) -> NSBitmapImageRep {
     )!
 }
 
+/// Renders AppIcon:
+/// - For 16px and 32px: crisp optical hand-crafted 3-shape vector `01-Cut` mark (wide >=2px radial cut gap).
+/// - For 64px..1024px: curated Nano Banana 3 Liquid Glass master with high-quality resampling.
 func renderIcon(size: Int) -> Data? {
     let s = CGFloat(size)
     let rep = makeBitmap(size: size)
@@ -78,89 +83,46 @@ func renderIcon(size: Int) -> Data? {
     let ctx = NSGraphicsContext(bitmapImageRep: rep)!
     NSGraphicsContext.current = ctx
     let cg = ctx.cgContext
+    cg.interpolationQuality = .high
 
+    if size >= 64, let master = masterIconImage {
+        master.draw(in: NSRect(x: 0, y: 0, width: s, height: s), from: .zero, operation: .sourceOver, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    // Crisp vector 16px / 32px 01-Cut icon (cobalt squircle + ivory disc + lifted mint wedge)
     let inset = s * 0.08
     let rect = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
     let radius = s * 0.22
-    let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    let squircle = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-    cg.saveGState()
-    cg.setShadow(offset: CGSize(width: 0, height: -s * 0.025), blur: s * 0.06, color: NSColor.black.withAlphaComponent(0.28).cgColor)
-    cg.addPath(path)
-    cg.setFillColor(NSColor(calibratedRed: 0.12, green: 0.24, blue: 0.65, alpha: 1.0).cgColor)
+    cg.addPath(squircle)
+    cg.setFillColor(NSColor(srgbRed: 0.13, green: 0.37, blue: 0.82, alpha: 1.0).cgColor)
     cg.fillPath()
-    cg.restoreGState()
 
-    cg.saveGState()
-    cg.addPath(path)
-    cg.clip()
-    let cs = CGColorSpaceCreateDeviceRGB()
-    let colors = [
-        NSColor(calibratedRed: 0.10, green: 0.42, blue: 0.98, alpha: 1.0).cgColor,
-        NSColor(calibratedRed: 0.36, green: 0.19, blue: 0.88, alpha: 1.0).cgColor,
-        NSColor(calibratedRed: 0.06, green: 0.72, blue: 0.86, alpha: 1.0).cgColor
-    ] as CFArray
-    let locs: [CGFloat] = [0.0, 0.52, 1.0]
-    let grad = CGGradient(colorsSpace: cs, colors: colors, locations: locs)!
-    cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: s), end: CGPoint(x: s, y: 0), options: [])
+    let center = CGPoint(x: s * 0.48, y: s * 0.48)
+    let discR = s * 0.28
+    let startGap = CGFloat.pi * 0.08
+    let endGap = CGFloat.pi * 0.40
 
-    let sheen = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            NSColor.white.withAlphaComponent(0.30).cgColor,
-            NSColor.white.withAlphaComponent(0.0).cgColor
-        ] as CFArray,
-        locations: [0.0, 1.0]
-    )!
-    cg.drawRadialGradient(
-        sheen,
-        startCenter: CGPoint(x: s * 0.3, y: s * 0.82),
-        startRadius: 0,
-        endCenter: CGPoint(x: s * 0.3, y: s * 0.82),
-        endRadius: s * 0.65,
-        options: []
-    )
-    cg.restoreGState()
+    cg.beginPath()
+    cg.move(to: center)
+    cg.addArc(center: center, radius: discR, startAngle: endGap, endAngle: startGap + CGFloat.pi * 2.0, clockwise: false)
+    cg.closePath()
+    cg.setFillColor(NSColor(srgbRed: 0.93, green: 0.94, blue: 0.96, alpha: 1.0).cgColor)
+    cg.fillPath()
 
-    cg.addPath(path)
-    cg.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
-    cg.setLineWidth(max(1.0, s * 0.012))
-    cg.strokePath()
-
-    if let sym = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: s * 0.46, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
-        if let styled = sym.withSymbolConfiguration(cfg) {
-            let drawSize = styled.size
-            let scale = min((s * 0.56) / max(1, drawSize.width), (s * 0.56) / max(1, drawSize.height))
-            let w = drawSize.width * scale
-            let h = drawSize.height * scale
-            styled.draw(in: NSRect(x: (s - w) / 2, y: (s - h) / 2, width: w, height: h))
-        }
-    }
-
-    if size >= 64 {
-        let br = s * 0.145
-        let cx = s * 0.72
-        let cy = s * 0.28
-        let circle = CGRect(x: cx - br, y: cy - br, width: br * 2, height: br * 2)
-        cg.setFillColor(NSColor(calibratedRed: 0.08, green: 0.78, blue: 0.44, alpha: 1.0).cgColor)
-        cg.fillEllipse(in: circle)
-        cg.setStrokeColor(NSColor.white.cgColor)
-        cg.setLineWidth(max(1.5, s * 0.02))
-        cg.strokeEllipse(in: circle)
-        if let bolt = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil) {
-            let bcfg = NSImage.SymbolConfiguration(pointSize: br * 1.1, weight: .bold)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
-            if let sb = bolt.withSymbolConfiguration(bcfg) {
-                let bs = sb.size
-                let bscale = min((br * 1.15) / max(1, bs.width), (br * 1.15) / max(1, bs.height))
-                let bw = bs.width * bscale
-                let bh = bs.height * bscale
-                sb.draw(in: NSRect(x: cx - bw / 2, y: cy - bh / 2, width: bw, height: bh))
-            }
-        }
-    }
+    // Lifted mint wedge at two o'clock (guaranteed optical gap >= 2 px)
+    let midAngle = (startGap + endGap) / 2.0
+    let shift = max(2.0, s * 0.11)
+    let wCenter = CGPoint(x: center.x + cos(midAngle) * shift, y: center.y + sin(midAngle) * shift)
+    cg.beginPath()
+    cg.move(to: wCenter)
+    cg.addArc(center: wCenter, radius: discR * 0.88, startAngle: startGap + 0.04, endAngle: endGap - 0.04, clockwise: false)
+    cg.closePath()
+    cg.setFillColor(NSColor(srgbRed: 0.35, green: 0.83, blue: 0.72, alpha: 1.0).cgColor)
+    cg.fillPath()
 
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])
@@ -223,6 +185,16 @@ SWIFT
 
 iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"
 rm -rf "$ICONSET"
+
+echo "▶ Копирование графики и звуков v4.0 в Resources..."
+if [[ -d "$ROOT_DIR/Resources/Artwork" ]]; then
+    mkdir -p "$RES_DIR/Artwork"
+    cp "$ROOT_DIR/Resources/Artwork/"*.png "$RES_DIR/Artwork/"
+fi
+if [[ -d "$ROOT_DIR/Resources/Sounds" ]]; then
+    mkdir -p "$RES_DIR/Sounds"
+    cp "$ROOT_DIR/Resources/Sounds/"*.caf "$RES_DIR/Sounds/"
+fi
 
 echo "▶ Копирование бинарников..."
 cp "$ROOT_DIR/.build/release/AppCleanerPro" "$MACOS_DIR/AppCleanerPro"

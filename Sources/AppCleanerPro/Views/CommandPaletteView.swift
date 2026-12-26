@@ -9,7 +9,10 @@ struct CommandPaletteView: View {
 
     @State private var query: String = ""
     @State private var selection: Int = 0
+    @State private var appeared: Bool = false
     @FocusState private var isFocused: Bool
+    @Environment(MotionPolicy.self) private var motionPolicy: MotionPolicy?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Entry: Identifiable {
         let id: String
@@ -22,7 +25,8 @@ struct CommandPaletteView: View {
 
     var body: some View {
         let results = matches
-        VStack(spacing: 0) {
+        let allowsMotion = motionPolicy?.allowsMicroMotion(reduceMotion: reduceMotion) ?? !reduceMotion
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Раздел, приложение или действие", text: $query)
@@ -57,7 +61,16 @@ struct CommandPaletteView: View {
             }
         }
         .frame(width: 560)
-        .onAppear { isFocused = true }
+        .opacity(appeared || !allowsMotion ? 1 : 0)
+        .scaleEffect(appeared || !allowsMotion ? 1 : 0.98)
+        .onAppear {
+            isFocused = true
+            if allowsMotion {
+                withAnimation(.easeOut(duration: 0.125)) { appeared = true }
+            } else {
+                appeared = true
+            }
+        }
         .onChange(of: query) { _, _ in selection = 0 }
         .onKeyPress(.downArrow) { move(1, count: results.count) }
         .onKeyPress(.upArrow) { move(-1, count: results.count) }
