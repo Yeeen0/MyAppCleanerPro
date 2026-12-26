@@ -239,14 +239,26 @@ public enum DirectoryMeasurer {
                     fts_set(tree, entry, FTS_SKIP)
                     continue
                 }
-                // Only reuse cached subtotals when NOT collecting hard links AND when cached precision satisfies `precision`.
-                if !collectHardLinks, entry.pointee.fts_level > 0, let cache,
-                   let known = cache.measure(for: String(cString: entry.pointee.fts_path), precision: precision) {
-                    stack.append(known)
-                    fts_set(tree, entry, FTS_SKIP)
-                } else {
-                    stack.append(emptyDirMeasure)
+                // Avoid wedging `fts_build -> open$NOCANCEL` on nested CloudStorage / FileProvider / iCloud mounts (`#42`).
+                if entry.pointee.fts_level > 0 {
+                    let currentPath = String(cString: entry.pointee.fts_path)
+                    if currentPath.hasSuffix("/Library/CloudStorage")
+                        || currentPath.hasSuffix("/Library/Mobile Documents")
+                        || currentPath == "/Volumes"
+                        || currentPath == "/System/Volumes" {
+                        stack.append(emptyDirMeasure)
+                        fts_set(tree, entry, FTS_SKIP)
+                        continue
+                    }
+                    // Only reuse cached subtotals when NOT collecting hard links AND when cached precision satisfies `precision`.
+                    if !collectHardLinks, let cache,
+                       let known = cache.measure(for: currentPath, precision: precision) {
+                        stack.append(known)
+                        fts_set(tree, entry, FTS_SKIP)
+                        continue
+                    }
                 }
+                stack.append(emptyDirMeasure)
             case FTS_DP, FTS_DNR:
                 // An unreadable folder ends with FTS_DNR instead of FTS_DP and must close its level too.
                 guard let done = stack.popLast() else { continue }

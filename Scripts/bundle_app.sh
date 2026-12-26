@@ -311,12 +311,24 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
             </array>
         </dict>
     </array>
+    <key>ACPGitCommit</key>
+    <string>@GIT_COMMIT@</string>
+    <key>ACPBuildTimestamp</key>
+    <string>@BUILD_TIME@</string>
 </dict>
 </plist>
 PLIST
 
+GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
 for plist in "$CONTENTS/Info.plist" "$APPEX_CONTENTS/Info.plist"; do
-    sed -i '' -e "s/@VERSION@/${VERSION}/" -e "s/@BUILD@/${BUILD_NUMBER}/" "$plist"
+    sed -i '' \
+        -e "s/@VERSION@/${VERSION}/" \
+        -e "s/@BUILD@/${BUILD_NUMBER}/" \
+        -e "s/@GIT_COMMIT@/${GIT_COMMIT}/" \
+        -e "s/@BUILD_TIME@/${BUILD_TIME}/" \
+        "$plist"
     plutil -lint -s "$plist"
 done
 
@@ -324,6 +336,25 @@ SIGN_ID="${CODESIGN_IDENTITY:--}"
 echo "▶ Подпись (${SIGN_ID}, --options runtime, строго изнутри наружу, БЕЗ --deep на внешнем бандле)..."
 codesign --force --options runtime --sign "$SIGN_ID" "$HELPERS_DIR/macguard-smc"
 codesign --force --options runtime --sign "$SIGN_ID" --entitlements "$ROOT_DIR/Sources/FinderSyncExt/FinderSync.entitlements" "$APPEX_BUNDLE"
+
+# Записываем проверяемый манифест сборки после подписи вложенных бинарников и до подписи внешнего бандла (`#41`).
+HELPER_BIN_SHA="$(shasum -a 256 "$HELPERS_DIR/macguard-smc" | awk '{print $1}')"
+APPEX_BIN_SHA="$(shasum -a 256 "$APPEX_MACOS/AppCleanerFinderSync" | awk '{print $1}')"
+PLIST_SHA="$(shasum -a 256 "$CONTENTS/Info.plist" | awk '{print $1}')"
+cat > "$RES_DIR/BuildManifest.json" <<JSON
+{
+  "version": "${VERSION}",
+  "buildNumber": "${BUILD_NUMBER}",
+  "gitCommit": "${GIT_COMMIT}",
+  "builtAtUTC": "${BUILD_TIME}",
+  "sealedArtifacts": {
+    "macguard-smc": "${HELPER_BIN_SHA}",
+    "AppCleanerFinderSync": "${APPEX_BIN_SHA}",
+    "Info.plist": "${PLIST_SHA}"
+  }
+}
+JSON
+
 codesign --force --options runtime --sign "$SIGN_ID" "$APP_BUNDLE"
 
 echo "✅ Готово: $APP_BUNDLE"
@@ -345,18 +376,29 @@ fi
 if [[ "${1:-}" == "--install" ]]; then
     TARGET="/Applications/AppCleaner Pro.app"
     STAGED="/Applications/.AppCleaner Pro.new.app"
+    BACKUP="/Applications/.AppCleaner Pro.prev.app"
     APPEX_ID="com.appcleanerpro.app.FinderSync"
     LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-    echo "▶ Установка в ${TARGET}..."
-    # Сначала копия рядом и проверка подписи: если копирование сорвётся, старая версия останется на месте.
-    rm -rf "$STAGED"
+    echo "▶ Установка в ${TARGET} (атомарная замена с откатом)..."
+    rm -rf "$STAGED" "$BACKUP"
     ditto "$APP_BUNDLE" "$STAGED"
     codesign --verify --deep --strict "$STAGED"
     pkill -x AppCleanerPro 2>/dev/null || true
     sleep 1
-    rm -rf "$TARGET"
-    mv "$STAGED" "$TARGET"
+    if [[ -d "$TARGET" ]]; then
+        mv "$TARGET" "$BACKUP"
+    fi
+    if mv "$STAGED" "$TARGET" && codesign --verify --deep --strict "$TARGET"; then
+        rm -rf "$BACKUP"
+    else
+        echo "❌ Ошибка замены ${TARGET} — откатываю предыдущую версию..." >&2
+        rm -rf "$TARGET" "$STAGED"
+        if [[ -d "$BACKUP" ]]; then
+            mv "$BACKUP" "$TARGET"
+        fi
+        exit 1
+    fi
     if ! "$LSREGISTER" -u "$APP_BUNDLE" >/dev/null 2>&1; then
         echo "ℹ️  Предупреждение: lsregister -u для временного бандла вернул ненулевой код (некритично)." >&2
     fi

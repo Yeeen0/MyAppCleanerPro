@@ -1,8 +1,9 @@
 import Foundation
+import Darwin
 import SharedCore
 
 /// `--smoke-scan`: the full scan without a window. Strictly read-only.
-/// `--smoke-scan --json` prints a machine-readable summary for scripts.
+/// `--smoke-scan --json` prints a machine-readable summary to stdout and anonymized stage progress to stderr (`#42`).
 enum SmokeScan {
     struct Stage: Encodable {
         let name: String
@@ -17,6 +18,8 @@ enum SmokeScan {
         }
 
         let version: String
+        let completedAllStages: Bool
+        let cancelled: Bool
         let elapsedSeconds: Double
         let cacheEntries: Int
         let cacheHits: Int
@@ -32,6 +35,14 @@ enum SmokeScan {
         let unsafeSystemApps: [String]
     }
 
+    private static func logStage(_ message: String) {
+        let line = "[smoke] \(message)\n"
+        line.withCString { ptr in
+            _ = fputs(ptr, stderr)
+            _ = fflush(stderr)
+        }
+    }
+
     static func run(json: Bool) -> Int32 {
         let started = Date()
         let cache = DirectorySizeCache.shared
@@ -40,19 +51,52 @@ enum SmokeScan {
 
         var stages: [Stage] = []
         func measured<T>(_ name: String, _ work: () -> T) -> T {
+            logStage("stage=\(name) status=start elapsed=\(String(format: "%.2f", Date().timeIntervalSince(started)))s")
             let begin = Date()
             let result = work()
-            stages.append(Stage(name: name, seconds: Date().timeIntervalSince(begin), cacheEntries: cache.count))
+            let dt = Date().timeIntervalSince(begin)
+            stages.append(Stage(name: name, seconds: dt, cacheEntries: cache.count))
+            logStage("stage=\(name) status=done seconds=\(String(format: "%.2f", dt)) cacheEntries=\(cache.count)")
             return result
         }
 
-        let apps = measured("AppScanner") { AppScanner().scanAllApps() }
-        let clutter = measured("DeepDiskScanner") { DeepDiskScanner().scanAll(installedApps: apps) }
+        final class ProgressLogGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lastLoggedCount = 0
+            func shouldLog(count: Int) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if count >= lastLoggedCount + 20 {
+                    lastLoggedCount = count
+                    return true
+                }
+                return false
+            }
+        }
+
+        let appGate = ProgressLogGate()
+        let apps = measured("AppScanner") {
+            AppScanner().scanAllApps(onProgress: { p in
+                if appGate.shouldLog(count: p.scannedCount) {
+                    logStage("stage=AppScanner status=progress count=\(p.scannedCount) pct=\(Int((p.fraction * 100).rounded()))")
+                }
+            })
+        }
+        let clutterGate = ProgressLogGate()
+        let clutter = measured("DeepDiskScanner") {
+            DeepDiskScanner().scanAll(installedApps: apps, onProgress: { p in
+                if clutterGate.shouldLog(count: p.scannedCount) {
+                    logStage("stage=DeepDiskScanner status=progress count=\(p.scannedCount) pct=\(Int((p.fraction * 100).rounded()))")
+                }
+            })
+        }
         let steam = measured("Steam") { HiddenDataScanner.scanSteam() }
         let localGames = measured("LocalGames") { HiddenDataScanner.scanLocalGames(installedApps: apps) }
         let audits = measured("AppInternalData") { HiddenDataScanner.scanAllAppsInternalData(installedApps: apps) }
         let heavy = measured("HiddenHeavyItems") { HiddenDataScanner.scanHiddenHeavyItems() }
         let elapsed = Date().timeIntervalSince(started)
+        let completedAllStages = (stages.count == 6)
+        logStage("completedAllStages=\(completedAllStages) cancelled=false totalSeconds=\(String(format: "%.2f", elapsed)) apps=\(apps.count)")
         let summary = ScanSummary(apps: apps, clutter: clutter, audits: audits, localGames: localGames)
         let unsafe = apps.filter {
             MetadataHelper.isSIPProtected(url: $0.url) && ($0.category == .mustDelete || $0.category == .recommended)
@@ -61,6 +105,8 @@ enum SmokeScan {
         if json {
             printJSON(Report(
                 version: AppVersion.current,
+                completedAllStages: completedAllStages,
+                cancelled: false,
                 elapsedSeconds: elapsed,
                 cacheEntries: cache.count,
                 cacheHits: cache.hitCount,
@@ -77,7 +123,7 @@ enum SmokeScan {
                 internalAuditGroups: audits.count,
                 unsafeSystemApps: unsafe.map(\.url.path)
             ))
-            return unsafe.isEmpty ? 0 : 1
+            return (completedAllStages && unsafe.isEmpty) ? 0 : 1
         }
 
         print("=== AppCleaner Pro \(AppVersion.current) Smoke Scan (read-only) ===")
