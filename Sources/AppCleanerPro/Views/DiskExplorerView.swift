@@ -91,6 +91,9 @@ struct DiskExplorerView: View {
         if let dayKey = selectedBaselineDayKey {
             return store.timelineComparisons(baselineDayKey: dayKey, forNodes: nodes)
         }
+        if let mismatch = store.growthScopeMismatchNote {
+            return ([:], mismatch)
+        }
         var map: [String: DiskSliceComparison] = [:]
         for g in store.growth {
             let std = URL(fileURLWithPath: g.path).standardizedFileURL.path
@@ -808,7 +811,7 @@ struct DiskExplorerView: View {
                             .buttonStyle(.bordered)
                             .tint(selectedBaselineDayKey == nil ? .blue : .secondary)
                             .controlSize(.mini)
-                        ForEach(store.timelineSnapshots.dropLast().suffix(7)) { snap in
+                        ForEach(Array(store.timelineSnapshots.dropLast().reversed())) { snap in
                             Button(snap.dayKey) { selectedBaselineDayKey = snap.dayKey }
                                 .buttonStyle(.bordered)
                                 .tint(selectedBaselineDayKey == snap.dayKey ? .blue : .secondary)

@@ -109,7 +109,7 @@ struct StageP2PowerAndRegrowthTests {
 
         // 1 episode -> must remain hidden (.insufficient)
         RegrowthTracker.recordCleanup(pathsAndBytes: [(volatileCache, 10_000_000_000)], at: baseDate, into: &archive, keyData: keyData)
-        RegrowthTracker.observeScan(currentSizesByPath: [volatileCache: 9_000_000_000], at: baseDate.addingTimeInterval(5 * 86_400), into: &archive, keyData: keyData)
+        RegrowthTracker.observeScan(currentSizesByPath: [volatileCache: 9_000_000_000], at: baseDate.addingTimeInterval(6 * 86_400), into: &archive, keyData: keyData)
         #expect(RegrowthTracker.band(forPath: volatileCache, in: archive, keyData: keyData) == .insufficient)
 
         // 2..4 episodes -> observedRange

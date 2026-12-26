@@ -106,8 +106,11 @@ extension ScannerStore {
     private struct ScanResult: Sendable {
         let snapshot: SavedScanSnapshot
         let sizeIndex: ScanSizeIndex
+        let observedCacheSizes: [String: Int64]
+        let scopeFDA: Bool
         let historyRecord: ScanHistoryRecord
         let growth: [ScanGrowthItem]
+        let growthScopeMismatchNote: String?
     }
 
     public func startFullScan() {
@@ -115,6 +118,7 @@ extension ScannerStore {
         let flag = CancelFlag()
         let currentSettings = settings
         let startMutationVersion = diskMutationVersion
+        let startConsentEpoch = PrivacyHistoryCoordinator.shared.currentState().epoch
         scanFlag = flag
         isScanning = true
         isStoppingScan = false
@@ -128,7 +132,11 @@ extension ScannerStore {
             let result = Self.performScan(settings: currentSettings, flag: flag) { phase, count, fraction in
                 Task { @MainActor in store.value?.showProgress(phase: phase, count: count, fraction: fraction) }
             }
-            await store.value?.finishScan(result, startMutationVersion: startMutationVersion)
+            await store.value?.finishScan(
+                result,
+                startMutationVersion: startMutationVersion,
+                startConsentEpoch: startConsentEpoch
+            )
         }
     }
 
@@ -149,7 +157,7 @@ extension ScannerStore {
         scanProgress = max(scanProgress, fraction)
     }
 
-    private func finishScan(_ result: ScanResult?, startMutationVersion: Int) {
+    private func finishScan(_ result: ScanResult?, startMutationVersion: Int, startConsentEpoch: Int) {
         scanFlag = nil
         isScanning = false
         isStoppingScan = false
@@ -171,28 +179,28 @@ extension ScannerStore {
         let snapshot = result.snapshot
         SnapshotWriter.shared.save(snapshot)
         let sizeIndex = result.sizeIndex
+        let observedCaches = result.observedCacheSizes
+        let scopeFDA = result.scopeFDA
         let historyRecord = result.historyRecord
-        let replayEnabledNow = settings.storageTimelineEnabled
-        let fdaNow = CleanupService.hasFullDiskAccess()
         Task.detached(priority: .utility) { [weak self] in
             ScanGrowth.save(sizeIndex)
             ScanCacheStore.appendScanHistory(historyRecord)
             let updatedHistory = ScanCacheStore.loadScanHistory()
-            var updatedTimeline: [StorageTimelineSnapshot]?
-            var updatedRegrowth: RegrowthArchive?
-            if replayEnabledNow, let keyData = StorageTimelineStore.loadOrCreateKey() {
-                let freeBytes = DiskOverview.readCurrentVolume().freeBytes
-                let daySnap = StorageTimeline.buildSnapshot(from: sizeIndex, scopeFDA: fdaNow, freeBytes: freeBytes, keyData: keyData)
-                let archive = StorageTimeline.appending(daySnap, to: StorageTimelineStore.loadArchive())
-                StorageTimelineStore.saveArchive(archive)
-                updatedTimeline = archive.snapshots
-
-                var regrowth = RegrowthStore.load()
-                RegrowthTracker.observeScan(currentSizesByPath: sizeIndex.sizes, at: snapshot.savedAt, into: &regrowth, keyData: keyData)
-                RegrowthStore.save(regrowth)
-                updatedRegrowth = regrowth
-            }
-            await self?.applyPostScanHistory(history: updatedHistory, timeline: updatedTimeline, regrowth: updatedRegrowth)
+            let freeBytes = DiskOverview.readCurrentVolume().freeBytes
+            // Single serialized owner with monotonic consentEpoch: if user revoked/cleared Replay mid-scan,
+            // `commitScan` returns nil and NEVER creates key or archives on disk (`#19`).
+            let committed = PrivacyHistoryCoordinator.shared.commitScan(
+                epoch: startConsentEpoch,
+                sizeIndex: sizeIndex,
+                scopeFDA: scopeFDA,
+                freeBytes: freeBytes,
+                observedCacheSizes: observedCaches
+            )
+            await self?.applyPostScanHistory(
+                history: updatedHistory,
+                committed: committed,
+                expectedEpoch: startConsentEpoch
+            )
         }
 
         apps = snapshot.apps
@@ -205,6 +213,7 @@ extension ScannerStore {
         lastScanDuration = snapshot.durationSeconds
         lastScanDate = snapshot.savedAt
         growth = result.growth
+        growthScopeMismatchNote = result.growthScopeMismatchNote
         loadedFromCache = false
         hasCompletedScan = true
         scanProgress = 1.0
@@ -216,15 +225,17 @@ extension ScannerStore {
 
     private func applyPostScanHistory(
         history: [ScanHistoryRecord],
-        timeline: [StorageTimelineSnapshot]?,
-        regrowth: RegrowthArchive?
+        committed: (timeline: StorageTimelineArchive, regrowth: RegrowthArchive, keyData: Data)?,
+        expectedEpoch: Int
     ) {
         scanHistory = history
-        if let timeline, settings.storageTimelineEnabled {
-            timelineSnapshots = timeline
-        }
-        if let regrowth, settings.storageTimelineEnabled {
-            regrowthArchive = regrowth
+        if let committed {
+            applyTimelineCommit(
+                snapshots: committed.timeline.snapshots,
+                regrowth: committed.regrowth,
+                keyData: committed.keyData,
+                expectedEpoch: expectedEpoch
+            )
         }
     }
 
@@ -274,8 +285,21 @@ extension ScannerStore {
             trashBytes: trash
         )
 
-        let sizes = ScanSizeIndex(snapshot: snapshot)
-        let growth = ScanGrowth.load().map { ScanGrowth.compare(previous: $0, current: sizes) } ?? []
+        let fdaNow = CleanupService.hasFullDiskAccess()
+        let volUUID = VolumeSampler.readFreshVolumeInfo(atMountPath: "/").volumeUUID
+        let sizes = ScanSizeIndex(snapshot: snapshot, scopeFDA: fdaNow, volumeAlias: volUUID)
+        let growthCheck = ScanGrowth.load().map { ScanGrowth.compareWithScope(previous: $0, current: sizes) }
+
+        // Collect ONLY proven cache/log paths observed in this scan (including small/0-byte caches, `#27`).
+        var observedCaches: [String: Int64] = [:]
+        for app in foundApps {
+            for file in app.relatedFiles where file.provenance.isProven && file.riskCategory == .cacheOrLog {
+                observedCaches[file.url.standardizedFileURL.path] = max(0, file.sizeBytes)
+            }
+        }
+        for item in foundClutter where item.section == .cachesAndDev {
+            observedCaches[item.url.standardizedFileURL.path] = max(0, item.sizeBytes)
+        }
 
         let totals = ScanSummary(apps: foundApps, clutter: foundClutter, audits: [], localGames: games)
         let historyRecord = ScanHistoryRecord(
@@ -286,7 +310,15 @@ extension ScannerStore {
             reclaimableBytes: (totals.reclaimable[.mustDelete] ?? 0) + (totals.reclaimable[.recommended] ?? 0),
             freeDiskBytes: DiskOverview.readCurrentVolume().freeBytes
         )
-        return ScanResult(snapshot: snapshot, sizeIndex: sizes, historyRecord: historyRecord, growth: growth)
+        return ScanResult(
+            snapshot: snapshot,
+            sizeIndex: sizes,
+            observedCacheSizes: observedCaches,
+            scopeFDA: fdaNow,
+            historyRecord: historyRecord,
+            growth: growthCheck?.items ?? [],
+            growthScopeMismatchNote: growthCheck?.scopeMismatchNote
+        )
     }
 
     // MARK: - Partial refreshes

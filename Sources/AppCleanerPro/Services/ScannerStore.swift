@@ -39,6 +39,7 @@ public final class ScannerStore {
     public var diskExplorerTargetURL: URL?
     public var trashBytes: Int64 = 0
     public var growth: [ScanGrowthItem] = []
+    public var growthScopeMismatchNote: String? = nil
     public var finderShowsHiddenFiles: Bool = FinderHiddenFilesHelper.isShowingHiddenFiles()
 
     public var isScanning: Bool = false
@@ -61,8 +62,11 @@ public final class ScannerStore {
     public var lastScanDuration: Double?
     public var loadedFromCache: Bool = false
     public var scanHistory: [ScanHistoryRecord] = []
-    public var timelineSnapshots: [StorageTimelineSnapshot] = StorageTimelineStore.loadArchive().snapshots
-    public var regrowthArchive: RegrowthArchive = RegrowthStore.load()
+    public var timelineSnapshots: [StorageTimelineSnapshot] = []
+    public var regrowthArchive: RegrowthArchive = RegrowthArchive()
+    /// Cached in-memory local HMAC key & volume alias — strictly read-only, NEVER reads or creates disk files inside SwiftUI `body` (`#19`, `#40`).
+    @ObservationIgnored var cachedTimelineKeyData: Data? = nil
+    @ObservationIgnored var cachedVolumeAlias: String? = nil
     /// Lightweight reverse-ownership index synchronized with `apps` (zero disk I/O on MainActor).
     @ObservationIgnored public var appDependencyIndex: AppDependencyIndex = AppDependencyIndex(apps: [], appGroupsProvider: { _ in [] })
 
@@ -106,6 +110,14 @@ public final class ScannerStore {
     }
 
     public init() {
+        _ = PrivacyHistoryCoordinator.shared.setConsentEnabled(settings.storageTimelineEnabled)
+        if settings.storageTimelineEnabled {
+            timelineSnapshots = StorageTimelineStore.loadArchive().snapshots
+            regrowthArchive = RegrowthStore.load()
+            let key = PrivacyHistoryCoordinator.shared.loadKeyIfAllowed()
+            cachedTimelineKeyData = key
+            cachedVolumeAlias = key.map { StorageTimeline.opaqueVolumeAlias(forMountPath: "/", keyData: $0) }
+        }
         configureSmartDeleteWatcher()
         configureWorkspaceWatcher()
         loadSavedScan()
@@ -170,13 +182,15 @@ public final class ScannerStore {
         pendingURLCommand = nil
     }
 
-    /// Computes Storage Replay slice comparisons against a historical day key using the local-only HMAC key.
+    /// Computes Storage Replay slice comparisons against a historical day key using the in-memory cached HMAC key.
+    /// Zero disk I/O and never creates `timeline.key` on display (`#19`, `#40`).
     public func timelineComparisons(
         baselineDayKey: String,
         forNodes nodes: [DiskTreeNode]
     ) -> (comparisons: [String: DiskSliceComparison], scopeMismatchNote: String?) {
-        guard let baseline = timelineSnapshots.first(where: { $0.dayKey == baselineDayKey }),
-              let keyData = StorageTimelineStore.loadOrCreateKey() else {
+        guard settings.storageTimelineEnabled,
+              let baseline = timelineSnapshots.first(where: { $0.dayKey == baselineDayKey }),
+              let keyData = cachedTimelineKeyData else {
             return ([:], nil)
         }
         var currentMap: [String: Int64] = [:]
@@ -187,19 +201,37 @@ public final class ScannerStore {
             baseline: baseline,
             currentSizesByPath: currentMap,
             currentFDA: hasFullDiskAccess,
-            keyData: keyData
+            keyData: keyData,
+            currentVolumeAlias: cachedVolumeAlias
         )
     }
 
-    /// Returns the honest cache regrowth observation band for a path when Storage Replay is enabled.
-    func applyRegrowthArchive(_ archive: RegrowthArchive) {
+    func applyTimelineCommit(
+        snapshots: [StorageTimelineSnapshot],
+        regrowth: RegrowthArchive,
+        keyData: Data,
+        expectedEpoch: Int
+    ) {
+        let current = PrivacyHistoryCoordinator.shared.currentState()
+        guard current.enabled, current.epoch == expectedEpoch else { return }
+        timelineSnapshots = snapshots
+        regrowthArchive = regrowth
+        cachedTimelineKeyData = keyData
+        cachedVolumeAlias = StorageTimeline.opaqueVolumeAlias(forMountPath: "/", keyData: keyData)
+    }
+
+    /// Returns the honest cache regrowth observation band for a path when Storage Replay is enabled (zero disk I/O).
+    func applyRegrowthArchive(_ archive: RegrowthArchive, expectedEpoch: Int? = nil) {
+        let current = PrivacyHistoryCoordinator.shared.currentState()
+        guard current.enabled else { return }
+        if let expectedEpoch, current.epoch != expectedEpoch { return }
         regrowthArchive = archive
     }
 
     public func regrowthBand(forPath path: String) -> RegrowthBand {
         guard settings.storageTimelineEnabled,
               !regrowthArchive.records.isEmpty,
-              let keyData = StorageTimelineStore.loadOrCreateKey() else {
+              let keyData = cachedTimelineKeyData else {
             return .insufficient
         }
         return RegrowthTracker.band(forPath: path, in: regrowthArchive, keyData: keyData)
@@ -211,17 +243,40 @@ public final class ScannerStore {
         horizon: CleanupHorizonMode
     ) -> [CleanupPlanCandidate] {
         guard horizon == .keepForWeek, settings.storageTimelineEnabled else { return candidates }
-        let keyData = StorageTimelineStore.loadOrCreateKey()
-        return RegrowthTracker.orderedWithinTiers(candidates, mode: horizon, archive: regrowthArchive, keyData: keyData)
+        return RegrowthTracker.orderedWithinTiers(
+            candidates,
+            mode: horizon,
+            archive: regrowthArchive,
+            keyData: cachedTimelineKeyData
+        )
     }
 
-    /// Deletes local Storage Replay history, regrowth observations, and the local HMAC key without affecting Undo journals.
+    /// Updates Storage Replay consent atomically through `PrivacyHistoryCoordinator` (`#19`).
+    /// Disabling immediately bumps epoch, rejects all in-flight writers, and deletes key + both archives.
+    public func setStorageTimelineEnabled(_ enabled: Bool) {
+        updateSettings { $0.storageTimelineEnabled = enabled }
+        let res = PrivacyHistoryCoordinator.shared.setConsentEnabled(enabled)
+        if !enabled {
+            timelineSnapshots = []
+            regrowthArchive = RegrowthArchive()
+            cachedTimelineKeyData = nil
+            cachedVolumeAlias = nil
+            showToast(res.cleared
+                      ? "Storage Replay отключён: история, наблюдения и ключ удалены"
+                      : "Storage Replay отключён, но часть файлов истории не удалось удалить с диска")
+        }
+    }
+
+    /// Deletes local Storage Replay history, regrowth observations, and the local HMAC key without affecting Undo journals (`#19`).
     public func clearStorageTimeline() {
-        StorageTimelineStore.clearAll()
-        RegrowthStore.clear()
+        let res = PrivacyHistoryCoordinator.shared.clearHistory(keepConsentEnabled: settings.storageTimelineEnabled)
         timelineSnapshots = []
         regrowthArchive = RegrowthArchive()
-        showToast("История роста (Storage Replay), наблюдения кэшей и локальный ключ очищены")
+        cachedTimelineKeyData = nil
+        cachedVolumeAlias = nil
+        showToast(res.verifiedEmpty
+                  ? "История роста (Storage Replay), наблюдения кэшей и локальный ключ очищены"
+                  : "Не удалось полностью удалить файлы истории Storage Replay с диска")
     }
 
     func bringMainWindowToFront() {

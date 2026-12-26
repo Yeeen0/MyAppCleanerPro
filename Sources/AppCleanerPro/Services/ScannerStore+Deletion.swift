@@ -168,6 +168,7 @@ extension ScannerStore {
             currentItem: firstJob.targets.first?.url.lastPathComponent ?? ""
         )
 
+        let startConsentEpoch = PrivacyHistoryCoordinator.shared.currentState().epoch
         let store = WeakRef(self)
         Task.detached(priority: .userInitiated) {
             var completedRuns: [(DeletionReport, DeletionJob)] = []
@@ -190,7 +191,7 @@ extension ScannerStore {
                 )
                 completedRuns.append((report, job))
             }
-            await store.value?.finishDeletions(completedRuns)
+            await store.value?.finishDeletions(completedRuns, startConsentEpoch: startConsentEpoch)
         }
     }
 
@@ -245,7 +246,7 @@ extension ScannerStore {
         )
     }
 
-    private func finishDeletions(_ runs: [(DeletionReport, DeletionJob)]) {
+    private func finishDeletions(_ runs: [(DeletionReport, DeletionJob)], startConsentEpoch: Int) {
         isDeleting = false
         isStoppingDeletion = false
         deleteFlag = nil
@@ -340,22 +341,35 @@ extension ScannerStore {
             }
 
             if settings.storageTimelineEnabled {
-                let cleanedPairs: [(path: String, bytes: Int64)] = runs.flatMap { report, job in
-                    job.targets.compactMap { target -> (String, Int64)? in
-                        let std = target.url.standardizedFileURL.path
-                        guard report.removedPaths.contains(std), target.sizeBytes >= 5_000_000 else { return nil }
-                        return (std, target.sizeBytes)
+                // Track regrowth ONLY for proven caches/logs (`#27`), with consentEpoch guard (`#19`).
+                let provenCaches: [(path: String, cleanedBytes: Int64)] = runs.flatMap { report, job -> [(String, Int64)] in
+                    guard let planItems = job.plan?.items else { return [] }
+                    return planItems.compactMap { item in
+                        let std = item.url.standardizedFileURL.path
+                        guard report.removedPaths.contains(std),
+                              item.provenance.isProven,
+                              item.riskCategory == .cacheOrLog,
+                              item.sizeBytes >= 5_000_000 else { return nil }
+                        return (std, item.sizeBytes)
                     }
                 }
-                if !cleanedPairs.isEmpty {
+                if !provenCaches.isEmpty {
+                    let fdaNow = hasFullDiskAccess
                     let storeRef = WeakRef(self)
                     Task.detached(priority: .utility) {
-                        guard let keyData = StorageTimelineStore.loadOrCreateKey() else { return }
-                        var archive = RegrowthStore.load()
-                        RegrowthTracker.recordCleanup(pathsAndBytes: cleanedPairs, into: &archive, keyData: keyData)
-                        RegrowthStore.save(archive)
-                        let updated = archive
-                        await storeRef.value?.applyRegrowthArchive(updated)
+                        let entries: [(path: String, cleanedBytes: Int64, remainderBytes: Int64)] = provenCaches.map { pair in
+                            let rem: Int64 = MetadataHelper.entryExists(atPath: pair.path)
+                                ? MetadataHelper.fastDirectorySizeIncludingHidden(at: URL(fileURLWithPath: pair.path))
+                                : 0
+                            return (pair.path, pair.cleanedBytes, rem)
+                        }
+                        if let updated = PrivacyHistoryCoordinator.shared.commitCacheCleanup(
+                            epoch: startConsentEpoch,
+                            entries: entries,
+                            scopeFDA: fdaNow
+                        ) {
+                            await storeRef.value?.applyRegrowthArchive(updated, expectedEpoch: startConsentEpoch)
+                        }
                     }
                 }
             }
@@ -883,6 +897,15 @@ extension ScannerStore {
         }
         SoundEngine.shared.trigger(.undo, operationID: "\(entry.id.uuidString)-\(outcome.restoredCount)", settings: settings)
         let restoredPathSet = Set(outcome.restoredURLs.map { $0.standardizedFileURL.path })
+        if settings.storageTimelineEnabled, !restoredPathSet.isEmpty {
+            let paths = Array(restoredPathSet)
+            let storeRef = WeakRef(self)
+            Task.detached(priority: .utility) {
+                if let updated = PrivacyHistoryCoordinator.shared.invalidateUndo(restoredPaths: paths) {
+                    await storeRef.value?.applyRegrowthArchive(updated)
+                }
+            }
+        }
         for path in restoredPathSet {
             DirectorySizeCache.shared.invalidate(path: path)
             diskExplorerCache.invalidate(path: path)

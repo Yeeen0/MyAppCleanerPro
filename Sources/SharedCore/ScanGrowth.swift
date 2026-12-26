@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Compares folder sizes of two scans and answers "what grew since last time?".
 public struct ScanGrowthItem: Identifiable, Equatable, Sendable {
@@ -14,14 +15,35 @@ public struct ScanGrowthItem: Identifiable, Equatable, Sendable {
 public struct ScanSizeIndex: Codable, Equatable, Sendable {
     public let date: Date
     public let sizes: [String: Int64]
+    public let scopeFDA: Bool?
+    public let volumeAlias: String?
 
-    public init(date: Date, sizes: [String: Int64]) {
+    public init(date: Date, sizes: [String: Int64], scopeFDA: Bool? = nil, volumeAlias: String? = nil) {
         self.date = date
         self.sizes = sizes
+        self.scopeFDA = scopeFDA
+        self.volumeAlias = volumeAlias
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case date, sizes, scopeFDA, volumeAlias
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = try c.decode(Date.self, forKey: .date)
+        sizes = try c.decodeIfPresent([String: Int64].self, forKey: .sizes) ?? [:]
+        scopeFDA = try c.decodeIfPresent(Bool.self, forKey: .scopeFDA)
+        volumeAlias = try c.decodeIfPresent(String.self, forKey: .volumeAlias)
     }
 
     /// Keeps only what is big enough to matter, so the file stays small.
-    public init(snapshot: SavedScanSnapshot, minimumBytes: Int64 = 20_000_000) {
+    public init(
+        snapshot: SavedScanSnapshot,
+        minimumBytes: Int64 = 20_000_000,
+        scopeFDA: Bool? = nil,
+        volumeAlias: String? = nil
+    ) {
         var sizes: [String: Int64] = [:]
         func add(_ url: URL, _ bytes: Int64) {
             guard bytes >= minimumBytes else { return }
@@ -30,11 +52,40 @@ public struct ScanSizeIndex: Codable, Equatable, Sendable {
         for app in snapshot.apps { for file in app.relatedFiles { add(file.url, file.sizeBytes) } }
         for item in snapshot.clutter where item.section == .cachesAndDev || item.section == .orphans { add(item.url, item.sizeBytes) }
         for item in snapshot.hiddenHeavyItems { add(item.url, item.sizeBytes) }
-        self.init(date: snapshot.savedAt, sizes: sizes)
+        self.init(date: snapshot.savedAt, sizes: sizes, scopeFDA: scopeFDA, volumeAlias: volumeAlias)
     }
 }
 
 public enum ScanGrowth {
+    /// Scope-aware comparison enforcing matching FDA and volume alias (`#26`) so enabling Full Disk Access
+    /// or switching volumes NEVER fabricates growth on "Прошлый скан".
+    public static func compareWithScope(
+        previous: ScanSizeIndex,
+        current: ScanSizeIndex,
+        minimumDelta: Int64 = 100_000_000,
+        limit: Int = 6
+    ) -> (items: [ScanGrowthItem], scopeMismatchNote: String?) {
+        if let prevFDA = previous.scopeFDA, let currFDA = current.scopeFDA, prevFDA != currFDA {
+            return (
+                [],
+                "Охват доступа (Full Disk Access) изменился с прошлого скана — сравнение отключено, чтобы не искажать рост."
+            )
+        }
+        if previous.scopeFDA == nil && current.scopeFDA != nil {
+            return (
+                [],
+                "Прошлый скан не содержит сведений об охвате FDA — сравнение появится после следующей проверки."
+            )
+        }
+        if let prevVol = previous.volumeAlias, let currVol = current.volumeAlias, !prevVol.isEmpty, !currVol.isEmpty, prevVol != currVol {
+            return (
+                [],
+                "Сменился системный том с прошлого скана — сравнение отключено."
+            )
+        }
+        return (compare(previous: previous, current: current, minimumDelta: minimumDelta, limit: limit), nil)
+    }
+
     public static func compare(
         previous: ScanSizeIndex,
         current: ScanSizeIndex,
@@ -73,7 +124,10 @@ public enum ScanGrowth {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(index) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        chmod(dir.path, 0o700)
         try? data.write(to: url, options: .atomic)
+        chmod(url.path, 0o600)
     }
 }

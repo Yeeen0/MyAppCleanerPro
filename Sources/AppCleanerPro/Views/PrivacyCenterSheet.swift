@@ -45,8 +45,7 @@ struct PrivacyCenterSheet: View {
                         Toggle("Локальная история роста (Storage Replay · до 30 дней)", isOn: Binding(
                             get: { store.settings.storageTimelineEnabled },
                             set: { val in
-                                store.updateSettings { $0.storageTimelineEnabled = val }
-                                if !val { store.clearStorageTimeline() }
+                                store.setStorageTimelineEnabled(val)
                             }
                         ))
                         .font(.subheadline.weight(.medium))
