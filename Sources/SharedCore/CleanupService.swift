@@ -237,11 +237,6 @@ public enum CleanupService {
             }
         }
         let stillRunning = Set(running.filter { !$0.isTerminated }.compactMap { $0.bundleURL?.standardizedFileURL.path })
-        // Gracefully signal orphaned helper subprocesses (e.g. crashpad_handler) ONLY for bundles that exited cleanly.
-        for path in targets where path.lowercased().hasSuffix(".app") && !stillRunning.contains(path) {
-            let pattern = ProcessRunner.pkillPattern(forPath: path + "/Contents/")
-            ProcessRunner.run("/usr/bin/pkill", ["-TERM", "-f", pattern], timeout: 2)
-        }
         return Array(stillRunning).sorted()
     }
 
@@ -385,10 +380,17 @@ public enum CleanupService {
         recordHistory: Bool = true,
         playSound: Bool = false,
         quitRunning: Bool = false,
+        expectedIdentities: [String: TargetFileIdentity] = [:],
         isCancelled: (() -> Bool)? = nil
     ) -> TrashOutcome {
         var records: [TrashedFileRecord] = []
-        let outcome = removeItems(items, isPermanent: false, quitRunning: quitRunning, isCancelled: isCancelled) { item in
+        let outcome = removeItems(
+            items,
+            isPermanent: false,
+            quitRunning: quitRunning,
+            expectedIdentities: expectedIdentities,
+            isCancelled: isCancelled
+        ) { item in
             var resulting: NSURL?
             try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
             if let trashedURL = resulting as URL? {
@@ -416,9 +418,16 @@ public enum CleanupService {
     public static func shredLocally(
         items: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
         quitRunning: Bool = true,
+        expectedIdentities: [String: TargetFileIdentity] = [:],
         isCancelled: (() -> Bool)? = nil
     ) -> TrashOutcome {
-        removeItems(items, isPermanent: true, quitRunning: quitRunning, isCancelled: isCancelled) { item in
+        removeItems(
+            items,
+            isPermanent: true,
+            quitRunning: quitRunning,
+            expectedIdentities: expectedIdentities,
+            isCancelled: isCancelled
+        ) { item in
             try FileManager.default.removeItem(at: item.url)
         }
     }
@@ -428,6 +437,7 @@ public enum CleanupService {
         _ rawItems: [(url: URL, sizeBytes: Int64, isProtected: Bool)],
         isPermanent: Bool,
         quitRunning: Bool,
+        expectedIdentities: [String: TargetFileIdentity],
         isCancelled: (() -> Bool)?,
         remove: ((url: URL, sizeBytes: Int64, isProtected: Bool)) throws -> Void
     ) -> TrashOutcome {
@@ -440,12 +450,31 @@ public enum CleanupService {
         var needsFDA = false
         var freed: Int64 = 0
 
+        var refusedToQuit = Set<String>()
         if quitRunning {
             let safeURLs = items.filter { !$0.isProtected && !VerdictEngine.isHardCriticalPath($0.url.path) }.map(\.url)
-            _ = terminateRunningApps(for: safeURLs)
+            refusedToQuit = Set(terminateRunningApps(for: safeURLs))
         }
 
-        let runningPaths = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap { $0.bundleURL?.standardizedFileURL.path })
+        // Re-check live running apps immediately prior to execution to catch apps that relaunched (`#02`).
+        let liveRunningPaths = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap { $0.bundleURL?.standardizedFileURL.path })
+        let blockedRunningApps = refusedToQuit.union(items.map { $0.url.standardizedFileURL.path }.filter { liveRunningPaths.contains($0) })
+
+        // If any targeted `.app` in this group refused to quit or relaunched, block the ENTIRE group
+        // so related data/containers are NEVER deleted while the app stays open (`#02`).
+        if !blockedRunningApps.isEmpty {
+            let appNames = blockedRunningApps.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }.sorted().joined(separator: ", ")
+            let msg = quitRunning
+                ? "Приложение «\(appNames)» не закрылось автоматически (возможно, есть несохранённые данные). Вся группа удаления остановлена — закройте программу вручную и повторите."
+                : "Приложение «\(appNames)» сейчас запущено. Вся группа удаления остановлена — закройте программу вручную и повторите."
+            for item in items {
+                failed.append((item.url, msg))
+            }
+            return TrashOutcome(
+                movedURLs: [], needsElevation: [], failed: failed,
+                freedBytes: 0, batch: nil, benignStubURLs: [], benignStubBytes: 0, needsFDA: false
+            )
+        }
 
         for item in items {
             if isCancelled?() == true { break }
@@ -454,15 +483,25 @@ public enum CleanupService {
                 failed.append((item.url, "Защищённый системный файл — удаление заблокировано."))
                 continue
             }
-            if runningPaths.contains(stdPath) {
-                let msg = quitRunning
-                    ? "Приложение не закрылось автоматически (возможно, есть несохранённые данные). Сохраните работу, закройте его вручную и повторите."
-                    : "Приложение сейчас запущено. Закройте его перед удалением."
-                failed.append((item.url, msg))
+            // Reject paths passing through an unexpected ancestor symlink (`#07`/`#08`).
+            let resolved = FileHierarchyResolver.resolve(stdPath)
+            if resolved.hasSymlinkInAncestors {
+                failed.append((item.url, "Путь проходит через символическую ссылку в родительском каталоге — удаление отклонено."))
                 continue
             }
             // Not `fileExists`: it follows links, so a leftover symlink to a removed app was silently skipped.
-            guard MetadataHelper.entryExists(atPath: stdPath) else { continue }
+            var liveStat = stat()
+            guard lstat(stdPath, &liveStat) == 0 else { continue }
+            // Verify captured preview object identity (`dev`, `ino`, `modeType`) before removing (`#08`).
+            if let expected = expectedIdentities[stdPath], !expected.matches(liveStat) {
+                failed.append((item.url, "Объект изменился после предпросмотра (подмена или обновление файла) — удаление отменено."))
+                continue
+            }
+            // Also check immediately before touching a `.app` if it was launched mid-batch.
+            if stdPath.lowercased().hasSuffix(".app"), isAppRunning(at: item.url) {
+                failed.append((item.url, "Приложение было запущено снова во время операции — удаление остановлено."))
+                continue
+            }
 
             let isContainer = isManagedSandboxContainer(item.url)
 
@@ -558,13 +597,32 @@ public enum CleanupService {
         }
 
         let arguments = [
+            "force-delete",
             "--manifest", manifestURL.path,
             "--manifest-sha256", manifestSHA256,
             "--run-id", uuid,
             "--cancel-file", cancelURL.path
         ]
-        let shellCmd = ProcessRunner.shellQuote(helperPath) + " force-delete "
-            + arguments.map(ProcessRunner.shellQuote).joined(separator: " ")
+        // Security invariant (#01): NEVER execute a user-writable bundle/sibling copy directly as root.
+        // Either run an already-verified root-owned copy (`uid == 0`, full ancestor chain verified),
+        // OR stage a SHA-256-verified one-shot copy into root-owned storage before executing.
+        let shellCmd: String
+        if AdminCommandPolicy.verifyRootOwnedExecutable(atPath: helperPath) {
+            shellCmd = ([helperPath] + arguments).map(ProcessRunner.shellQuote).joined(separator: " ")
+        } else {
+            guard let helperSHA = try? AdminCommandPolicy.sha256Hex(ofFileAtPath: helperPath),
+                  let staged = AdminCommandPolicy.stagedOneShotShellScript(
+                      sourcePath: helperPath,
+                      expectedSHA256: helperSHA,
+                      arguments: arguments
+                  ) else {
+                return PrivilegedDeleteResponse(
+                    results: [],
+                    fatalError: "Не удалось проверить контрольную сумму SHA-256 helper-модуля macguard-smc."
+                )
+            }
+            shellCmd = staged
+        }
         let script = ProcessRunner.administratorScript(for: shellCmd)
 
         let p = Process()

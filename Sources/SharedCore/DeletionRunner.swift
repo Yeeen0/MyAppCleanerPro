@@ -83,11 +83,28 @@ public enum DeletionRunner {
     ) -> DeletionReport {
         var report = DeletionReport()
         let baselines = VolumeSampler.sampleBefore(urls: job.targets.map(\.url))
+        var expectedIdentities: [String: TargetFileIdentity] = [:]
+        if let planItems = job.plan?.items {
+            for item in planItems {
+                if let id = item.expectedIdentity {
+                    expectedIdentities[item.url.standardizedFileURL.path] = id
+                }
+            }
+        }
         let local = job.permanent
-            ? CleanupService.shredLocally(items: job.targets, quitRunning: job.quitRunning, isCancelled: isCancelled)
+            ? CleanupService.shredLocally(
+                items: job.targets,
+                quitRunning: job.quitRunning,
+                expectedIdentities: expectedIdentities,
+                isCancelled: isCancelled
+            )
             : CleanupService.moveToTrash(
-                items: job.targets, summaryTitle: job.summary, recordHistory: false,
-                quitRunning: job.quitRunning, isCancelled: isCancelled
+                items: job.targets,
+                summaryTitle: job.summary,
+                recordHistory: false,
+                quitRunning: job.quitRunning,
+                expectedIdentities: expectedIdentities,
+                isCancelled: isCancelled
             )
 
         report.removedPaths = Set(local.movedURLs.map { $0.standardizedFileURL.path })
@@ -104,7 +121,15 @@ public enum DeletionRunner {
         if !local.needsElevation.isEmpty && !isCancelled() {
             if let helper = job.helperPath {
                 onPhase("Запрос прав администратора (\(RUFormat.items(local.needsElevation.count)))...", local.needsElevation.count)
-                elevate(local.needsElevation.map(\.url.path), job: job, helper: helper, isCancelled: isCancelled, onProgress: onProgress, into: &report)
+                elevate(
+                    local.needsElevation.map(\.url.path),
+                    expectedIdentities: expectedIdentities,
+                    job: job,
+                    helper: helper,
+                    isCancelled: isCancelled,
+                    onProgress: onProgress,
+                    into: &report
+                )
             } else {
                 report.errors.append("Нет прав доступа, а helper-модуль macguard-smc не найден.")
             }
@@ -129,6 +154,7 @@ public enum DeletionRunner {
 
     private static func elevate(
         _ paths: [String],
+        expectedIdentities: [String: TargetFileIdentity],
         job: DeletionJob,
         helper: String,
         isCancelled: @escaping @Sendable () -> Bool,
@@ -136,11 +162,13 @@ public enum DeletionRunner {
         into report: inout DeletionReport
     ) {
         let operation: PrivilegedOperationKind = job.permanent ? .permanentDelete : .quarantine
+        let filteredIDs = expectedIdentities.filter { paths.contains($0.key) }
         let manifest = PrivilegedManifest(
             operation: operation,
             paths: paths,
             summary: job.summary,
-            quitRunningApps: job.quitRunning
+            quitRunningApps: job.quitRunning,
+            expectedIdentities: filteredIDs.isEmpty ? nil : filteredIDs
         )
         let response = CleanupService.runPrivilegedOperation(
             helperPath: helper, manifest: manifest, isCancelled: isCancelled, onProgress: onProgress

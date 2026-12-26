@@ -93,6 +93,11 @@ extension ScannerStore {
             var completedRuns: [(DeletionReport, DeletionJob)] = []
             for job in jobs {
                 if flag.isCancelled { break }
+                // Security invariant (#15): NEVER proceed to a subsequent permanent deletion plan
+                // if a preceding job in the same sequence failed or was cancelled.
+                if job.permanent, let prev = completedRuns.last, (!prev.0.errors.isEmpty || prev.0.wasCancelled) {
+                    break
+                }
                 let report = DeletionRunner.run(
                     job,
                     isCancelled: { flag.isCancelled },

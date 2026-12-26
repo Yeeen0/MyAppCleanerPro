@@ -9,6 +9,7 @@ public enum DescriptorError: Error, Equatable, Sendable {
     case sipProtected(String)
     case destinationExists(String)
     case insecureDirectory(String)
+    case identityMismatch(String)
     case posixError(operation: String, path: String, errno: Int32)
 
     public var localizedDescription: String {
@@ -20,6 +21,7 @@ public enum DescriptorError: Error, Equatable, Sendable {
         case .sipProtected(let p): return "Защищено SIP (SF_RESTRICTED): \(p)"
         case .destinationExists(let p): return "По исходному пути уже существует объект: \(p)"
         case .insecureDirectory(let p): return "Небезопасные права или владелец каталога: \(p)"
+        case .identityMismatch(let p): return "Объект изменился после предпросмотра (подмена или обновление файла): \(p)"
         case .posixError(let op, let p, let err):
             return "Ошибка \(op) для \(p): \(String(cString: strerror(err))) (errno=\(err))"
         }
@@ -192,9 +194,12 @@ public enum DescriptorFileOps {
     }
 
     /// Opens the parent directory of `targetPath` strictly with `O_NOFOLLOW`, validates the leaf via
-    /// `fstatat(..., AT_SYMLINK_NOFOLLOW)`, and returns `(parentFD, leafName, leafStat, parentStat)`.
-    /// Caller MUST `close(parentFD)`.
-    public static func openVerifiedParent(for targetPath: String) throws -> (
+    /// `fstatat(..., AT_SYMLINK_NOFOLLOW)`, optionally enforces `expectedIdentity` captured during preview (`#08`),
+    /// and returns `(parentFD, leafName, leafStat, parentStat)`. Caller MUST `close(parentFD)`.
+    public static func openVerifiedParent(
+        for targetPath: String,
+        expectedIdentity: TargetFileIdentity? = nil
+    ) throws -> (
         parentFD: Int32,
         leafName: String,
         leafStat: stat,
@@ -232,6 +237,10 @@ public enum DescriptorFileOps {
         if (leafSt.st_flags & sfRestricted) != 0 {
             close(parentFD)
             throw DescriptorError.sipProtected(targetPath)
+        }
+        if let expectedIdentity, !expectedIdentity.matches(leafSt) {
+            close(parentFD)
+            throw DescriptorError.identityMismatch(targetPath)
         }
         return (parentFD, leafName, leafSt, parentSt)
     }
@@ -290,9 +299,10 @@ public enum DescriptorFileOps {
     public static func renameIntoQuarantine(
         sourcePath: String,
         quarantineBatchFD: Int32,
-        quarantineItemName: String
+        quarantineItemName: String,
+        expectedIdentity: TargetFileIdentity? = nil
     ) throws -> CapturedFileMetadata {
-        let verified = try openVerifiedParent(for: sourcePath)
+        let verified = try openVerifiedParent(for: sourcePath, expectedIdentity: expectedIdentity)
         defer { close(verified.parentFD) }
 
         // Ensure no collision inside the quarantine batch directory.
@@ -370,8 +380,8 @@ public enum DescriptorFileOps {
 
     /// Recursively removes a verified entry using strictly `openat(..., O_NOFOLLOW)` + `unlinkat`.
     /// Never follows symlinks, never crosses mount/volume boundaries (`st_dev`), never spawns `/bin/rm`.
-    public static func removeVerifiedTree(at targetPath: String) throws {
-        let verified = try openVerifiedParent(for: targetPath)
+    public static func removeVerifiedTree(at targetPath: String, expectedIdentity: TargetFileIdentity? = nil) throws {
+        let verified = try openVerifiedParent(for: targetPath, expectedIdentity: expectedIdentity)
         defer { close(verified.parentFD) }
 
         try removeEntry(

@@ -163,11 +163,12 @@ struct DiskExplorerView: View {
         .sheet(item: $pendingBasketSnapshot) { snapshot in
             BasketConfirmSheet(
                 trashPlan: snapshot.trashPlan,
-                permanentPlan: snapshot.permanentTrashItemsPlan
-            ) {
-                pendingBasketSnapshot = nil
-                store.executePlans(snapshot.allPlans)
-            }
+                permanentPlan: snapshot.permanentTrashItemsPlan,
+                onConfirmPlans: { plans in
+                    pendingBasketSnapshot = nil
+                    store.executePlans(plans)
+                }
+            )
         }
     }
 
@@ -368,7 +369,30 @@ struct DiskExplorerView: View {
             inTrash: isInsideTrash(node.url),
             store: store,
             onOpen: { openNode(node) },
-            onToggleBasket: { handleToggleBasket(node) }
+            onToggleBasket: { handleToggleBasket(node) },
+            onRequestPermanentTrashDelete: { targetNode in
+                let planItem = DeletionPlanItem(
+                    url: targetNode.url,
+                    title: targetNode.name,
+                    kindLabel: targetNode.isDirectory ? "Папка в Корзине" : "Файл в Корзине",
+                    provenance: .proven("Объект находится в ~/.Trash"),
+                    riskCategory: .userFile,
+                    mode: .permanentDelete,
+                    sizeBytes: targetNode.allocatedBytes,
+                    reason: "Необратимое удаление из ~/.Trash (отменить через ⌘Z нельзя)"
+                )
+                let plan = DeletionPlan(
+                    summary: "Удаление из ~/.Trash: \(targetNode.name)",
+                    mode: .permanentDelete,
+                    quitRunning: false,
+                    items: [planItem]
+                )
+                guard !plan.isEmpty else {
+                    if let reason = plan.blockedConflicts.first?.reason { store.showToast(reason) }
+                    return
+                }
+                pendingBasketSnapshot = BasketSnapshot(trashPlan: nil, permanentTrashItemsPlan: plan)
+            }
         )
         .onHover { hovering in
             if hovering {
@@ -829,6 +853,7 @@ private struct DiskInspectorRow: View {
     var store: ScannerStore
     let onOpen: () -> Void
     let onToggleBasket: () -> Void
+    let onRequestPermanentTrashDelete: (DiskTreeNode) -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -910,8 +935,8 @@ private struct DiskInspectorRow: View {
             if !node.isHardProtected {
                 Divider()
                 if inTrash {
-                    Button("Удалить навсегда", role: .destructive) {
-                        store.deleteSubpaths([(node.url, node.allocatedBytes)], summary: "Корзина: \(node.name)", permanent: true)
+                    Button("Удалить навсегда…", role: .destructive) {
+                        onRequestPermanentTrashDelete(node)
                     }
                 } else {
                     Button("Переместить в Корзину", role: .destructive) {
@@ -930,8 +955,11 @@ private struct DiskInspectorRow: View {
 private struct BasketConfirmSheet: View {
     let trashPlan: DeletionPlan?
     let permanentPlan: DeletionPlan?
-    let onConfirm: () -> Void
+    let onConfirmPlans: ([DeletionPlan]) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmPermanentIrreversible: Bool = false
+
+    private var hasBoth: Bool { trashPlan != nil && permanentPlan != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -940,11 +968,11 @@ private struct BasketConfirmSheet: View {
                     .font(.title2)
                     .foregroundStyle(permanentPlan != nil ? .orange : .red)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(permanentPlan != nil && trashPlan != nil
+                    Text(hasBoth
                          ? "Раздельное удаление корзины сбора"
                          : (permanentPlan != nil ? "Удалить объекты из ~/.Trash навсегда?" : "Переместить собранное в Корзину?"))
                         .font(.title3.weight(.bold))
-                    Text("Обычные файлы и объекты внутри ~/.Trash никогда не объединяются в одно безвозвратное удаление.")
+                    Text("Обычные файлы и объекты внутри ~/.Trash разделены на независимые планы. Если первый план завершится ошибкой, необратимая часть не запустится.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -983,26 +1011,46 @@ private struct BasketConfirmSheet: View {
                     }
                 }
             }
-            .frame(minHeight: 200, maxHeight: 360)
+            .frame(minHeight: 200, maxHeight: 340)
+
+            if let permanentPlan {
+                Toggle(isOn: $confirmPermanentIrreversible) {
+                    Text("Понимаю, что удаление \(RUFormat.items(permanentPlan.items.count)) (\(RUFormat.bytes(permanentPlan.totalBytes))) из ~/.Trash необратимо и не отменяется через ⌘Z.")
+                        .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.checkbox)
+            }
 
             HStack {
                 Button("Отмена") { dismiss() }
                 Spacer()
+                if hasBoth, let trashPlan {
+                    Button {
+                        onConfirmPlans([trashPlan])
+                        dismiss()
+                    } label: {
+                        Label("Только в Корзину (\(RUFormat.bytes(trashPlan.totalBytes)))", systemImage: "trash")
+                    }
+                }
                 Button(role: .destructive) {
-                    onConfirm()
+                    var chosen: [DeletionPlan] = []
+                    if let t = trashPlan { chosen.append(t) }
+                    if let p = permanentPlan { chosen.append(p) }
+                    onConfirmPlans(chosen)
                     dismiss()
                 } label: {
                     let total = (trashPlan?.totalBytes ?? 0) + (permanentPlan?.totalBytes ?? 0)
-                    let label = permanentPlan != nil && trashPlan != nil
-                        ? "Выполнить оба действия (\(RUFormat.bytes(total)))"
+                    let label = hasBoth
+                        ? "В Корзину и удалить из ~/.Trash (\(RUFormat.bytes(total)))"
                         : (permanentPlan != nil ? "Удалить навсегда (\(RUFormat.bytes(total)))" : "В Корзину (\(RUFormat.bytes(total)))")
                     Label(label, systemImage: permanentPlan != nil && trashPlan == nil ? "flame.fill" : "trash.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
+                .disabled(permanentPlan != nil && !confirmPermanentIrreversible)
             }
         }
         .padding(20)
-        .frame(width: 620)
+        .frame(width: 640)
     }
 }

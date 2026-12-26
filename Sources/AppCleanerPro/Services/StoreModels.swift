@@ -89,17 +89,21 @@ final class ProgressThrottle: @unchecked Sendable {
     }
 }
 
-/// Finds `macguard-smc` and builds safe administrator invocations (`B2`).
-/// Prefers the root-owned installed copy in `/Library/Application Support/AppCleanerPro/`
-/// for privileged operations and verifies SHA-256 before staging/installing a new binary.
+/// Finds `macguard-smc` and builds safe administrator invocations (`B2`, `#01`).
+/// Security invariant: NEVER executes a user-writable bundle or sibling copy directly as root.
+/// Either uses a verified root-owned installed copy whose SHA-256 matches the current bundled binary,
+/// OR stages a SHA-256-verified one-shot root copy under `/Library/Application Support/AppCleanerPro/`
+/// and cleans it up immediately after execution (no LaunchDaemon required for one-off operations).
 enum HelperLocator {
-    /// Verified root-owned helper (`uid == 0`, not a symlink, no group/other write).
+    /// Verified root-owned helper (`uid == 0`, entire ancestor chain root-owned & non-writable,
+    /// AND SHA-256 matching the current bundled helper so stale v3.1.2/v2 copies are never invoked directly).
     static func installedRootHelperPath() -> String? {
         let path = AppPaths.daemonBinaryPath
-        return AdminCommandPolicy.verifyRootOwnedExecutable(atPath: path) ? path : nil
+        let bundled = bundledHelperPath()
+        return AdminCommandPolicy.verifyRootOwnedExecutableMatching(installedPath: path, bundledSourcePath: bundled) ? path : nil
     }
 
-    /// Bundled helper inside `AppCleaner Pro.app` (used for read-only `status` and as SHA-256-verified source during install).
+    /// Bundled helper inside `AppCleaner Pro.app` (used for read-only `status` and as SHA-256-verified source during staging/install).
     static func bundledHelperPath() -> String? {
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/macguard-smc").path,
@@ -108,7 +112,8 @@ enum HelperLocator {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    /// Returns the preferred helper path: root-owned installed copy first, falling back to bundled copy only when not yet installed.
+    /// Returns the preferred helper path: matching verified root copy first, otherwise bundled source
+    /// (which `runAsAdministrator` and `CleanupService.runPrivilegedOperation` ALWAYS stage via SHA-256 root copy before executing).
     static func path() -> String? {
         if let rootCopy = installedRootHelperPath() {
             return rootCopy
@@ -124,10 +129,27 @@ enum HelperLocator {
         )
     }
 
-    /// Runs a helper executable behind the system password prompt. Blocks, so call it off the main thread.
+    /// Runs a helper command behind the system password prompt (`#01`).
+    /// Never executes a user-writable path directly as root: if `helper` is not a verified matching root-owned copy,
+    /// stages a SHA-256-verified one-shot copy into root-owned storage, executes it, and removes the temp copy.
     static func runAsAdministrator(_ helper: String, _ arguments: [String]) -> ProcessRunner.Result {
-        let command = ([helper] + arguments).map(ProcessRunner.shellQuote).joined(separator: " ")
-        return runShellAsAdministrator(command)
+        let bundled = bundledHelperPath()
+        if AdminCommandPolicy.verifyRootOwnedExecutableMatching(installedPath: helper, bundledSourcePath: bundled) {
+            let command = ([helper] + arguments).map(ProcessRunner.shellQuote).joined(separator: " ")
+            return runShellAsAdministrator(command)
+        }
+        guard let sha256 = try? AdminCommandPolicy.sha256Hex(ofFileAtPath: helper),
+              let stagedScript = AdminCommandPolicy.stagedOneShotShellScript(
+                  sourcePath: helper,
+                  expectedSHA256: sha256,
+                  arguments: arguments
+              ) else {
+            return ProcessRunner.Result(
+                launched: false, timedOut: false, exitCode: -1,
+                stdout: "", stderr: "Не удалось проверить контрольную сумму SHA-256 helper-модуля macguard-smc."
+            )
+        }
+        return runShellAsAdministrator(stagedScript)
     }
 
     /// Atomically stages the bundled `macguard-smc` into root-owned `/Library/Application Support/AppCleanerPro/`,

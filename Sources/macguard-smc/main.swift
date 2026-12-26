@@ -12,13 +12,6 @@ struct StatusOutput: Codable {
     let config: BatteryLimitConfig
 }
 
-struct PurgeResult: Codable {
-    let success: Bool
-    let before: MemorySnapshot
-    let after: MemorySnapshot
-    let freedBytes: Int64
-}
-
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 func option(_ name: String) -> String? {
@@ -43,7 +36,6 @@ let usage = """
   uninstall-daemon                удалить фоновый сервис
   force-delete --manifest PATH --manifest-sha256 HEX [--run-id UUID] [--cancel-file PATH]
   delete-snapshot --stamp YYYY-MM-DD-HHMMSS
-  purge-memory
   flush-dns
 """
 
@@ -160,19 +152,16 @@ case "delete-snapshot":
     let result = ProcessRunner.run("/usr/bin/tmutil", ["deletelocalsnapshots", stamp], timeout: 120, captureOutput: true)
     if !result.succeeded { printError(result.stderr.isEmpty ? result.stdout : result.stderr) }
     exit(result.succeeded ? 0 : 1)
-case "purge-memory":
-    let before = MemoryMonitor.readSnapshot()
-    let code = runTool("/usr/sbin/purge", [], timeoutSeconds: 60)
-    usleep(300_000)
-    let after = MemoryMonitor.readSnapshot()
-    let freed = Int64(before.inactiveCacheBytes + before.usedBytes) - Int64(after.inactiveCacheBytes + after.usedBytes)
-    printJSON(PurgeResult(success: code == 0, before: before, after: after, freedBytes: max(0, freed)))
-    exit(code)
 case "flush-dns":
-    _ = runTool("/usr/bin/dscacheutil", ["-flushcache"])
-    let code = runTool("/usr/bin/killall", ["-HUP", "mDNSResponder"])
-    print("OK: DNS-кэш очищен (rc=\(code)).")
-    exit(0)
+    let rc1 = runTool("/usr/bin/dscacheutil", ["-flushcache"])
+    let rc2 = runTool("/usr/bin/killall", ["-HUP", "mDNSResponder"])
+    if rc1 == 0 && rc2 == 0 {
+        print("OK: DNS-кэш очищен.")
+        exit(0)
+    } else {
+        printError("Ошибка очистки DNS-кэша (dscacheutil=\(rc1), mDNSResponder=\(rc2)).")
+        exit(rc1 != 0 ? rc1 : rc2)
+    }
 case "help", "--help", "-h":
     print(usage)
 default:

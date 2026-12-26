@@ -22,6 +22,8 @@ public struct PrivilegedManifest: Codable, Equatable, Sendable {
     public let batchID: UUID?
     public let summary: String
     public let quitRunningApps: Bool
+    /// Optional per-path `(dev, ino, type, volumeUUID)` identities captured at preview (`#08`).
+    public let expectedIdentities: [String: TargetFileIdentity]?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -29,7 +31,8 @@ public struct PrivilegedManifest: Codable, Equatable, Sendable {
         paths: [String] = [],
         batchID: UUID? = nil,
         summary: String = "",
-        quitRunningApps: Bool = true
+        quitRunningApps: Bool = true,
+        expectedIdentities: [String: TargetFileIdentity]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.operation = operation
@@ -37,6 +40,7 @@ public struct PrivilegedManifest: Codable, Equatable, Sendable {
         self.batchID = batchID
         self.summary = summary
         self.quitRunningApps = quitRunningApps
+        self.expectedIdentities = expectedIdentities
     }
 
     public static func sha256Hex(of data: Data) -> String {
@@ -832,15 +836,36 @@ public enum PrivilegedDeleteEngine {
                 fraction: Double(idx) / Double(totalCount)
             ), context: context)
 
-            terminateIfApp(path: validatedPath, enabled: manifest.quitRunningApps)
+            if manifest.quitRunningApps && isAppProcessRunning(bundlePath: validatedPath) {
+                results.append(PrivilegedDeleteItemResult(
+                    originalPath: validatedPath,
+                    trashedPath: nil,
+                    success: false,
+                    error: "Приложение сейчас запущено — автоматическое принудительное завершение отключено. Закройте программу вручную и повторите.",
+                    sizeBytes: 0
+                ))
+                // Block remaining related files in this batch when the target app is still running (`#02`).
+                for remaining in paths.dropFirst(idx + 1) {
+                    results.append(PrivilegedDeleteItemResult(
+                        originalPath: remaining,
+                        trashedPath: nil,
+                        success: false,
+                        error: "Отменено: связанное приложение «\(name)» осталось запущено.",
+                        sizeBytes: 0
+                    ))
+                }
+                break
+            }
 
+            let expectedID = manifest.expectedIdentities?[validatedPath] ?? manifest.expectedIdentities?[rawPath]
             let itemID = UUID()
             let itemFileName = RootQuarantineStore.safeItemFileName(itemID: itemID, originalName: name)
             do {
                 let metadata = try DescriptorFileOps.renameIntoQuarantine(
                     sourcePath: validatedPath,
                     quarantineBatchFD: batchFD,
-                    quarantineItemName: itemFileName
+                    quarantineItemName: itemFileName,
+                    expectedIdentity: expectedID
                 )
                 let relPath = "\(batchID.uuidString)/\(itemFileName)"
                 let fullQuarantinePath = (context.quarantineRoot as NSString).appendingPathComponent(relPath)
@@ -942,10 +967,29 @@ public enum PrivilegedDeleteEngine {
                 fraction: Double(idx) / Double(totalCount)
             ), context: context)
 
-            terminateIfApp(path: validatedPath, enabled: manifest.quitRunningApps)
+            if manifest.quitRunningApps && isAppProcessRunning(bundlePath: validatedPath) {
+                results.append(PrivilegedDeleteItemResult(
+                    originalPath: validatedPath,
+                    trashedPath: nil,
+                    success: false,
+                    error: "Приложение сейчас запущено — автоматическое принудительное завершение отключено. Закройте программу вручную и повторите.",
+                    sizeBytes: 0
+                ))
+                for remaining in paths.dropFirst(idx + 1) {
+                    results.append(PrivilegedDeleteItemResult(
+                        originalPath: remaining,
+                        trashedPath: nil,
+                        success: false,
+                        error: "Отменено: связанное приложение «\(name)» осталось запущено.",
+                        sizeBytes: 0
+                    ))
+                }
+                break
+            }
 
+            let expectedID = manifest.expectedIdentities?[validatedPath] ?? manifest.expectedIdentities?[rawPath]
             do {
-                try DescriptorFileOps.removeVerifiedTree(at: validatedPath)
+                try DescriptorFileOps.removeVerifiedTree(at: validatedPath, expectedIdentity: expectedID)
                 completedBytes += size
                 results.append(PrivilegedDeleteItemResult(originalPath: validatedPath, trashedPath: nil, success: true, error: nil, sizeBytes: size))
             } catch DescriptorError.notFound {
@@ -1100,11 +1144,12 @@ public enum PrivilegedDeleteEngine {
         return PrivilegedDeleteResponse(results: results, fatalError: nil, quarantineBatchID: manifest.batchID)
     }
 
-    private static func terminateIfApp(path: String, enabled: Bool) {
-        guard enabled, path.lowercased().hasSuffix(".app") else { return }
-        let pattern = ProcessRunner.pkillPattern(forPath: path + "/Contents/MacOS/")
-        _ = ProcessRunner.run("/usr/bin/pkill", ["-TERM", "-f", pattern], timeout: 3)
-        usleep(200_000)
-        _ = ProcessRunner.run("/usr/bin/pkill", ["-KILL", "-f", pattern], timeout: 3)
+    /// Read-only check whether any executable inside a `.app` bundle is currently running (`#02`).
+    /// Never sends `SIGKILL` or pattern-based `pkill` from the privileged root helper.
+    private static func isAppProcessRunning(bundlePath: String) -> Bool {
+        guard bundlePath.lowercased().hasSuffix(".app") else { return false }
+        let pattern = ProcessRunner.pkillPattern(forPath: bundlePath + "/Contents/MacOS/")
+        let check = ProcessRunner.run("/usr/bin/pgrep", ["-f", pattern], timeout: 2, captureOutput: true)
+        return check.succeeded && !check.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }

@@ -2,14 +2,14 @@ import Foundation
 import CryptoKit
 import Darwin
 
-/// Pure, testable policy and shell-command builders for administrator actions (`B2`).
+/// Pure, testable policy and shell-command builders for administrator actions (`B2`, `#01`).
 /// Ensures maintenance commands invoke Apple's system binaries directly with strict input validation,
-/// and daemon installation stages into root-owned storage with SHA-256 verification prior to execution.
+/// verifies the entire ancestor chain of root-owned executables, and NEVER executes a writable
+/// bundle/sibling binary directly as root (stages a SHA-256-verified root copy first).
 public enum AdminCommandPolicy {
     /// Validates a Time Machine local snapshot timestamp (`YYYY-MM-DD-HHMMSS`).
     public static func isValidSnapshotStamp(_ stamp: String) -> Bool {
         let utf8 = Array(stamp.utf8)
-        // Exact format: 4 digits - 2 digits - 2 digits - 6 digits (17 chars)
         guard utf8.count == 17 else { return false }
         let dashIndices: Set<Int> = [4, 7, 10]
         for (idx, byte) in utf8.enumerated() {
@@ -33,19 +33,26 @@ public enum AdminCommandPolicy {
         return "/usr/bin/tmutil deletelocalsnapshots \(ProcessRunner.shellQuote(stamp))"
     }
 
-    /// Verifies that an installed helper binary and its immediate parent directory are owned by `root` (uid 0),
+    /// Verifies that an installed helper binary AND EVERY ancestor directory up to `/` are owned by `root` (uid 0),
     /// are NOT symlinks, and have no group/other write permissions (`0o022`).
     public static func verifyRootOwnedExecutable(atPath path: String) -> Bool {
         guard !path.isEmpty, path.hasPrefix("/") else { return false }
         let url = URL(fileURLWithPath: path).standardizedFileURL
         let stdPath = url.path
-        let parentPath = url.deletingLastPathComponent().path
 
-        var dirStat = stat()
-        guard lstat(parentPath, &dirStat) == 0 else { return false }
-        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { return false }
-        guard dirStat.st_uid == 0 else { return false }
-        guard (dirStat.st_mode & (S_IWGRP | S_IWOTH)) == 0 else { return false }
+        // Walk every ancestor directory from parent up to `/`
+        var cursor = url.deletingLastPathComponent().path
+        while true {
+            var dirStat = stat()
+            guard lstat(cursor, &dirStat) == 0 else { return false }
+            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { return false }
+            guard dirStat.st_uid == 0 else { return false }
+            guard (dirStat.st_mode & (S_IWGRP | S_IWOTH)) == 0 else { return false }
+            if cursor == "/" { break }
+            let next = URL(fileURLWithPath: cursor).deletingLastPathComponent().path
+            if next == cursor { break }
+            cursor = next
+        }
 
         var fileStat = stat()
         guard lstat(stdPath, &fileStat) == 0 else { return false }
@@ -54,6 +61,18 @@ public enum AdminCommandPolicy {
         guard (fileStat.st_mode & (S_IWGRP | S_IWOTH)) == 0 else { return false }
         guard (fileStat.st_mode & S_IXUSR) != 0 else { return false }
         return true
+    }
+
+    /// Verifies that `installedPath` is a trusted root-owned executable AND its SHA-256 matches `bundledSourcePath`
+    /// (preventing execution of an outdated or incompatible root copy when the app was upgraded).
+    public static func verifyRootOwnedExecutableMatching(installedPath: String, bundledSourcePath: String?) -> Bool {
+        guard verifyRootOwnedExecutable(atPath: installedPath) else { return false }
+        guard let source = bundledSourcePath else { return true }
+        guard let installedHash = try? sha256Hex(ofFileAtPath: installedPath),
+              let sourceHash = try? sha256Hex(ofFileAtPath: source) else {
+            return false
+        }
+        return installedHash == sourceHash
     }
 
     /// Computes lowercase hex SHA-256 of a regular non-symlink file via a single `O_NOFOLLOW` descriptor.
@@ -93,6 +112,38 @@ public enum AdminCommandPolicy {
             (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
             || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "f"))
         }
+    }
+
+    /// Builds a single atomic admin shell script that stages a one-shot copy of `sourcePath`
+    /// into root-owned `stagingDir`, verifies its SHA-256 via `/usr/bin/shasum -a 256 -c -`,
+    /// runs `arguments` ONLY from the verified root-owned copy, and always cleans up the temp copy (`#01`).
+    /// Never installs a LaunchDaemon and never executes a writable bundle path directly as root.
+    public static func stagedOneShotShellScript(
+        sourcePath: String,
+        expectedSHA256: String,
+        arguments: [String],
+        stagingDir: String = AppPaths.supportDir
+    ) -> String? {
+        let lowerHash = expectedSHA256.lowercased()
+        guard sourcePath.hasPrefix("/"),
+              stagingDir.hasPrefix("/"),
+              isValidSHA256Hex(lowerHash) else {
+            return nil
+        }
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+        let stagedPath = "\(stagingDir)/macguard-smc.oneshot.\(nonce)"
+        let qDir = ProcessRunner.shellQuote(stagingDir)
+        let qSrc = ProcessRunner.shellQuote(sourcePath)
+        let qTmp = ProcessRunner.shellQuote(stagedPath)
+        let qCheck = ProcessRunner.shellQuote("\(lowerHash)  \(stagedPath)")
+        let qArgs = arguments.map(ProcessRunner.shellQuote).joined(separator: " ")
+        let execCmd = qArgs.isEmpty ? qTmp : "\(qTmp) \(qArgs)"
+        return [
+            "/usr/bin/install -d -o root -g wheel -m 755 \(qDir)",
+            "/usr/bin/install -o root -g wheel -m 755 \(qSrc) \(qTmp)",
+            "(printf '%s\\n' \(qCheck) | /usr/bin/shasum -a 256 -c - >/dev/null || { /bin/rm -f \(qTmp); exit 78; })",
+            "\(execCmd); rc=$?; /bin/rm -f \(qTmp); exit $rc"
+        ].joined(separator: " && ")
     }
 
     /// Builds a single atomic admin shell script that:
